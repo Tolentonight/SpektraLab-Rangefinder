@@ -2,11 +2,11 @@ package app.spektralab;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
-import android.graphics.Matrix;
-import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -21,16 +21,21 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaActionSound;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.util.Size;
 import android.util.SizeF;
 import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -73,9 +78,20 @@ public class CameraActivity extends Activity {
         ORIENTATIONS.append(Surface.ROTATION_270, 180);
     }
 
-    private TextureView previewView;
+    private AutoFitTextureView previewView;
     private TextView statusText;
     private Button shutterButton;
+
+    /** Phase 2: realistic mode -- the film switcher, the roll button, the cut button. */
+    private Button filmButton;
+    private Button rollButton;
+    private Button cutButton;
+    private boolean realisticMode = false;
+    private volatile FilmRollStore.FilmRoll currentRoll;
+    private volatile File captureTarget;
+    private String selectedFilm;
+    private String selectedPaper;
+    private MediaActionSound shutterSound;
 
     private boolean permissionGranted = false;
     private HandlerThread cameraThread;
@@ -109,6 +125,13 @@ public class CameraActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
+        // Phase 2: the mode switch (MainActivity's "拟真" pill) and the
+        // film the next immediate render -- or the next roll -- starts on.
+        realisticMode = FilmRollStore.isRealisticMode(this);
+        selectedFilm = FilmRollStore.getFilmPreset(this);
+        selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        shutterSound = new MediaActionSound();
+        shutterSound.load(MediaActionSound.SHUTTER_CLICK);
         if (checkSelfPermission(Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED) {
             permissionGranted = true;
@@ -125,6 +148,19 @@ public class CameraActivity extends Activity {
         if (permissionGranted && !rendering && cameraDevice == null) {
             startCameraWhenReady();
         }
+        refreshRollUi();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (shutterSound != null) {
+            try {
+                shutterSound.release();
+            } catch (Throwable ignored) {
+            }
+            shutterSound = null;
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -153,8 +189,12 @@ public class CameraActivity extends Activity {
     private void buildUi() {
         final FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
-        previewView = new TextureView(this);
-        previewView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        // Phase 2: the view sizes itself to the preview buffer's aspect
+        // ratio and centres itself -- no more forced-fullscreen stretch.
+        // (The Phase 1 transform matrix is gone: it did nothing in
+        // portrait, which is why build #20 still looked squashed.)
+        previewView = new AutoFitTextureView(this);
+        previewView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         root.addView(previewView);
 
         final Button close = new Button(this);
@@ -172,6 +212,25 @@ public class CameraActivity extends Activity {
         final FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
                 -1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         bottomLp.bottomMargin = dp(32);
+        // Phase 2: film switcher, roll page, early cut -- above the status line.
+        final LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        filmButton = new Button(this);
+        filmButton.setText("Portra 400");
+        filmButton.setOnClickListener(v -> cycleFilm());
+        topRow.addView(filmButton, rowBtnLp());
+        rollButton = new Button(this);
+        rollButton.setText("胶卷");
+        rollButton.setOnClickListener(v ->
+                startActivity(new Intent(this, FilmRollActivity.class)));
+        topRow.addView(rollButton, rowBtnLp());
+        cutButton = new Button(this);
+        cutButton.setText("剪片");
+        cutButton.setVisibility(View.GONE);
+        cutButton.setOnClickListener(v -> confirmCut());
+        topRow.addView(cutButton, rowBtnLp());
+        bottom.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
         statusText = new TextView(this);
         statusText.setText("取景中");
         statusText.setTextColor(0xFFFFFFFF);
@@ -193,8 +252,129 @@ public class CameraActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private LinearLayout.LayoutParams rowBtnLp() {
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, -2);
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        return lp;
+    }
+
     private void setStatus(final String text) {
         if (statusText != null) statusText.setText(text);
+    }
+
+    // ------------------------------------------------------------------ Phase 2: roll UI
+
+    /** UI thread only. Keeps the film/roll/cut buttons and the shutter in
+     *  sync with the roll. A roll is NEVER created here: loading a roll
+     *  (and choosing its size) is the roll page's job, so the first camera
+     *  entry in realistic mode does not silently pre-empt the size choice
+     *  with a 36. With no roll in play the shutter is disabled and the
+     *  status points at the roll page. */
+    private void refreshRollUi() {
+        if (filmButton == null || rollButton == null || cutButton == null) return;
+        if (!realisticMode) {
+            filmButton.setText(FilmPresets.byFilm(selectedFilm).displayName);
+            rollButton.setText("胶卷");
+            cutButton.setVisibility(View.GONE);
+            if (!rendering) shutterButton.setEnabled(true);
+            return;
+        }
+        try {
+            FilmRollStore.init(this);
+            currentRoll = FilmRollStore.getActiveRoll(this);
+        } catch (Throwable t) {
+            Toast.makeText(getApplicationContext(), "胶卷打不开：" + t.getMessage(),
+                    Toast.LENGTH_LONG).show();
+            currentRoll = null;
+        }
+        if (currentRoll == null) {
+            filmButton.setText(FilmPresets.byFilm(selectedFilm).displayName);
+            rollButton.setText("装卷");
+            cutButton.setVisibility(View.GONE);
+            shutterButton.setEnabled(false);
+            if (!rendering) setStatus("没有胶卷，去胶卷页装一卷。");
+            return;
+        }
+        filmButton.setText(FilmPresets.byFilm(currentRoll.filmStock).displayName);
+        if (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)) {
+            rollButton.setText("胶卷 " + currentRoll.currentCount + "/" + currentRoll.size);
+            cutButton.setVisibility(currentRoll.currentCount > 0 ? View.VISIBLE : View.GONE);
+            if (!rendering) shutterButton.setEnabled(true);
+            if (!rendering) {
+                setStatus("已拍第 " + currentRoll.currentCount + "/" + currentRoll.size + " 张");
+            }
+        } else if (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(currentRoll.status)) {
+            rollButton.setText("待冲洗");
+            cutButton.setVisibility(View.GONE);
+            shutterButton.setEnabled(false);
+            if (!rendering) setStatus("本卷已拍满，去胶卷页冲洗。");
+        } else {
+            rollButton.setText("冲洗中");
+            cutButton.setVisibility(View.GONE);
+            shutterButton.setEnabled(false);
+            if (!rendering) setStatus("本卷正在冲洗，去胶卷页查看进度。");
+        }
+    }
+
+    /** Phase 2: cycle the film preset (the roll's film until developing). */
+    private void cycleFilm() {
+        try {
+            final FilmPresets.Preset next = FilmRollStore.cycleFilmPreset(this);
+            selectedFilm = next.filmStock;
+            selectedPaper = next.printStock;
+            Toast.makeText(getApplicationContext(), "胶片：" + next.displayName,
+                    Toast.LENGTH_SHORT).show();
+            refreshRollUi();
+        } catch (Throwable t) {
+            Toast.makeText(getApplicationContext(), "换片失败：" + t.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Phase 2: early cut, with a second confirmation. */
+    private void confirmCut() {
+        if (currentRoll == null) return;
+        final String rollId = currentRoll.rollId;
+        final int shot = currentRoll.currentCount;
+        final int left = currentRoll.size - shot;
+        new AlertDialog.Builder(this)
+                .setTitle("提前剪片")
+                .setMessage("已拍 " + shot + " 张，剩余 " + left + " 张作废。剪片后本卷进入待冲洗，不能再拍。")
+                .setPositiveButton("确认剪片", (dialog, which) -> {
+                    try {
+                        FilmRollStore.cutRoll(CameraActivity.this, rollId);
+                        Toast.makeText(getApplicationContext(), "已剪片，去胶卷页冲洗。",
+                                Toast.LENGTH_SHORT).show();
+                        refreshRollUi();
+                    } catch (Throwable t) {
+                        Toast.makeText(getApplicationContext(), "剪片失败：" + t.getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** Phase 2: the blind-shot feedback -- a buzz and a shutter click. */
+    private void playShutterFeedback() {
+        try {
+            final Vibrator vibrator =
+                    (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator != null && vibrator.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(
+                            50, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vibrator.vibrate(50);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (shutterSound != null) shutterSound.play(MediaActionSound.SHUTTER_CLICK);
+        } catch (Throwable ignored) {
+        }
     }
 
     // ------------------------------------------------------------------ camera
@@ -210,7 +390,8 @@ public class CameraActivity extends Activity {
                 @Override
                 public void onSurfaceTextureSizeChanged(SurfaceTexture surface,
                                                         int width, int height) {
-                    configureTransform(width, height);
+                    // Nothing to do: AutoFitTextureView keeps its own aspect
+                    // ratio, and the preview size is set in createSession.
                 }
 
                 @Override
@@ -397,8 +578,10 @@ public class CameraActivity extends Activity {
             if (previewSize != null) {
                 texture.setDefaultBufferSize(
                         previewSize.getWidth(), previewSize.getHeight());
-                configureTransform(previewView.getWidth(),
-                        previewView.getHeight());
+                // Phase 2: the view sizes itself to the buffer's aspect
+                // (no fullscreen stretch, no transform matrix).
+                previewView.setAspectRatio(
+                        previewSize.getWidth(), previewSize.getHeight());
             }
             final Surface previewSurface = new Surface(texture);
             final List<Surface> targets = new ArrayList<>();
@@ -420,37 +603,6 @@ public class CameraActivity extends Activity {
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机打不开：" + e.getMessage());
         }
-    }
-
-    /** Keep the preview undistorted: the sensor buffer is landscape while
-     *  this view is portrait, and a bare TextureView stretches the buffer
-     *  to fill it. This is the standard Camera2 transform -- rotate and
-     *  centre-crop so the preview covers the view at the sensor's aspect
-     *  ratio instead of squashing it. Called once the preview size is known
-     *  and whenever the view size changes. */
-    private void configureTransform(int viewWidth, int viewHeight) {
-        if (previewView == null || previewSize == null
-                || viewWidth == 0 || viewHeight == 0) return;
-        final int rotation = getWindowManager().getDefaultDisplay().getRotation();
-        final Matrix matrix = new Matrix();
-        final RectF viewRect = new RectF(0, 0, viewWidth, viewHeight);
-        final RectF bufferRect = new RectF(0, 0,
-                previewSize.getHeight(), previewSize.getWidth());
-        final float centerX = viewRect.centerX();
-        final float centerY = viewRect.centerY();
-        if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
-            bufferRect.offset(centerX - bufferRect.centerX(),
-                    centerY - bufferRect.centerY());
-            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
-            final float scale = Math.max(
-                    (float) viewHeight / previewSize.getHeight(),
-                    (float) viewWidth / previewSize.getWidth());
-            matrix.postScale(scale, scale, centerX, centerY);
-            matrix.postRotate(90 * (rotation - 2), centerX, centerY);
-        } else if (Surface.ROTATION_180 == rotation) {
-            matrix.postRotate(180, centerX, centerY);
-        }
-        previewView.setTransform(matrix);
     }
 
     private void startPreview(Surface previewSurface) {
@@ -528,6 +680,32 @@ public class CameraActivity extends Activity {
         shutterButton.setEnabled(false);
         setStatus("拍摄中…");
         try {
+            // Phase 2: where the still goes. In realistic mode it goes to
+            // the roll's private directory -- never the album, never the
+            // cache, because the original must survive until developing.
+            // In normal mode it is a cache scratch file, as in Phase 1.
+            if (realisticMode) {
+                if (currentRoll == null
+                        || !FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)) {
+                    reportCaptureFailure("本卷不在拍摄中，去胶卷页看看。");
+                    return;
+                }
+                if (currentRoll.currentCount >= currentRoll.size) {
+                    reportCaptureFailure("本卷已拍满，去胶卷页冲洗。");
+                    return;
+                }
+                final File dir = FilmRollStore.rollDir(this, currentRoll.rollId);
+                if (!dir.exists() && !dir.mkdirs()) {
+                    reportCaptureFailure("胶卷目录建不出来。");
+                    return;
+                }
+                captureTarget = new File(dir, "frame-" + currentRoll.currentCount
+                        + (captureRaw ? ".dng" : ".jpg"));
+            } else {
+                captureTarget = new File(getCacheDir(),
+                        "phase1-capture-" + System.currentTimeMillis()
+                        + (captureRaw ? ".dng" : ".jpg"));
+            }
             final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
             builder.addTarget(captureReader.getSurface());
@@ -596,7 +774,7 @@ public class CameraActivity extends Activity {
             };
 
     private void writeDng(Image image, TotalCaptureResult result) {
-        final File out = new File(getCacheDir(),
+        final File out = captureTarget != null ? captureTarget : new File(getCacheDir(),
                 "phase1-capture-" + System.currentTimeMillis() + ".dng");
         DngCreator creator = null;
         try {
@@ -615,7 +793,7 @@ public class CameraActivity extends Activity {
     }
 
     private void writeJpeg(Image image) {
-        final File out = new File(getCacheDir(),
+        final File out = captureTarget != null ? captureTarget : new File(getCacheDir(),
                 "phase1-capture-" + System.currentTimeMillis() + ".jpg");
         try {
             final ByteBuffer buffer = image.getPlanes()[0].getBuffer();
@@ -634,11 +812,32 @@ public class CameraActivity extends Activity {
     }
 
     private void onCaptured(final File capture) {
+        if (realisticMode) {
+            // Blind shooting: record the frame, buzz + click, and stop.
+            // No render, no album, no preview popup -- the original stays
+            // in the roll's private directory until developing.
+            try {
+                FilmRollStore.recordShot(this, capture.getAbsolutePath());
+                playShutterFeedback();
+                runOnUiThread(() -> {
+                    rendering = false;
+                    shutterButton.setEnabled(true);
+                    refreshRollUi();
+                });
+            } catch (Throwable t) {
+                // The original is on disk but unrecorded: delete it so a
+                // half-recorded frame never surfaces later.
+                capture.delete();
+                reportCaptureFailure("保存失败：" + t.getMessage());
+            }
+            return;
+        }
         runOnUiThread(() -> setStatus("渲染中…"));
         new Thread(() -> {
             try {
                 final Uri finished = FilmRenderService.render(
-                        CameraActivity.this, capture.getAbsolutePath(), null, null);
+                        CameraActivity.this, capture.getAbsolutePath(),
+                        selectedFilm, selectedPaper);
                 capture.delete();
                 runOnUiThread(() -> {
                     Toast.makeText(getApplicationContext(),

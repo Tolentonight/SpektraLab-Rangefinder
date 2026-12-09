@@ -20,6 +20,15 @@
     <!-- One 8 ms tick per detent; without this the view haptics are a no-op
          on ROMs that keep "touch vibration" off. -->
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- Phase 2: the develop/scan foreground service (dataSync type).
+         Both are install-time normal permissions -- never asked at runtime,
+         so there is no refusal path; if the system ever refuses the service
+         start, the roll page says so loudly and the roll stays DEVELOPING
+         (resumable). No new runtime permission is added by this phase:
+         the service's notification is a foreground-service notification,
+         which is exempt from the Android 13 POST_NOTIFICATIONS request. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <!-- **What the pickers are.** targetSdk is 36, so package visibility is in
          force: without these declarations `resolveActivity("…GET_CONTENT")`
          answers null even when the system picker exists, and every storage
@@ -67,10 +76,20 @@
             </intent-filter>
         </activity>
         <!-- Phase 1: minimal camera capture. Launched internally only; same
-             configChanges / singleTop as MainActivity. -->
+             configChanges / singleTop as MainActivity. Phase 2: portrait is
+             locked -- the preview is sized to the buffer's aspect ratio, and
+             a rotation would need the buffer re-oriented; the rangefinder
+             phase can revisit this. -->
         <activity android:name=".CameraActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:launchMode="singleTop"/>
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"/>
+        <!-- Phase 2: the develop + scan worker (foreground service, dataSync).
+             Started by the roll page and by MainActivity's startup warm-up
+             (resume after a kill); never exported, never bound. -->
+        <service android:name=".DevelopService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
     </application>
 </manifest>

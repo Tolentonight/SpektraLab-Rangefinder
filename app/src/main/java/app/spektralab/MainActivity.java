@@ -723,6 +723,9 @@ public class MainActivity extends Activity {
         // of six.
         new android.os.Handler(android.os.Looper.getMainLooper())
                 .postDelayed(this::warmSettingsPage, 900);
+        // Phase 2: warm the render engine when film work is pending, so the
+        // roll page can develop and a killed develop run resumes.
+        warmEngineForFilmWork();
     }
 
     /**
@@ -15257,6 +15260,39 @@ public class MainActivity extends Activity {
         }, "phase1-open-camera").start();
     }
 
+    /** Phase 2: if film work is pending (a roll shooting / ready /
+     *  developing), warm the shared render engine on a worker thread so the
+     *  roll page's develop button and a resume-after-kill have an engine to
+     *  use. The engine is created only when film work exists; a normal
+     *  launch pays nothing. A DEVELOPING roll also restarts DevelopService
+     *  to resume the scan from the first unfinished frame. The service
+     *  itself never creates the engine (see DevelopService). */
+    private void warmEngineForFilmWork() {
+        new Thread(() -> {
+            try {
+                FilmRollStore.init(this);
+                final FilmRollStore.FilmRoll roll = FilmRollStore.getActiveRoll(this);
+                if (roll == null) return;
+                if (engine == null) {
+                    try {
+                        ensureEngine();
+                    } catch (Throwable t) {
+                        runOnUiThread(() -> showInAppToast(
+                                "渲染引擎没起来，冲洗要等它一下（" + t.getMessage() + "）"));
+                        return;
+                    }
+                }
+                FilmRenderService.bind(engine, maxImportPixels(), IMPORT_LONG_EDGE);
+                if (FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                    DevelopService.start(this, roll.rollId);
+                }
+            } catch (Throwable ignored) {
+                // Warm-up is best-effort: the roll page reports loudly if
+                // the engine is still unbound when the user taps develop.
+            }
+        }, "phase2-engine-warm").start();
+    }
+
     /** Brand and export are painted over the photograph, not stacked above it. */
     private void addCanvasChrome(android.widget.FrameLayout stage) {
         LinearLayout top = new LinearLayout(this);
@@ -15372,6 +15408,29 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cameraLp = new LinearLayout.LayoutParams(dp(26), dp(26));
         cameraLp.rightMargin = dp(6);
         top.addView(camera, cameraLp);
+
+        // Phase 2: the realistic-mode switch. Tapping flips the global mode;
+        // the camera page reads it on entry, and the label always shows the
+        // state. Off: shoot and develop immediately (Phase 1). On: the film
+        // roll state machine.
+        final android.widget.TextView realisticPill = label(
+                FilmRollStore.isRealisticMode(this) ? "拟真·开" : "拟真",
+                11, uiOnCanvas(), tfHan);
+        realisticPill.setGravity(android.view.Gravity.CENTER);
+        realisticPill.setShadowLayer(dp(3), 0, dp(1), 0xCC000000);
+        realisticPill.setBackground(null);
+        realisticPill.setPadding(dp(8), 0, dp(8), 0);
+        realisticPill.setOnClickListener(v -> {
+            final boolean next = !FilmRollStore.isRealisticMode(MainActivity.this);
+            FilmRollStore.setRealisticMode(MainActivity.this, next);
+            realisticPill.setText(next ? "拟真·开" : "拟真");
+            showInAppToast(next
+                    ? "拟真模式已开：拍完不直接出片，按胶卷走。"
+                    : "拟真模式已关：拍完即出片。");
+        });
+        LinearLayout.LayoutParams realisticLp = new LinearLayout.LayoutParams(-2, dp(32));
+        realisticLp.rightMargin = dp(6);
+        top.addView(realisticPill, realisticLp);
 
         // Material "file upload", for the same reason as the undo glyph: the
         // tray-and-arrow I drew by hand had a thin stroke and a lopsided arrow.

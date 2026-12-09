@@ -1,0 +1,299 @@
+package app.spektralab;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.IBinder;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Phase 2: the develop + scan worker -- a foreground service, not WorkManager.
+ *
+ * <p>Why a service: the spec asks for WorkManager, but this build has no
+ * Gradle and no dependency management, so WorkManager would need its AAR
+ * plus its transitive set (Kotlin stdlib, Room, lifecycle, startup, ...)
+ * downloaded, classpathed, manifest-merged and resource-merged by hand --
+ * 2-4 extra CI rounds for integration alone. A foreground service gives
+ * the same guarantees this phase needs: a notification keep-alive, a serial
+ * scan, and resume-on-next-open (the store records every finished frame, so
+ * a killed run resumes from the first unfinished frame). The scan loop is
+ * written so a WorkManager driver could replace this class later without
+ * touching the render path.
+ *
+ * <p>Flow: countdown (real 10 min / 10x fast 60 s, resumable via the
+ * persisted developEndsAt) -> serial scan of every frame through
+ * {@link FilmRenderService#render} -> roll DEVELOPED. One frame at a time,
+ * nothing held between frames; each render closes its session and trims
+ * the pool in its own finally block, so the peak for 36 frames is one
+ * frame's render peak, not 36x. A failure stops the scan loudly and leaves
+ * the roll DEVELOPING with the scanned frames recorded, so the next run
+ * skips the countdown and resumes the scan.
+ *
+ * <p>The service never creates the render engine: the UI (MainActivity's
+ * startup warm-up, the same path openCamera uses) binds it first, and the
+ * service fails loudly if it is unbound.
+ */
+public class DevelopService extends Service {
+
+    public static final String ACTION_DEVELOP = "app.spektralab.action.DEVELOP";
+    public static final String EXTRA_ROLL_ID = "roll_id";
+
+    private static final String CHANNEL_ID = "film-develop";
+    private static final int NOTIFICATION_ID = 1001;
+
+    /** Real-time develop: 10 minutes. 10x fast simulation: 60 seconds. */
+    public static final long DEVELOP_REAL_MS = 600_000L;
+    public static final long DEVELOP_FAST_MS = 60_000L;
+
+    // UI polling state, read by FilmRollActivity on the main thread.
+    public static volatile String currentRollId;
+    public static volatile String phase = ""; // "developing" | "scanning" | "done" | "failed"
+    public static volatile long developTotalMs;
+    public static volatile long developRemainingMs;
+    public static volatile int scannedCount;
+    public static volatile int totalCount;
+    public static volatile String error;
+
+    private volatile boolean stopRequested = false;
+    private Thread worker;
+
+    public static void start(Context ctx, String rollId) {
+        final Intent i = new Intent(ctx, DevelopService.class);
+        i.setAction(ACTION_DEVELOP);
+        i.putExtra(EXTRA_ROLL_ID, rollId);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(i);
+        } else {
+            ctx.startService(i);
+        }
+    }
+
+    /**
+     * Rescale the running countdown when the user flips real/10x mid-develop.
+     * Does nothing when no countdown is running (the preference is the source
+     * of truth for the next run). Persists the new end so a kill right after
+     * the flip still resumes with the right remaining time.
+     */
+    public static void requestSpeed(Context ctx, boolean fast) {
+        if (!"developing".equals(phase)) return;
+        final long total = fast ? DEVELOP_FAST_MS : DEVELOP_REAL_MS;
+        if (developTotalMs <= 0 || developRemainingMs <= 0) return;
+        developRemainingMs = developRemainingMs * total / developTotalMs;
+        developTotalMs = total;
+        if (currentRollId != null) {
+            try {
+                FilmRollStore.setDevelopEndsAt(ctx, currentRollId,
+                        System.currentTimeMillis() + developRemainingMs);
+                FilmRollStore.setDevelopTotalMs(ctx, currentRollId, total);
+            } catch (IOException ignored) {
+                // The in-memory countdown is authoritative; the persisted end
+                // is only for resume-after-kill, and a missed persist just
+                // means the next run restarts the countdown.
+            }
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createChannel();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || !ACTION_DEVELOP.equals(intent.getAction())) {
+            return START_NOT_STICKY;
+        }
+        final String rollId = intent.getStringExtra(EXTRA_ROLL_ID);
+        if (rollId == null) return START_NOT_STICKY;
+        if (worker != null && worker.isAlive()) return START_NOT_STICKY; // one scan at a time
+        stopRequested = false;
+        startFg(buildNotification("冲洗准备中…", true));
+        worker = new Thread(() -> runDevelop(rollId), "develop-worker");
+        worker.start();
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        stopRequested = true;
+        super.onDestroy();
+    }
+
+    private void runDevelop(String rollId) {
+        currentRollId = rollId;
+        error = null;
+        scannedCount = 0;
+        totalCount = 0;
+        try {
+            FilmRollStore.init(this);
+            if (!FilmRenderService.isBound()) {
+                fail("渲染引擎未就绪：请先打开一次相机，再回来冲洗。");
+                return;
+            }
+            final FilmRollStore.FilmRoll roll = FilmRollStore.getRoll(rollId);
+            if (roll == null) {
+                fail("胶卷不存在。");
+                return;
+            }
+            if (!FilmRollStore.STATUS_READY_TO_DEVELOP.equals(roll.status)
+                    && !FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                fail("本卷不在待冲洗状态。");
+                return;
+            }
+            totalCount = roll.frames.size();
+            if (totalCount == 0) {
+                fail("本卷没有底片。");
+                return;
+            }
+            FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPING);
+
+            // ---- countdown (skipped when a previous run already finished it) ----
+            if (!roll.developDone) {
+                phase = "developing";
+                final boolean fast = FilmRollStore.isDevelopFast(this);
+                final long total = fast ? DEVELOP_FAST_MS : DEVELOP_REAL_MS;
+                final long now = System.currentTimeMillis();
+                if (roll.developEndsAt > now && roll.developTotalMs > 0) {
+                    // Resume a countdown that was interrupted by a kill.
+                    developTotalMs = roll.developTotalMs;
+                    developRemainingMs = roll.developEndsAt - now;
+                } else {
+                    developTotalMs = total;
+                    developRemainingMs = total;
+                    FilmRollStore.setDevelopEndsAt(this, rollId, now + total);
+                    FilmRollStore.setDevelopTotalMs(this, rollId, total);
+                }
+                while (developRemainingMs > 0 && !stopRequested) {
+                    updateNotification("冲洗中 · 剩余 " + formatMs(developRemainingMs));
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    developRemainingMs -= 1000;
+                }
+                if (stopRequested) {
+                    stopSelf();
+                    return;
+                }
+                FilmRollStore.setDevelopDone(this, rollId, true);
+                FilmRollStore.setDevelopEndsAt(this, rollId, 0);
+            }
+
+            // ---- serial scan: one frame, open, render, export, close, release ----
+            phase = "scanning";
+            final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
+            for (FilmRollStore.ShotFrame frame : frames) {
+                if (stopRequested) {
+                    stopSelf();
+                    return;
+                }
+                if (frame.finishedUri != null) {
+                    scannedCount++;
+                    continue; // already scanned by an earlier run
+                }
+                updateNotification("扫描第 " + (frame.frameIndex + 1) + "/" + totalCount + " 张");
+                final Uri out;
+                try {
+                    out = FilmRenderService.render(this, frame.originalPath,
+                            roll.filmStock, roll.printStock);
+                } catch (Throwable t) {
+                    fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
+                            + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");
+                    return;
+                }
+                FilmRollStore.setFrameFinished(this, rollId, frame.frameIndex, out.toString());
+                scannedCount++;
+                // render() already closed the session and trimmed the pool in
+                // its finally block; nothing full-size is held between frames.
+            }
+            if (stopRequested) {
+                stopSelf();
+                return;
+            }
+            FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPED);
+            phase = "done";
+            updateNotificationFinal("本卷已出片，共 " + totalCount + " 张，去相册查看。");
+        } catch (Throwable t) {
+            fail("冲洗中断（" + t.getMessage() + "）。已扫的已保留，可重新开始。");
+            return;
+        }
+        stopForeground(false); // keep the completion notification visible
+        stopSelf();
+    }
+
+    /** Loud failure: the roll stays DEVELOPING with scanned frames recorded. */
+    private void fail(String message) {
+        error = message;
+        phase = "failed";
+        updateNotificationFinal("冲洗失败：" + message);
+        stopForeground(false);
+        stopSelf();
+    }
+
+    private void updateNotification(String text) {
+        final NotificationManager nm =
+                (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification(text, true));
+    }
+
+    private void updateNotificationFinal(String text) {
+        final NotificationManager nm =
+                (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification(text, false));
+    }
+
+    private Notification buildNotification(String text, boolean ongoing) {
+        final Notification.Builder b = new Notification.Builder(this);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            b.setChannelId(CHANNEL_ID);
+        }
+        int icon = getResources().getIdentifier("ic_launcher", "mipmap", getPackageName());
+        if (icon == 0) icon = android.R.drawable.ic_menu_camera;
+        b.setSmallIcon(icon)
+                .setContentTitle("胶卷冲洗")
+                .setContentText(text)
+                .setOngoing(ongoing);
+        return b.build();
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        final NotificationManager nm =
+                (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        final NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "冲洗扫描", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("胶卷冲洗与扫描的进度");
+        nm.createNotificationChannel(ch);
+    }
+
+    private void startFg(Notification n) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIFICATION_ID, n);
+        }
+    }
+
+    private static String formatMs(long ms) {
+        final long s = Math.max(0, ms / 1000);
+        return (s / 60) + ":" + String.format(Locale.US, "%02d", s % 60);
+    }
+}

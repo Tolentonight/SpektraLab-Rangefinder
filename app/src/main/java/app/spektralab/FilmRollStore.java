@@ -1,0 +1,560 @@
+package app.spektralab;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Phase 2: the film-roll store -- the whole realistic-mode state machine,
+ * persisted as one rigorous local JSON index (the spec allows Room or a
+ * rigorous JSON index; JSON wins here because this build has no Gradle and
+ * no annotation processing, so Room would need a hand-wired processor).
+ *
+ * <p>One file, {@code filesDir/filmrolls/rolls.json}, holds every roll and
+ * its frames. Writes are atomic: the new index is written to
+ * {@code rolls.json.tmp}, fsynced, then renamed over the old one, so a kill
+ * mid-write leaves the previous good index intact. All public methods take
+ * a Context, ensure the index is loaded, and serialise on one static lock,
+ * so a roll survives killing the app or restarting the phone with its
+ * progress intact. Failures are loud (IOException / IllegalStateException),
+ * never silent.
+ *
+ * <p>The film is a render-time parameter, not a capture-time one: the
+ * original is just a DNG/JPEG, so the roll's film can be switched any time
+ * before developing starts, and the whole roll develops with the film it
+ * carries when the scan runs.
+ */
+public final class FilmRollStore {
+
+    // Roll statuses (the spec's state machine).
+    public static final String STATUS_SHOOTING = "SHOOTING";
+    public static final String STATUS_READY_TO_DEVELOP = "READY_TO_DEVELOP";
+    public static final String STATUS_DEVELOPING = "DEVELOPING";
+    public static final String STATUS_DEVELOPED = "DEVELOPED";
+
+    /** Test-only roll size for a fast full-flow check on device. */
+    public static final int SIZE_TEST = 3;
+
+    private static final String PREFS = "film_mode";
+    private static final String KEY_REALISTIC = "realistic_mode";
+    private static final String KEY_FILM = "film_preset";
+    private static final String KEY_DEVELOP_FAST = "develop_fast";
+
+    private static final String DIR = "filmrolls";
+    private static final String INDEX = "rolls.json";
+
+    private static final Object LOCK = new Object();
+    private static boolean loaded = false;
+    private static final List<FilmRoll> rolls = new ArrayList<>();
+
+    private FilmRollStore() {
+    }
+
+    // ------------------------------------------------------------------
+    // Model.
+    // ------------------------------------------------------------------
+
+    /** One roll of film. */
+    public static final class FilmRoll {
+        public final String rollId;
+        public String name;
+        public String filmStock;
+        public String printStock;
+        public final int size;
+        public int currentCount;
+        public String status;
+        public final long createdAt;
+        /** Epoch ms when the develop countdown ends (0 = not developing). */
+        public long developEndsAt;
+        /** The countdown length this run uses (for the 10x rescale). */
+        public long developTotalMs;
+        /** True once the countdown finished; the scan then resumes alone. */
+        public boolean developDone;
+        public final List<ShotFrame> frames = new ArrayList<>();
+
+        public FilmRoll(String rollId, String name, String filmStock, String printStock,
+                        int size, int currentCount, String status, long createdAt) {
+            this.rollId = rollId;
+            this.name = name;
+            this.filmStock = filmStock;
+            this.printStock = printStock;
+            this.size = size;
+            this.currentCount = currentCount;
+            this.status = status;
+            this.createdAt = createdAt;
+        }
+
+        JSONObject toJson() throws JSONException {
+            final JSONObject j = new JSONObject();
+            j.put("rollId", rollId);
+            j.put("name", name);
+            j.put("filmStock", filmStock);
+            j.put("printStock", printStock);
+            j.put("size", size);
+            j.put("currentCount", currentCount);
+            j.put("status", status);
+            j.put("createdAt", createdAt);
+            j.put("developEndsAt", developEndsAt);
+            j.put("developTotalMs", developTotalMs);
+            j.put("developDone", developDone);
+            final JSONArray arr = new JSONArray();
+            for (ShotFrame f : frames) arr.put(f.toJson());
+            j.put("frames", arr);
+            return j;
+        }
+
+        static FilmRoll fromJson(JSONObject j) throws JSONException {
+            final FilmRoll r = new FilmRoll(
+                    j.getString("rollId"),
+                    j.optString("name", ""),
+                    j.optString("filmStock", "kodak_portra_400"),
+                    j.optString("printStock", "kodak_portra_endura"),
+                    j.optInt("size", 36),
+                    j.optInt("currentCount", 0),
+                    j.optString("status", STATUS_SHOOTING),
+                    j.optLong("createdAt", 0));
+            r.developEndsAt = j.optLong("developEndsAt", 0);
+            r.developTotalMs = j.optLong("developTotalMs", 0);
+            r.developDone = j.optBoolean("developDone", false);
+            final JSONArray arr = j.optJSONArray("frames");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    r.frames.add(ShotFrame.fromJson(arr.getJSONObject(i)));
+                }
+            }
+            return r;
+        }
+    }
+
+    /** One exposed frame: an original that has not been developed yet. */
+    public static final class ShotFrame {
+        public final String frameId;
+        public final String rollId;
+        public final int frameIndex;
+        public final String originalPath;
+        /** Album Uri of the finished photo, null until this frame is scanned. */
+        public String finishedUri;
+        public final String seed;
+
+        public ShotFrame(String frameId, String rollId, int frameIndex,
+                         String originalPath, String finishedUri, String seed) {
+            this.frameId = frameId;
+            this.rollId = rollId;
+            this.frameIndex = frameIndex;
+            this.originalPath = originalPath;
+            this.finishedUri = finishedUri;
+            this.seed = seed;
+        }
+
+        JSONObject toJson() throws JSONException {
+            final JSONObject j = new JSONObject();
+            j.put("frameId", frameId);
+            j.put("rollId", rollId);
+            j.put("frameIndex", frameIndex);
+            j.put("originalPath", originalPath);
+            j.put("finishedUri", finishedUri == null ? JSONObject.NULL : finishedUri);
+            j.put("seed", seed);
+            return j;
+        }
+
+        static ShotFrame fromJson(JSONObject j) throws JSONException {
+            return new ShotFrame(
+                    j.getString("frameId"),
+                    j.optString("rollId", ""),
+                    j.optInt("frameIndex", 0),
+                    j.optString("originalPath", ""),
+                    j.isNull("finishedUri") ? null : j.optString("finishedUri", null),
+                    j.optString("seed", ""));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Preferences (the mode switch and the defaults a new roll starts with).
+    // ------------------------------------------------------------------
+
+    public static boolean isRealisticMode(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_REALISTIC, false);
+    }
+
+    public static void setRealisticMode(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_REALISTIC, on).apply();
+    }
+
+    public static String getFilmPreset(Context ctx) {
+        return prefs(ctx).getString(KEY_FILM, "kodak_portra_400");
+    }
+
+    public static void setFilmPreset(Context ctx, String film) {
+        prefs(ctx).edit().putString(KEY_FILM, film).apply();
+    }
+
+    public static boolean isDevelopFast(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_DEVELOP_FAST, false);
+    }
+
+    public static void setDevelopFast(Context ctx, boolean fast) {
+        prefs(ctx).edit().putBoolean(KEY_DEVELOP_FAST, fast).apply();
+    }
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    // ------------------------------------------------------------------
+    // Lifecycle / disk.
+    // ------------------------------------------------------------------
+
+    /** Load the index if it has not been loaded in this process yet. */
+    public static void init(Context ctx) throws IOException {
+        ensureLoaded(ctx);
+    }
+
+    private static void ensureLoaded(Context ctx) throws IOException {
+        synchronized (LOCK) {
+            if (!loaded) {
+                loadLocked(ctx);
+                loaded = true;
+            }
+        }
+    }
+
+    private static void loadLocked(Context ctx) throws IOException {
+        rolls.clear();
+        final File f = indexFile(ctx);
+        if (!f.exists()) return;
+        final String text = readFile(f);
+        try {
+            final JSONObject root = new JSONObject(text);
+            final JSONArray arr = root.optJSONArray("rolls");
+            if (arr == null) return;
+            for (int i = 0; i < arr.length(); i++) {
+                rolls.add(FilmRoll.fromJson(arr.getJSONObject(i)));
+            }
+        } catch (JSONException e) {
+            throw new IOException("胶卷记录损坏，无法读取（" + f.getAbsolutePath() + "）", e);
+        }
+    }
+
+    private static void saveLocked(Context ctx) throws IOException {
+        final File dir = new File(ctx.getFilesDir(), DIR);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException("建不出胶卷目录：" + dir.getAbsolutePath());
+        }
+        final File tmp = new File(dir, INDEX + ".tmp");
+        final File dst = new File(dir, INDEX);
+        final JSONObject root = new JSONObject();
+        try {
+            final JSONArray arr = new JSONArray();
+            for (FilmRoll r : rolls) arr.put(r.toJson());
+            root.put("version", 1);
+            root.put("rolls", arr);
+        } catch (JSONException e) {
+            throw new IOException("胶卷记录序列化失败", e);
+        }
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(tmp);
+            out.write(root.toString().getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        if (!tmp.renameTo(dst)) {
+            throw new IOException("胶卷记录保存失败（rename）");
+        }
+    }
+
+    private static String readFile(File f) throws IOException {
+        final StringBuilder sb = new StringBuilder();
+        final char[] buf = new char[4096];
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(f);
+            final InputStreamReader r = new InputStreamReader(in, StandardCharsets.UTF_8);
+            int n;
+            while ((n = r.read(buf)) != -1) sb.append(buf, 0, n);
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static File indexFile(Context ctx) {
+        return new File(new File(ctx.getFilesDir(), DIR), INDEX);
+    }
+
+    /** The private directory holding this roll's originals (never the album). */
+    public static File rollDir(Context ctx, String rollId) {
+        return new File(new File(ctx.getFilesDir(), DIR), rollId);
+    }
+
+    // ------------------------------------------------------------------
+    // Queries.
+    // ------------------------------------------------------------------
+
+    private static boolean isActive(String status) {
+        return STATUS_SHOOTING.equals(status)
+                || STATUS_READY_TO_DEVELOP.equals(status)
+                || STATUS_DEVELOPING.equals(status);
+    }
+
+    /** The one roll currently in play (shooting / ready / developing), or null. */
+    public static FilmRoll getActiveRoll(Context ctx) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            for (FilmRoll r : rolls) {
+                if (isActive(r.status)) return r;
+            }
+            return null;
+        }
+    }
+
+    public static FilmRoll getRoll(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            return getRollLocked(rollId);
+        }
+    }
+
+    private static FilmRoll getRollLocked(String rollId) {
+        for (FilmRoll r : rolls) {
+            if (r.rollId.equals(rollId)) return r;
+        }
+        return null;
+    }
+
+    /** All rolls, newest first (for the roll page). */
+    public static List<FilmRoll> listRolls(Context ctx) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            return new ArrayList<>(rolls);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mutations (each one persists immediately -- a kill loses nothing).
+    // ------------------------------------------------------------------
+
+    public static FilmRoll createRoll(Context ctx, String filmStock, String printStock, int size)
+            throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            for (FilmRoll r : rolls) {
+                if (isActive(r.status)) {
+                    throw new IllegalStateException("已有未拍完的胶卷，先拍完或剪片。");
+                }
+            }
+            if (size <= 0) throw new IllegalStateException("胶卷张数不对。");
+            final long now = System.currentTimeMillis();
+            final String rollId = "roll-" + now;
+            final String name = FilmPresets.byFilm(filmStock).displayName
+                    + " · " + size + "张 · "
+                    + new SimpleDateFormat("MM-dd", Locale.US).format(new Date(now));
+            final FilmRoll roll = new FilmRoll(rollId, name, filmStock, printStock,
+                    size, 0, STATUS_SHOOTING, now);
+            final File dir = rollDir(ctx, rollId);
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new IOException("建不出胶卷目录：" + dir.getAbsolutePath());
+            }
+            rolls.add(0, roll);
+            saveLocked(ctx);
+            return roll;
+        }
+    }
+
+    /** Record one blind shot. Flips the roll to READY_TO_DEVELOP when full. */
+    public static ShotFrame recordShot(Context ctx, String originalPath) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            FilmRoll roll = null;
+            for (FilmRoll r : rolls) {
+                if (isActive(r.status)) {
+                    roll = r;
+                    break;
+                }
+            }
+            if (roll == null) throw new IllegalStateException("没有进行中的胶卷。");
+            if (!STATUS_SHOOTING.equals(roll.status)) {
+                throw new IllegalStateException("本卷不在拍摄中。");
+            }
+            if (roll.currentCount >= roll.size) {
+                throw new IllegalStateException("本卷已拍满。");
+            }
+            final int index = roll.currentCount;
+            final ShotFrame frame = new ShotFrame(
+                    "frame-" + roll.rollId + "-" + index, roll.rollId, index,
+                    originalPath, null, roll.rollId + "_" + index);
+            roll.frames.add(frame);
+            roll.currentCount++;
+            if (roll.currentCount >= roll.size) {
+                roll.status = STATUS_READY_TO_DEVELOP;
+            }
+            saveLocked(ctx);
+            return frame;
+        }
+    }
+
+    /** Change the film of a roll that has not started developing. */
+    public static void setRollFilm(Context ctx, String rollId, String filmStock, String printStock)
+            throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (STATUS_DEVELOPING.equals(roll.status) || STATUS_DEVELOPED.equals(roll.status)) {
+                throw new IllegalStateException("冲洗开始后不能换胶片。");
+            }
+            roll.filmStock = filmStock;
+            roll.printStock = printStock;
+            roll.name = FilmPresets.byFilm(filmStock).displayName
+                    + " · " + roll.size + "张 · "
+                    + new SimpleDateFormat("MM-dd", Locale.US).format(new Date(roll.createdAt));
+            saveLocked(ctx);
+        }
+    }
+
+    /** End the roll early (secondary confirmation is the UI's job). */
+    public static void cutRoll(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (!STATUS_SHOOTING.equals(roll.status)) {
+                throw new IllegalStateException("本卷不在拍摄中。");
+            }
+            if (roll.currentCount == 0) {
+                throw new IllegalStateException("本卷还没拍，不能剪片。");
+            }
+            roll.status = STATUS_READY_TO_DEVELOP;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Drop a roll that has no shots (change film/size before shooting). */
+    public static void abandonEmptyRoll(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) return;
+            if (roll.currentCount != 0) {
+                throw new IllegalStateException("本卷已有照片，不能丢弃。");
+            }
+            rolls.remove(roll);
+            saveLocked(ctx);
+        }
+    }
+
+    public static void setRollStatus(Context ctx, String rollId, String status) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            roll.status = status;
+            saveLocked(ctx);
+        }
+    }
+
+    public static void setDevelopEndsAt(Context ctx, String rollId, long endsAt) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            roll.developEndsAt = endsAt;
+            saveLocked(ctx);
+        }
+    }
+
+    public static void setDevelopTotalMs(Context ctx, String rollId, long totalMs) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            roll.developTotalMs = totalMs;
+            saveLocked(ctx);
+        }
+    }
+
+    public static void setDevelopDone(Context ctx, String rollId, boolean done) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            roll.developDone = done;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Record one scanned frame's finished photo (album Uri). */
+    public static void setFrameFinished(Context ctx, String rollId, int frameIndex, String finishedUri)
+            throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            for (ShotFrame f : roll.frames) {
+                if (f.frameIndex == frameIndex) {
+                    f.finishedUri = finishedUri;
+                    saveLocked(ctx);
+                    return;
+                }
+            }
+            throw new IllegalStateException("第 " + frameIndex + " 张底片不存在。");
+        }
+    }
+
+    /**
+     * Cycle the film to the next preset. If a roll is shooting (or waiting
+     * to develop) the roll's film changes with it -- the film is a
+     * render-time parameter, so this is safe until developing starts. The
+     * preference is kept in sync so the next roll starts on the same film.
+     */
+    public static FilmPresets.Preset cycleFilmPreset(Context ctx) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            FilmRoll active = null;
+            for (FilmRoll r : rolls) {
+                if (isActive(r.status)) {
+                    active = r;
+                    break;
+                }
+            }
+            final String effective = (active != null
+                    && (STATUS_SHOOTING.equals(active.status)
+                    || STATUS_READY_TO_DEVELOP.equals(active.status)))
+                    ? active.filmStock : getFilmPreset(ctx);
+            final FilmPresets.Preset next = FilmPresets.nextAfter(effective);
+            if (active != null
+                    && (STATUS_SHOOTING.equals(active.status)
+                    || STATUS_READY_TO_DEVELOP.equals(active.status))) {
+                setRollFilm(ctx, active.rollId, next.filmStock, next.printStock);
+            }
+            setFilmPreset(ctx, next.filmStock);
+            return next;
+        }
+    }
+}
