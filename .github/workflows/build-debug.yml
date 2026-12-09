@@ -28,7 +28,7 @@ name: build-debug
 
 on:
   push:
-    branches: [main, 'feat/**', 'ci/**']
+    branches: [main, 'feat/**', 'ci/**', 'phase-*/**']
   workflow_dispatch:
 
 permissions:
