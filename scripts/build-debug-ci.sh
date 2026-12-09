@@ -20,6 +20,15 @@
 # follow-up port; it is not attempted here because that script also assumes
 # a Termux clang and Termux $PREFIX.
 #
+# The toolchain also cannot run verbatim: build-engine.sh, build-native.sh
+# and build-fotu.sh all call bare `clang++` with -nostdinc++ and NDK 28's
+# libc++ headers, which require Clang 16+. On Termux that is Termux's own
+# recent clang; on the Ubuntu runner bare clang++ is the preinstalled
+# clang 14, which cannot parse those headers ("'std' is not a class" +
+# "Libc++ only supports Clang 16 and later"). setup_toolchain() below
+# points bare clang++ at the NDK's own Clang 19 instead, without touching
+# the protected upstream scripts.
+#
 # The one step that cannot run verbatim is the packaging in build-apk.sh:
 # it calls `aapt` (removed from build-tools 36; only aapt2 ships) and copies
 # the finished APK to /sdcard/Download. The packaging below is therefore a
@@ -82,9 +91,24 @@ setup_engine() {
   [ -e "$HOME/SpektraLab-android-adreno" ] || ln -s "$eng_dir" "$HOME/SpektraLab-android-adreno"
 }
 
+setup_toolchain() {
+  # Upstream scripts call bare `clang++` (see header). Make it resolve to
+  # the NDK's own clang, and fail loudly if it is still too old — a silent
+  # fallback to the runner's clang 14 is exactly what broke build #5.
+  local ndk_bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  [ -x "$ndk_bin/clang++" ] || fail "NDK clang++ not found at $ndk_bin/clang++"
+  export PATH="$ndk_bin:$PATH"
+  local ver major
+  ver="$(clang++ --version | head -1)"
+  log "toolchain: $ver"
+  major="$(clang++ --version | sed -n 's/.*clang version \([0-9][0-9]*\)\..*/\1/p' | head -1)"
+  [ -n "$major" ] && [ "$major" -ge 16 ] || fail "clang++ too old for NDK 28 libc++ (need >= 16, got: $ver)"
+}
+
 setup_compat() {
   setup_links
   setup_engine
+  setup_toolchain
 }
 
 setup_vendor_prefix() {
