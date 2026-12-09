@@ -1,6 +1,7 @@
 package app.spektralab;
 
 import android.content.Context;
+import android.os.Looper;
 import android.util.AttributeSet;
 import android.view.TextureView;
 
@@ -33,14 +34,24 @@ public class AutoFitTextureView extends TextureView {
         super(context, attrs);
     }
 
-    /** Set the aspect ratio this view must keep (the preview buffer size). */
+    /** Set the aspect ratio this view must keep (the preview buffer size).
+     *  Thread-safe: createSession calls this from the camera handler thread
+     *  ("phase1-camera"), and requestLayout() may only run on the main
+     *  thread -- calling it directly crashed every camera open with
+     *  CalledFromWrongThreadException. The ratio fields are written before
+     *  the post, so the layout pass sees the new ratio. */
     public void setAspectRatio(int width, int height) {
         if (width < 0 || height < 0) {
             throw new IllegalArgumentException("Size cannot be negative.");
         }
+        if (ratioWidth == width && ratioHeight == height) return;
         ratioWidth = width;
         ratioHeight = height;
-        requestLayout();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            requestLayout();
+        } else {
+            post(this::requestLayout);
+        }
     }
 
     @Override
