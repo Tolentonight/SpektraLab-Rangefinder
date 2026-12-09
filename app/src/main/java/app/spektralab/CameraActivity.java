@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -18,6 +19,7 @@ import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.DngCreator;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
@@ -29,6 +31,8 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.util.Range;
+import android.util.Rational;
 import android.util.Size;
 import android.util.SparseIntArray;
 import android.view.Gravity;
@@ -37,9 +41,12 @@ import android.view.TextureView;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import app.spektralab.engine.FotuFilm;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -97,6 +104,49 @@ public class CameraActivity extends Activity {
     private String selectedPaper;
     private MediaActionSound shutterSound;
 
+    /** Detail pass: device capability caps, read once per open (see
+     *  readCaps). Every control button checks its cap before acting, so a
+     *  phone that cannot do something never offers it. */
+    private Range<Integer> evRange;
+    private Rational evStep;
+    private boolean hasFlash;
+    private int[] awbModes;
+    private boolean canMeterRegions;
+    private Rect activeArray;
+    private boolean manualSensor;
+    private Range<Long> exposureRange;
+    private Range<Integer> isoRange;
+    private float maxZoom = 1f;
+    private long minFrameDurationNs = 33_333_333L;
+    /** Detail pass: the three rear lenses, resolved per open (see
+     *  resolveLenses). mainId is the CDD primary rear camera; wideId and
+     *  teleId are the rear cameras with the smallest / largest 35 mm
+     *  equivalent focal length. When a bucket has no distinct camera,
+     *  teleZoom carries the digital-zoom ratio instead. */
+    private String wideId;
+    private String mainId;
+    private String teleId;
+    private float teleZoom = 1f;
+    private float zoomFactor = 1f;
+    private Surface previewSurface;
+    /** Detail pass: the Fotufilm catalog, read once per page, for the
+     *  engine-2 film button and its display names. */
+    private List<FotuFilm.Stock> fotuStocks;
+    /** Detail pass: the shooting-control buttons and the settings panel
+     *  (gear). The panel holds the realistic-mode switch, which used to
+     *  live as a pill on the home screen. */
+    private Button evButton;
+    private Button flashButton;
+    private Button wbButton;
+    private Button meteringButton;
+    private Button shutterSpeedButton;
+    private Button isoButton;
+    private Button lensButton;
+    private Button engineButton;
+    private Button gearButton;
+    private LinearLayout settingsPanel;
+    private Button realisticToggleButton;
+
     private boolean permissionGranted = false;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
@@ -129,11 +179,23 @@ public class CameraActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUi();
-        // Phase 2: the mode switch (MainActivity's "拟真" pill) and the
-        // film the next immediate render -- or the next roll -- starts on.
+        // Phase 2: the mode switch (now in this page's settings panel, not
+        // the home pill) and the film the next immediate render -- or the
+        // next roll -- starts on, for the active engine. The Fotufilm
+        // fallback is the catalog's first stock; an empty catalog means no
+        // Fotufilm stocks shipped, and the engine switch then has nothing
+        // to switch to.
         realisticMode = FilmRollStore.isRealisticMode(this);
-        selectedFilm = FilmRollStore.getFilmPreset(this);
+        fotuStocks = FotuFilm.readCatalog(this);
+        final String fotuFallback = fotuStocks.isEmpty() ? null
+                : FotuFilm.PREFIX + fotuStocks.get(0).id;
+        selectedFilm = FilmRollStore.getActiveFilmPreset(this, fotuFallback);
         selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        // Detail pass: resolve the three lenses and read the chosen
+        // camera's caps before anything opens, so the control buttons are
+        // correct from the first frame.
+        resolveLensesAndCaps();
+        refreshControlButtons();
         shutterSound = new MediaActionSound();
         shutterSound.load(MediaActionSound.SHUTTER_CLICK);
         if (checkSelfPermission(Manifest.permission.CAMERA)
@@ -152,6 +214,7 @@ public class CameraActivity extends Activity {
         if (permissionGranted && !rendering && cameraDevice == null) {
             startCameraWhenReady();
         }
+        refreshControlButtons();
         refreshRollUi();
     }
 
@@ -234,7 +297,89 @@ public class CameraActivity extends Activity {
         cutButton.setVisibility(View.GONE);
         cutButton.setOnClickListener(v -> confirmCut());
         topRow.addView(cutButton, rowBtnLp());
+        // Detail pass: the settings gear. It opens the panel below, which
+        // holds the realistic-mode switch (moved in from the home pill).
+        gearButton = new Button(this);
+        gearButton.setText("设置");
+        gearButton.setOnClickListener(v -> {
+            if (settingsPanel != null) {
+                settingsPanel.setVisibility(
+                        settingsPanel.getVisibility() == View.VISIBLE
+                                ? View.GONE : View.VISIBLE);
+            }
+        });
+        topRow.addView(gearButton, rowBtnLp());
         bottom.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+        // Detail pass: the shooting controls, one small button each, in a
+        // horizontal scroll -- exposure, flash, white balance, metering,
+        // shutter, ISO, lens, engine. Each cycles its options and
+        // re-applies them to the live preview. Buttons a device cannot
+        // support are hidden by refreshControlButtons (see readCaps).
+        final HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
+        final LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER);
+        evButton = controlBtn("曝光 ±0");
+        evButton.setOnClickListener(v -> cycleEv());
+        controlsRow.addView(evButton);
+        flashButton = controlBtn("闪光：关");
+        flashButton.setOnClickListener(v -> cycleFlash());
+        controlsRow.addView(flashButton);
+        wbButton = controlBtn("白平衡：自动");
+        wbButton.setOnClickListener(v -> cycleWb());
+        controlsRow.addView(wbButton);
+        meteringButton = controlBtn("测光：矩阵");
+        meteringButton.setOnClickListener(v -> cycleMetering());
+        controlsRow.addView(meteringButton);
+        shutterSpeedButton = controlBtn("快门：自动");
+        shutterSpeedButton.setOnClickListener(v -> cycleShutter());
+        controlsRow.addView(shutterSpeedButton);
+        isoButton = controlBtn("ISO：自动");
+        isoButton.setOnClickListener(v -> cycleIso());
+        controlsRow.addView(isoButton);
+        lensButton = controlBtn("镜头：主");
+        lensButton.setOnClickListener(v -> cycleLens());
+        controlsRow.addView(lensButton);
+        engineButton = controlBtn("引擎：SpektraLab");
+        engineButton.setOnClickListener(v -> switchEngine());
+        controlsRow.addView(engineButton);
+        controlsScroll.addView(controlsRow,
+                new LinearLayout.LayoutParams(-2, -2));
+        final LinearLayout.LayoutParams controlsLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        controlsLp.topMargin = dp(8);
+        bottom.addView(controlsScroll, controlsLp);
+        // Detail pass: the settings panel, hidden until the gear opens it.
+        // The realistic-mode switch lives here now, not on the home screen:
+        // it belongs to the camera, and the home screen no longer carries it.
+        settingsPanel = new LinearLayout(this);
+        settingsPanel.setOrientation(LinearLayout.VERTICAL);
+        settingsPanel.setVisibility(View.GONE);
+        realisticToggleButton = new Button(this);
+        realisticToggleButton.setTextSize(13);
+        realisticToggleButton.setOnClickListener(v -> {
+            final boolean next = !FilmRollStore.isRealisticMode(CameraActivity.this);
+            FilmRollStore.setRealisticMode(CameraActivity.this, next);
+            realisticMode = next;
+            Toast.makeText(getApplicationContext(), next
+                    ? "拟真模式已开：拍完不直接出片，按胶卷走。"
+                    : "拟真模式已关：拍完即出片。", Toast.LENGTH_SHORT).show();
+            refreshControlButtons();
+            refreshRollUi();
+        });
+        settingsPanel.addView(realisticToggleButton,
+                new LinearLayout.LayoutParams(-1, -2));
+        final TextView settingsNote = new TextView(this);
+        settingsNote.setText("拟真模式开：快门只存原片，不弹预览，不进相册；"
+                + "满卷或剪片后去冲洗室冲洗。关：拍完即渲染出片。");
+        settingsNote.setTextSize(11);
+        settingsNote.setTextColor(0xFFBBBBBB);
+        settingsNote.setPadding(0, dp(4), 0, 0);
+        settingsPanel.addView(settingsNote, new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams panelLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        panelLp.topMargin = dp(8);
+        bottom.addView(settingsPanel, panelLp);
         statusText = new TextView(this);
         statusText.setText("取景中");
         statusText.setTextColor(0xFFFFFFFF);
@@ -263,6 +408,34 @@ public class CameraActivity extends Activity {
         return lp;
     }
 
+    /** Detail pass: one small control button for the scrollable row. */
+    private Button controlBtn(String text) {
+        final Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(12);
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, -2);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    /** Detail pass: the film's display name for the active engine. The
+     *  engine-1 list is FilmPresets; a fotu: stock looks its name up in
+     *  the catalog (read once in onCreate). */
+    private String filmDisplayName(String stock) {
+        if (stock != null && FotuFilm.isFotu(stock)) {
+            final String id = FotuFilm.idOf(stock);
+            if (fotuStocks != null) {
+                for (FotuFilm.Stock s : fotuStocks) {
+                    if (s.id.equals(id)) return s.name;
+                }
+            }
+            return id;
+        }
+        return FilmPresets.byFilm(stock).displayName;
+    }
+
     private void setStatus(final String text) {
         if (statusText != null) statusText.setText(text);
     }
@@ -278,7 +451,7 @@ public class CameraActivity extends Activity {
     private void refreshRollUi() {
         if (filmButton == null || rollButton == null || cutButton == null) return;
         if (!realisticMode) {
-            filmButton.setText(FilmPresets.byFilm(selectedFilm).displayName);
+            filmButton.setText(filmDisplayName(selectedFilm));
             rollButton.setText("胶卷");
             cutButton.setVisibility(View.GONE);
             if (!rendering) shutterButton.setEnabled(true);
@@ -293,14 +466,14 @@ public class CameraActivity extends Activity {
             currentRoll = null;
         }
         if (currentRoll == null) {
-            filmButton.setText(FilmPresets.byFilm(selectedFilm).displayName);
+            filmButton.setText(filmDisplayName(selectedFilm));
             rollButton.setText("装卷");
             cutButton.setVisibility(View.GONE);
             shutterButton.setEnabled(false);
             if (!rendering) setStatus("没有胶卷，去胶卷页装一卷。");
             return;
         }
-        filmButton.setText(FilmPresets.byFilm(currentRoll.filmStock).displayName);
+        filmButton.setText(filmDisplayName(currentRoll.filmStock));
         if (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)) {
             rollButton.setText("胶卷 " + currentRoll.currentCount + "/" + currentRoll.size);
             cutButton.setVisibility(currentRoll.currentCount > 0 ? View.VISIBLE : View.GONE);
@@ -321,19 +494,558 @@ public class CameraActivity extends Activity {
         }
     }
 
-    /** Phase 2: cycle the film preset (the roll's film until developing). */
+    /** Detail pass: cycle the film preset for the ACTIVE engine (the roll's
+     *  film until developing). Engine 1 cycles FilmPresets; engine 2 cycles
+     *  the Fotufilm catalog. The engine switch (switchEngine) is what
+     *  changes engines; this button never jumps engines on its own. */
     private void cycleFilm() {
         try {
-            final FilmPresets.Preset next = FilmRollStore.cycleFilmPreset(this);
-            selectedFilm = next.filmStock;
-            selectedPaper = next.printStock;
-            Toast.makeText(getApplicationContext(), "胶片：" + next.displayName,
-                    Toast.LENGTH_SHORT).show();
+            if (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM) {
+                final String next = FilmRollStore.cycleFotuFilmPreset(
+                        this, fotuStocks, fotuFallback());
+                selectedFilm = next;
+                // The Fotufilm render path ignores printStock (it uses the
+                // stock's default medium); the paper stays the default.
+                selectedPaper = FilmRenderService.DEFAULT_PAPER;
+                Toast.makeText(getApplicationContext(), "胶片：" + filmDisplayName(next),
+                        Toast.LENGTH_SHORT).show();
+            } else {
+                final FilmPresets.Preset next = FilmRollStore.cycleFilmPreset(this);
+                selectedFilm = next.filmStock;
+                selectedPaper = next.printStock;
+                Toast.makeText(getApplicationContext(), "胶片：" + next.displayName,
+                        Toast.LENGTH_SHORT).show();
+            }
+            refreshControlButtons();
             refreshRollUi();
         } catch (Throwable t) {
             Toast.makeText(getApplicationContext(), "换片失败：" + t.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** The Fotufilm fallback: the catalog's first stock, or null when the
+     *  catalog is empty (no Fotufilm stocks shipped). */
+    private String fotuFallback() {
+        if (fotuStocks == null || fotuStocks.isEmpty()) return null;
+        return FotuFilm.PREFIX + fotuStocks.get(0).id;
+    }
+
+    // ------------------------------------------------------------------
+    // Detail pass: shooting controls (exposure, flash, white balance,
+    // metering, shutter, ISO, lens, engine) and the settings panel.
+    // ------------------------------------------------------------------
+
+    /** Bring every control button's text and visibility in line with the
+     *  stored settings and the device caps (readCaps). Called on entry,
+     *  after the camera opens, and after any control changes. In manual
+     *  exposure the AE-only controls (exposure compensation, flash,
+     *  metering) stay visible but read "手动" and do nothing when tapped:
+     *  hiding them would look like the row broke. */
+    private void refreshControlButtons() {
+        if (evButton == null) return;
+        final boolean manual = CameraSettings.isManual(this);
+        evButton.setText("曝光 " + (manual ? "手动"
+                : CameraSettings.evLabel(CameraSettings.getEv(this))));
+        evButton.setVisibility(evRange == null ? View.GONE : View.VISIBLE);
+        flashButton.setText("闪光：" + (manual ? "手动"
+                : CameraSettings.flashLabel(CameraSettings.getFlash(this))));
+        flashButton.setVisibility(hasFlash ? View.VISIBLE : View.GONE);
+        wbButton.setText("白平衡：" + CameraSettings.wbLabel(CameraSettings.getWb(this)));
+        wbButton.setVisibility(awbModes == null || awbModes.length == 0
+                ? View.GONE : View.VISIBLE);
+        meteringButton.setText("测光：" + (manual ? "手动"
+                : CameraSettings.meteringLabel(CameraSettings.getMetering(this))));
+        meteringButton.setVisibility(canMeterRegions ? View.VISIBLE : View.GONE);
+        shutterSpeedButton.setText("快门："
+                + CameraSettings.shutterLabel(CameraSettings.getShutterNs(this)));
+        shutterSpeedButton.setVisibility(manualSensor ? View.VISIBLE : View.GONE);
+        isoButton.setText("ISO：" + (CameraSettings.getIso(this) == CameraSettings.ISO_AUTO
+                ? "自动" : String.valueOf(CameraSettings.getIso(this))));
+        isoButton.setVisibility(manualSensor ? View.VISIBLE : View.GONE);
+        lensButton.setText("镜头：" + CameraSettings.lensLabel(CameraSettings.getLens(this)));
+        engineButton.setText("引擎："
+                + (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
+                ? "Fotufilm" : "SpektraLab"));
+        engineButton.setVisibility(
+                fotuStocks == null || fotuStocks.isEmpty() ? View.GONE : View.VISIBLE);
+        if (realisticToggleButton != null) {
+            realisticToggleButton.setText("拟真模式：" + (realisticMode ? "开" : "关"));
+        }
+    }
+
+    private void cycleEv() {
+        if (evRange == null || evStep == null) return;
+        if (CameraSettings.isManual(this)) {
+            Toast.makeText(getApplicationContext(), "手动曝光下没有曝光补偿。",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final float cur = CameraSettings.getEv(this);
+        float next = CameraSettings.EV_OPTIONS[0];
+        for (int i = 0; i < CameraSettings.EV_OPTIONS.length; i++) {
+            if (CameraSettings.EV_OPTIONS[i] == cur) {
+                next = CameraSettings.EV_OPTIONS[(i + 1) % CameraSettings.EV_OPTIONS.length];
+                break;
+            }
+        }
+        // Clamp to the device range: a phone whose range is only +/-1 never
+        // offers +/-2, and a stored value past the range snaps back.
+        final float step = evStep.floatValue();
+        final float lo = evRange.getLower() * step;
+        final float hi = evRange.getUpper() * step;
+        if (next < lo) next = lo;
+        if (next > hi) next = hi;
+        CameraSettings.setEv(this, next);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private void cycleFlash() {
+        if (!hasFlash) return;
+        if (CameraSettings.isManual(this)) {
+            Toast.makeText(getApplicationContext(), "手动曝光下闪光灯不可用。",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CameraSettings.setFlash(this, (CameraSettings.getFlash(this) + 1) % 3);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private void cycleWb() {
+        if (awbModes == null || awbModes.length == 0) return;
+        // Cycle only the modes this device actually offers.
+        final int cur = CameraSettings.getWb(this);
+        int at = -1;
+        for (int i = 0; i < CameraSettings.WB_OPTIONS.length; i++) {
+            if (CameraSettings.WB_OPTIONS[i] == cur) {
+                at = i;
+                break;
+            }
+        }
+        int next = CameraSettings.WB_OPTIONS[0];
+        for (int tries = 0; tries < CameraSettings.WB_OPTIONS.length; tries++) {
+            final int cand = CameraSettings.WB_OPTIONS[
+                    (at + 1 + tries) % CameraSettings.WB_OPTIONS.length];
+            if (containsInt(awbModes, cand)) {
+                next = cand;
+                break;
+            }
+        }
+        CameraSettings.setWb(this, next);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private void cycleMetering() {
+        if (!canMeterRegions) return;
+        if (CameraSettings.isManual(this)) {
+            Toast.makeText(getApplicationContext(), "手动曝光下测光模式不可用。",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CameraSettings.setMetering(this, (CameraSettings.getMetering(this) + 1) % 3);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private void cycleShutter() {
+        if (!manualSensor || exposureRange == null) return;
+        final long cur = CameraSettings.getShutterNs(this);
+        long next;
+        if (cur == CameraSettings.SHUTTER_AUTO) {
+            // First manual speed: the available speed nearest 1/60 s, not
+            // the fastest -- 1/8000 at ISO 100 would open on a black preview.
+            next = nearestAvailableShutter(CameraSettings.DEFAULT_MANUAL_EXPOSURE_NS);
+        } else {
+            next = CameraSettings.SHUTTER_AUTO;
+            boolean past = false;
+            for (long option : CameraSettings.SHUTTER_OPTIONS_NS) {
+                if (!past) {
+                    if (option == cur) past = true;
+                    continue;
+                }
+                if (inRange(exposureRange, option)) {
+                    next = option;
+                    break;
+                }
+            }
+        }
+        CameraSettings.setShutterNs(this, next);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private long nearestAvailableShutter(long targetNs) {
+        long best = CameraSettings.SHUTTER_AUTO;
+        long bestDiff = Long.MAX_VALUE;
+        for (long option : CameraSettings.SHUTTER_OPTIONS_NS) {
+            if (!inRange(exposureRange, option)) continue;
+            final long diff = Math.abs(option - targetNs);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = option;
+            }
+        }
+        return best;
+    }
+
+    private void cycleIso() {
+        if (!manualSensor || isoRange == null) return;
+        final int cur = CameraSettings.getIso(this);
+        int next = CameraSettings.ISO_AUTO;
+        if (cur == CameraSettings.ISO_AUTO) {
+            next = inRangeInt(isoRange, CameraSettings.DEFAULT_MANUAL_ISO)
+                    ? CameraSettings.DEFAULT_MANUAL_ISO : firstAvailableIso();
+        } else {
+            boolean past = false;
+            for (int option : CameraSettings.ISO_OPTIONS) {
+                if (!past) {
+                    if (option == cur) past = true;
+                    continue;
+                }
+                if (inRangeInt(isoRange, option)) {
+                    next = option;
+                    break;
+                }
+            }
+        }
+        CameraSettings.setIso(this, next);
+        refreshControlButtons();
+        refreshPreview();
+    }
+
+    private int firstAvailableIso() {
+        for (int option : CameraSettings.ISO_OPTIONS) {
+            if (inRangeInt(isoRange, option)) return option;
+        }
+        return CameraSettings.ISO_AUTO;
+    }
+
+    private void cycleLens() {
+        final String cur = CameraSettings.getLens(this);
+        final String next = CameraSettings.LENS_WIDE.equals(cur) ? CameraSettings.LENS_MAIN
+                : CameraSettings.LENS_MAIN.equals(cur) ? CameraSettings.LENS_TELE
+                : CameraSettings.LENS_WIDE;
+        final String nextId = cameraIdForLens(next);
+        final String curId = chosenCameraId();
+        CameraSettings.setLens(this, next);
+        if (nextId != null && nextId.equals(curId)) {
+            // Same physical camera (a single-lens phone, or wide == main):
+            // only the zoom crop can change (tele on the main camera).
+            zoomFactor = chosenZoom();
+            refreshControlButtons();
+            if (zoomFactor > 1.01f) refreshPreview();
+            return;
+        }
+        if (nextId == null) {
+            Toast.makeText(getApplicationContext(), "这台设备没有摄像头。",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        closeCamera();
+        resolveLensesAndCaps();
+        zoomFactor = chosenZoom();
+        refreshControlButtons();
+        startCamera();
+    }
+
+    /** Switch the render engine. The film follows: each engine keeps its
+     *  own last film, so switching back restores the other engine's film
+     *  instead of resetting it to the default. */
+    private void switchEngine() {
+        if (fotuStocks == null || fotuStocks.isEmpty()) {
+            Toast.makeText(getApplicationContext(), "这台设备没有 Fotufilm 胶片。",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int cur = FilmRollStore.getEngine(this);
+        final int next = cur == FilmRollStore.ENGINE_FOTUFILM
+                ? FilmRollStore.ENGINE_SPEKTRALAB : FilmRollStore.ENGINE_FOTUFILM;
+        FilmRollStore.setEngine(this, next);
+        selectedFilm = FilmRollStore.getActiveFilmPreset(this, fotuFallback());
+        selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        Toast.makeText(getApplicationContext(), "引擎："
+                + (next == FilmRollStore.ENGINE_FOTUFILM ? "Fotufilm" : "SpektraLab"),
+                Toast.LENGTH_SHORT).show();
+        refreshControlButtons();
+        refreshRollUi();
+    }
+
+    // ------------------------------------------------------------------
+    // Detail pass: lens resolution, capability caps, and the shared
+    // capture-request builder.
+    // ------------------------------------------------------------------
+
+    /** The camera id for a lens bucket (wide / main / tele), or null when
+     *  no rear camera was found at all. */
+    private String cameraIdForLens(String lens) {
+        if (CameraSettings.LENS_WIDE.equals(lens)) return wideId != null ? wideId : mainId;
+        if (CameraSettings.LENS_TELE.equals(lens)) return teleId != null ? teleId : mainId;
+        return mainId;
+    }
+
+    private String chosenCameraId() {
+        return cameraIdForLens(CameraSettings.getLens(this));
+    }
+
+    /** The digital zoom for the stored lens: 1 unless tele has no distinct
+     *  camera, in which case it is the tele/main focal ratio, clamped to
+     *  the device's max digital zoom. */
+    private float chosenZoom() {
+        if (CameraSettings.LENS_TELE.equals(CameraSettings.getLens(this))
+                && teleId != null && teleId.equals(mainId) && teleZoom > 1f) {
+            return Math.min(teleZoom, maxZoom);
+        }
+        return 1f;
+    }
+
+    /** Resolve the three rear lenses and read the chosen camera's caps,
+     *  without opening the camera. Called once in onCreate (so the control
+     *  buttons are correct from the first frame) and again on every lens
+     *  switch. The main lens is the CDD primary rear camera (lowest
+     *  numeric rear id); wide and tele are the rear cameras with the
+     *  smallest / largest 35 mm equivalent focal length (diagonal crop
+     *  factor). A logical multi-camera reports every physical focal
+     *  length at once, so its widest focal is its wide and its longest
+     *  focal is its tele -- and when tele has no camera of its own, the
+     *  zoom ratio carries it instead. */
+    private void resolveLensesAndCaps() {
+        try {
+            final CameraManager manager =
+                    (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            final String[] ids = manager.getCameraIdList();
+            String firstId = null;
+            String main = null;
+            int mainNum = Integer.MAX_VALUE;
+            final java.util.Map<String, Float> widestEquiv = new java.util.HashMap<>();
+            final java.util.Map<String, Float> longestEquiv = new java.util.HashMap<>();
+            for (String id : ids) {
+                if (firstId == null) firstId = id;
+                final CameraCharacteristics c = manager.getCameraCharacteristics(id);
+                final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing == null
+                        || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                final int num = parseCameraId(id);
+                if (main == null || num < mainNum) {
+                    main = id;
+                    mainNum = num;
+                }
+                final float[] focals = c.get(
+                        CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                final android.util.SizeF sensor = c.get(
+                        CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                if (focals == null || focals.length == 0 || sensor == null
+                        || sensor.getWidth() <= 0 || sensor.getHeight() <= 0) continue;
+                final float crop = 43.27f
+                        / (float) Math.hypot(sensor.getWidth(), sensor.getHeight());
+                float lo = Float.MAX_VALUE;
+                float hi = 0f;
+                for (float f : focals) {
+                    final float equiv = f * crop;
+                    if (equiv < lo) lo = equiv;
+                    if (equiv > hi) hi = equiv;
+                }
+                widestEquiv.put(id, lo);
+                longestEquiv.put(id, hi);
+            }
+            mainId = main != null ? main : firstId;
+            wideId = mainId;
+            teleId = mainId;
+            teleZoom = 1f;
+            float wideEquiv = widestEquiv.containsKey(mainId)
+                    ? widestEquiv.get(mainId) : Float.MAX_VALUE;
+            float teleEquiv = longestEquiv.containsKey(mainId)
+                    ? longestEquiv.get(mainId) : 0f;
+            for (String id : widestEquiv.keySet()) {
+                if (widestEquiv.get(id) < wideEquiv) {
+                    wideEquiv = widestEquiv.get(id);
+                    wideId = id;
+                }
+            }
+            for (String id : longestEquiv.keySet()) {
+                if (longestEquiv.get(id) > teleEquiv) {
+                    teleEquiv = longestEquiv.get(id);
+                    teleId = id;
+                }
+            }
+            if (teleId != null && teleId.equals(mainId) && teleEquiv > 0f) {
+                final Float mainWide = widestEquiv.get(mainId);
+                if (mainWide != null && mainWide > 0f && teleEquiv > mainWide) {
+                    teleZoom = teleEquiv / mainWide;
+                }
+            }
+            readCaps(manager, chosenCameraId());
+        } catch (Throwable ignored) {
+            // The open path reports the same failure loudly; here the
+            // buttons just stay in their defaults (caps null = hidden).
+            mainId = null;
+            wideId = null;
+            teleId = null;
+        }
+    }
+
+    /** Read the chosen camera's capability caps. Anything unknown stays
+     *  null / false, and refreshControlButtons hides the control that
+     *  needs it -- a phone that cannot do something never offers it. */
+    private void readCaps(CameraManager manager, String cameraId) {
+        evRange = null;
+        evStep = null;
+        hasFlash = false;
+        awbModes = null;
+        canMeterRegions = false;
+        activeArray = null;
+        manualSensor = false;
+        exposureRange = null;
+        isoRange = null;
+        maxZoom = 1f;
+        if (manager == null || cameraId == null) return;
+        try {
+            final CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            evRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+            evStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+            final Boolean flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            hasFlash = flash != null && flash;
+            awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+            final Integer maxRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            canMeterRegions = maxRegions != null && maxRegions >= 1;
+            activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            final int[] caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+            if (caps != null) {
+                for (int cap : caps) {
+                    if (cap == CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) {
+                        manualSensor = true;
+                    }
+                }
+            }
+            exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            final Float zoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            if (zoom != null && zoom > 1f) maxZoom = zoom;
+        } catch (Throwable ignored) {
+            // Caps stay null/false; the buttons hide themselves.
+        }
+    }
+
+    /** One place that turns the stored settings into a capture request.
+     *  Used by the preview repeating request and by the still capture, so
+     *  what the user sees is what the still gets. */
+    private void applyCaptureSettings(CaptureRequest.Builder b) {
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+        final int af = continuousPictureAfMode();
+        if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
+        if (zoomFactor > 1.01f && activeArray != null) {
+            b.set(CaptureRequest.SCALER_CROP_REGION, cropRect(zoomFactor));
+        }
+        final long shutterNs = CameraSettings.getShutterNs(this);
+        final int iso = CameraSettings.getIso(this);
+        final boolean manual = manualSensor
+                && (shutterNs != CameraSettings.SHUTTER_AUTO
+                || iso != CameraSettings.ISO_AUTO);
+        if (manual) {
+            // Manual exposure: AE off, both halves sent explicitly. The
+            // flash is an AE feature and stays off here (the button reads
+            // "手动"). The frame duration must cover the exposure, and
+            // never go below the sensor's minimum for this preview size.
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+            final long exposure = shutterNs != CameraSettings.SHUTTER_AUTO
+                    ? shutterNs : CameraSettings.DEFAULT_MANUAL_EXPOSURE_NS;
+            final int sensitivity = iso != CameraSettings.ISO_AUTO
+                    ? iso : CameraSettings.DEFAULT_MANUAL_ISO;
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity);
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION,
+                    Math.max(exposure, minFrameDurationNs));
+        } else {
+            // Auto exposure: the AE mode carries the flash choice. A stored
+            // flash choice on a flash-less device is ignored, not sent.
+            final int flash = hasFlash ? CameraSettings.getFlash(this) : CameraSettings.FLASH_OFF;
+            final int aeMode;
+            if (flash == CameraSettings.FLASH_ON) {
+                aeMode = CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH;
+            } else if (flash == CameraSettings.FLASH_AUTO) {
+                aeMode = CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH;
+            } else {
+                aeMode = CameraMetadata.CONTROL_AE_MODE_ON;
+            }
+            b.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
+            final float ev = CameraSettings.getEv(this);
+            if (evRange != null && evStep != null && ev != 0f) {
+                final int steps = Math.round(ev / evStep.floatValue());
+                final int clamped = Math.max(evRange.getLower(),
+                        Math.min(evRange.getUpper(), steps));
+                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped);
+            }
+            if (canMeterRegions && activeArray != null) {
+                final MeteringRectangle[] regions =
+                        meteringRegions(CameraSettings.getMetering(this));
+                if (regions != null) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
+            }
+        }
+        // White balance is independent of AE: it applies in manual too.
+        final int wb = CameraSettings.getWb(this);
+        if (awbModes != null && containsInt(awbModes, wb)) {
+            b.set(CaptureRequest.CONTROL_AWB_MODE, wb);
+        }
+    }
+
+    /** The centre crop for a digital zoom factor, in active-array
+     *  coordinates. Width and height are aligned to 2 (some sensors
+     *  reject odd crop edges). */
+    private Rect cropRect(float zoom) {
+        final Rect a = activeArray;
+        final int w = (int) (a.width() / zoom);
+        final int h = (int) (a.height() / zoom);
+        final int cw = Math.max(2, w & ~1);
+        final int ch = Math.max(2, h & ~1);
+        final int left = a.left + (a.width() - cw) / 2;
+        final int top = a.top + (a.height() - ch) / 2;
+        return new Rect(left, top, left + cw, top + ch);
+    }
+
+    /** The AE metering rectangle for a metering mode, in active-array
+     *  coordinates. Matrix is null (no override -- the device's own
+     *  full-frame metering). Centre is the middle 50%, spot the middle
+     *  10%, both at full weight. */
+    private MeteringRectangle[] meteringRegions(int mode) {
+        if (mode == CameraSettings.METERING_MATRIX) return null;
+        final Rect a = activeArray;
+        final float frac = mode == CameraSettings.METERING_SPOT ? 0.10f : 0.50f;
+        final int w = (int) (a.width() * frac);
+        final int h = (int) (a.height() * frac);
+        final int left = a.left + (a.width() - w) / 2;
+        final int top = a.top + (a.height() - h) / 2;
+        return new MeteringRectangle[]{
+                new MeteringRectangle(new Rect(left, top, left + w, top + h), 1000)};
+    }
+
+    /** Re-issue the preview repeating request with the current settings
+     *  (after a control changes). A no-op until the session exists, and a
+     *  failed re-issue leaves the old repeating request running -- the
+     *  still capture applies the same settings, so the photo is right
+     *  even if the preview lags one change behind. */
+    private void refreshPreview() {
+        if (captureSession == null || previewSurface == null || cameraDevice == null) return;
+        try {
+            captureSession.setRepeatingRequest(
+                    buildPreviewRequest(previewSurface), null, cameraHandler);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean containsInt(int[] arr, int v) {
+        if (arr == null) return false;
+        for (int x : arr) if (x == v) return true;
+        return false;
+    }
+
+    private static boolean inRange(Range<Long> r, long v) {
+        return r != null && v >= r.getLower() && v <= r.getUpper();
+    }
+
+    private static boolean inRangeInt(Range<Integer> r, int v) {
+        return r != null && v >= r.getLower() && v <= r.getUpper();
     }
 
     /** Phase 2: early cut, with a second confirmation. */
@@ -450,46 +1162,23 @@ public class CameraActivity extends Activity {
 
     private void startCamera() {
         if (cameraDevice != null || cameraOpening || !permissionGranted) return;
+        refreshControlButtons();
         startCameraThread();
         try {
             final CameraManager manager =
                     (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-            final String[] ids = manager.getCameraIdList();
-            String firstId = null;
-            String mainId = null;
-            int mainNum = Integer.MAX_VALUE;
-            for (String id : ids) {
-                if (firstId == null) firstId = id;
-                final CameraCharacteristics c = manager.getCameraCharacteristics(id);
-                final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                if (facing == null
-                        || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
-                // Primary rear camera, by the platform's own definition
-                // (Android CDD 2.2.7.2 [7.5/H-1-1], Android 11/12/13):
-                // "The primary rear-facing camera is the rear-facing
-                // camera with the lowest camera ID." Lowest ID wins, not
-                // largest sensor and not list luck. Sensor size is the
-                // wrong key: a telephoto can out-size the main on some
-                // phones, and a logical multi-camera (which the CDD
-                // requires for the primary rear when there is more than
-                // one rear RGB camera, [7.5/H-1-13]) may report no sensor
-                // size at all -- ranking by size would skip it and open a
-                // physical sub-camera directly. Open the logical camera
-                // as-is; the system exposes its wide (main) physical
-                // camera by default. Camera IDs are normally numeric
-                // ("0", "1", ...); a non-numeric id keeps list order
-                // (first rear found wins).
-                final int num = parseCameraId(id);
-                if (mainId == null || num < mainNum) {
-                    mainId = id;
-                    mainNum = num;
-                }
-            }
-            final String cameraId = mainId != null ? mainId : firstId;
+            // Detail pass: the lens was resolved in resolveLensesAndCaps
+            // (onCreate, and again on every lens switch). This only picks
+            // the resolved id for the stored bucket -- the CDD primary rear
+            // camera (lowest numeric rear id) is still the main lens, and
+            // wide / tele are the rear cameras with the smallest / largest
+            // 35 mm equivalent focal length (see resolveLensesAndCaps).
+            final String cameraId = chosenCameraId();
             if (cameraId == null) {
                 showErrorAndFinish("这台设备没有摄像头。");
                 return;
             }
+            zoomFactor = chosenZoom();
             characteristics = manager.getCameraCharacteristics(cameraId);
             final Integer sensor =
                     characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -510,6 +1199,18 @@ public class CameraActivity extends Activity {
             }
             previewSize = pickPreviewSize(
                     map.getOutputSizes(SurfaceTexture.class));
+            // Detail pass: the shortest frame the sensor can do at this
+            // preview size -- the manual-exposure frame duration never goes
+            // below it (see applyCaptureSettings).
+            minFrameDurationNs = 33_333_333L;
+            try {
+                if (previewSize != null) {
+                    final long min = map.getOutputMinFrameDuration(
+                            SurfaceTexture.class, previewSize);
+                    if (min > 0) minFrameDurationNs = min;
+                }
+            } catch (Throwable ignored) {
+            }
             captureReader = ImageReader.newInstance(
                     captureSize.getWidth(), captureSize.getHeight(), format, 2);
             captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
@@ -600,7 +1301,7 @@ public class CameraActivity extends Activity {
                 previewView.setAspectRatio(
                         previewSize.getWidth(), previewSize.getHeight());
             }
-            final Surface previewSurface = new Surface(texture);
+            previewSurface = new Surface(texture);
             final List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
             targets.add(captureReader.getSurface());
@@ -624,16 +1325,23 @@ public class CameraActivity extends Activity {
 
     private void startPreview(Surface previewSurface) {
         try {
-            final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
-                    CameraDevice.TEMPLATE_PREVIEW);
-            builder.addTarget(previewSurface);
-            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-            final int af = continuousPictureAfMode();
-            if (af >= 0) builder.set(CaptureRequest.CONTROL_AF_MODE, af);
-            captureSession.setRepeatingRequest(builder.build(), null, cameraHandler);
+            captureSession.setRepeatingRequest(
+                    buildPreviewRequest(previewSurface), null, cameraHandler);
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机预览启动失败：" + e.getMessage());
         }
+    }
+
+    /** Detail pass: the preview request, built from the stored settings
+     *  (see applyCaptureSettings) so the preview shows the exposure the
+     *  still will get. */
+    private CaptureRequest buildPreviewRequest(Surface previewSurface)
+            throws CameraAccessException {
+        final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
+                CameraDevice.TEMPLATE_PREVIEW);
+        builder.addTarget(previewSurface);
+        applyCaptureSettings(builder);
+        return builder.build();
     }
 
     private int continuousPictureAfMode() {
@@ -658,6 +1366,13 @@ public class CameraActivity extends Activity {
             } catch (Throwable ignored) {
             }
             captureSession = null;
+        }
+        if (previewSurface != null) {
+            try {
+                previewSurface.release();
+            } catch (Throwable ignored) {
+            }
+            previewSurface = null;
         }
         if (cameraDevice != null) {
             try {
@@ -726,9 +1441,10 @@ public class CameraActivity extends Activity {
             final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
             builder.addTarget(captureReader.getSurface());
-            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-            final int af = continuousPictureAfMode();
-            if (af >= 0) builder.set(CaptureRequest.CONTROL_AF_MODE, af);
+            // Detail pass: the still uses the same settings as the preview
+            // (exposure, flash, white balance, metering, manual, zoom), so
+            // what the user sees is what the still gets.
+            applyCaptureSettings(builder);
             if (!captureRaw) {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
             }

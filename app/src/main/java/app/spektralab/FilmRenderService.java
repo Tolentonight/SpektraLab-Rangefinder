@@ -41,18 +41,24 @@ import java.util.Locale;
  * staging buffer is freed as soon as the engine has its own copy. A failure
  * throws IOException with the engine's own message -- never a silent drop.
  *
- * <p>Scope: Phase 1 covers the SpektraLab engine only. A stock id carrying the
- * {@code fotu:} prefix is rejected loudly instead of being sent to the wrong
- * engine (which would die with "bad stock name", see MainActivity.loadRawImage).
- * The Fotufilm branch needs MainActivity's frame-format, grain and view state
- * to build its slots string (MainActivity.fotuSlots), and there is no film
- * picker in this phase to own that state; it arrives with the picker.
+ * <p>Scope: the SpektraLab engine is the default path. A stock id carrying
+ * the {@code fotu:} prefix takes the Fotufilm branch ({@link #renderFotuLocked}):
+ * it needs no SpektraLab session -- FotuFilm.process takes the captured
+ * file by path and the stock's cfg skeleton -- and it is given the same
+ * treatment the editor gives a frame nobody touched: every adjustment at
+ * its default, the stock's default medium, and an empty slots string, so
+ * the engine's own calibration stands (MainActivity.fotuSlots is empty at
+ * rest: fotuFilmGrain defaults false, grain and preflash are 0, the view
+ * and curves are the identity). The two engines share one serial gate
+ * (RENDER_GATE) and one album write, so a Fotufilm frame and a SpektraLab
+ * frame can never render at the same time.
  *
  * <p>The engine is shared with MainActivity, not created here: a second
  * Vulkan device would upload every LUT a second time and hold a second full
  * working set on an 8 GB phone. MainActivity binds its engine (already
  * created by ensureEngine, with its env vars and device probe) before it
  * launches the camera page; this service only ever uses the bound one.
+ * The Fotufilm branch needs no bound engine.
  */
 public final class FilmRenderService {
 
@@ -72,8 +78,11 @@ public final class FilmRenderService {
     private static final int PREVIEW_LONG_EDGE = 2048;
     /** MainActivity.printExposure default (L344). */
     private static final float PRINT_EXPOSURE = 1.00f;
-    /** The tier a finished file is exported at (EXPORT_SIZES). */
-    private static final String EXPORT_TIER = "full";
+    /** MainActivity.FOTU_JPEG_Q (L31703). */
+    private static final float FOTU_JPEG_Q = 0.98f;
+    /** MainActivity.fotuTableCache's cap: the table cache keeps at most
+     *  this many files, oldest deleted first. */
+    private static final int FOTU_TABLE_CACHE_MAX = 160;
 
     // ------------------------------------------------------------------ binding
 
@@ -115,9 +124,11 @@ public final class FilmRenderService {
      * @param context    for the cache dir and the MediaStore write
      * @param sourcePath the captured file: a .dng (RAW path) or a .jpg/.jpeg
      *                   (bitmap path). Anything else is rejected loudly.
-     * @param filmStock  engine-1 film id, or null for the Phase 1 default. A
-     *                   {@code fotu:} id is rejected (see the class note).
-     * @param printStock paper id, or null for the Phase 1 default
+     * @param filmStock  a SpektraLab film id, or a {@code fotu:} stock id
+     *                   for the Fotufilm engine; null for the Phase 1 default
+     * @param printStock paper id (SpektraLab path only), or null for the
+     *                   Phase 1 default; ignored on the Fotufilm path, which
+     *                   uses the stock's default medium
      * @return the album Uri of the finished picture
      * @throws IOException on any failure: missing file, engine refusal,
      *                     export failure, or album write failure
@@ -130,14 +141,11 @@ public final class FilmRenderService {
         }
         final File source = new File(sourcePath);
         if (!source.isFile()) throw new IOException("原图不见了：" + sourcePath);
-        if (filmStock != null && FotuFilm.isFotu(filmStock)) {
-            throw new IllegalArgumentException("Phase 1 只支持 SpektraLab 引擎胶片，不支持 fotufilm（"
-                    + filmStock + "）。fotufilm 需要主界面的片幅/颗粒/视图状态，随选片器在 Phase 2 接入。");
-        }
+        final boolean fotu = filmStock != null && FotuFilm.isFotu(filmStock);
         final String film = (filmStock == null || filmStock.isEmpty()) ? DEFAULT_FILM : filmStock;
         final String paper = (printStock == null || printStock.isEmpty()) ? DEFAULT_PAPER : printStock;
         final SpektraLabEngine engine = sharedEngine;
-        if (engine == null) {
+        if (!fotu && engine == null) {
             throw new IllegalStateException("渲染引擎未就绪：请从主界面重新进入相机。");
         }
         synchronized (RENDER_GATE) {
@@ -145,12 +153,99 @@ public final class FilmRenderService {
             rendering = true;
         }
         try {
+            if (fotu) return renderFotuLocked(context, source, film);
             return renderLocked(context, engine, source, film, paper);
         } finally {
             synchronized (RENDER_GATE) {
                 rendering = false;
             }
         }
+    }
+
+    /**
+     * The Fotufilm branch: one process call, then the same album write as
+     * the SpektraLab path.
+     *
+     * <p>Mirrors MainActivity.fotuDevelopFrom, with the editor's state
+     * replaced by its at-rest defaults: the stock's default medium
+     * (FotuFilm.defaultMedium: the screen for a direct-read stock, else
+     * crystal-archive), every adjustment at 0, FOTU_JPEG_Q, and an empty
+     * slots string. The cfg skeleton must exist for that stock+medium, or
+     * the failure says so instead of dying inside the native call.
+     * maxEdge is 0 (keep the photograph's own size), the same "full" the
+     * SpektraLab path exports at; a frame the float chain cannot hold
+     * returns 4 and is reported as out-of-memory, exactly as the editor
+     * reports it.
+     *
+     * <p>Locking: the caller already holds RENDER_GATE, and process() takes
+     * FotuFilm.RENDER_LOCK itself, so no two renders in this process can
+     * overlap. MainActivity's private FOTU_HOST_LOCK is the editor's own
+     * outer lock for its canvas-vs-shelf overlap and is not reachable (or
+     * needed) here: the camera and the develop service are the only other
+     * callers, and both go through this gate.
+     */
+    private static Uri renderFotuLocked(Context context, File source,
+                                        String filmStock) throws IOException {
+        final String id = FotuFilm.idOf(filmStock);
+        final String medium = FotuFilm.defaultMedium(id);
+        final String root;
+        try {
+            root = ensureFotuRoot(context);
+        } catch (IOException e) {
+            throw new IOException("fotufilm 资源解不开：" + e.getMessage(), e);
+        }
+        final String prefix = root + "/cfg/" + id + "/" + medium + "/";
+        if (!new File(prefix, "config.f32").isFile()) {
+            throw new IOException("这套胶片没有「" + FotuFilm.mediumLabel(medium)
+                    + "」的骨架（cfg/" + id + "/" + medium + "）");
+        }
+        final File out = new File(context.getCacheDir(),
+                "fotu-" + System.currentTimeMillis() + ".jpg");
+        final int rc = FotuFilm.process(root, prefix, source.getAbsolutePath(),
+                out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
+                FotuFilm.SCREEN.equals(medium),
+                0f, 0f, 0f, 0f, 0f, FOTU_JPEG_Q,
+                0f, 0f, 0f, 0f, 0f,
+                0f, 0f, fotuTableCache(context), null, 0f, "");
+        if (rc != 0) {
+            out.delete();
+            if (rc == 3) throw new IOException("已取消");
+            if (rc == 4) throw new IOException("内存不足：这张图对 fotufilm 链来说太大"
+                    + "（整幅浮点解码要一次装下）。关掉其它应用再试，或换 SpektraLab 引擎的胶片导出");
+            throw new IOException("fotufilm 渲染失败（返回 " + rc + "）");
+        }
+        return saveToAlbum(context, out,
+                "SpektraLab_" + System.currentTimeMillis() + ".jpg");
+    }
+
+    /** MainActivity.ensureFotuRoot, verbatim except for the version key:
+     *  the unpack is keyed by versionCode + "-e" there, and the same key
+     *  here, so one install unpacks once and both callers share the tree.
+     *  Called only under RENDER_GATE, so no second lock is needed. */
+    private static String ensureFotuRoot(Context context) throws IOException {
+        final File dir = new File(context.getFilesDir(), "fotufilm");
+        final String version;
+        try {
+            version = String.valueOf(context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).versionCode) + "-e";
+        } catch (Throwable t) {
+            throw new IOException("读不到应用版本号：" + t.getMessage(), t);
+        }
+        return FotuFilm.unpack(context, dir, version).getAbsolutePath();
+    }
+
+    /** MainActivity.fotuTableCache, verbatim: the Halide table cache under
+     *  the cache dir, capped at FOTU_TABLE_CACHE_MAX files, oldest first. */
+    private static String fotuTableCache(Context context) {
+        final File dir = new File(context.getCacheDir(), "fotu-tables");
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        final File[] files = dir.listFiles();
+        if (files != null && files.length > FOTU_TABLE_CACHE_MAX) {
+            java.util.Arrays.sort(files,
+                    (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            for (int i = 0; i < files.length - FOTU_TABLE_CACHE_MAX; ++i) files[i].delete();
+        }
+        return dir.getAbsolutePath();
     }
 
     private static Uri renderLocked(Context context, SpektraLabEngine engine,

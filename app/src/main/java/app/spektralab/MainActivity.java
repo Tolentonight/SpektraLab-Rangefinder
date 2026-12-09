@@ -15414,28 +15414,11 @@ public class MainActivity extends Activity {
         cameraLp.rightMargin = dp(6);
         top.addView(camera, cameraLp);
 
-        // Phase 2: the realistic-mode switch. Tapping flips the global mode;
-        // the camera page reads it on entry, and the label always shows the
-        // state. Off: shoot and develop immediately (Phase 1). On: the film
-        // roll state machine.
-        final android.widget.TextView realisticPill = label(
-                FilmRollStore.isRealisticMode(this) ? "拟真·开" : "拟真",
-                11, uiOnCanvas(), tfHan);
-        realisticPill.setGravity(android.view.Gravity.CENTER);
-        realisticPill.setShadowLayer(dp(3), 0, dp(1), 0xCC000000);
-        realisticPill.setBackground(null);
-        realisticPill.setPadding(dp(8), 0, dp(8), 0);
-        realisticPill.setOnClickListener(v -> {
-            final boolean next = !FilmRollStore.isRealisticMode(MainActivity.this);
-            FilmRollStore.setRealisticMode(MainActivity.this, next);
-            realisticPill.setText(next ? "拟真·开" : "拟真");
-            showInAppToast(next
-                    ? "拟真模式已开：拍完不直接出片，按胶卷走。"
-                    : "拟真模式已关：拍完即出片。");
-        });
-        LinearLayout.LayoutParams realisticLp = new LinearLayout.LayoutParams(-2, dp(32));
-        realisticLp.rightMargin = dp(6);
-        top.addView(realisticPill, realisticLp);
+        // Detail pass: the realistic-mode switch used to live here as a
+        // pill. It moved into the camera page's settings panel (the gear):
+        // the mode belongs to the camera, and the home screen no longer
+        // carries it. The camera page reads the same shared preference on
+        // entry, and MainActivity's startup warm-up still reads it too.
 
         // Material "file upload", for the same reason as the undo glyph: the
         // tray-and-arrow I drew by hand had a thin stroke and a lopsided arrow.
@@ -37367,19 +37350,24 @@ public class MainActivity extends Activity {
             showInAppToast("选择一张胶片开始渲染");
             return;
         }
-        // Phase 2 linkage: the camera page reads the same shared preset, so
-        // a film tapped on the home strip is the film the camera shoots
-        // with -- no separate choice on the camera page. Engine-1 stocks
-        // only: the camera cannot render a fotu: stock yet, so one leaves
-        // the camera's preset on the last engine-1 film instead of silently
-        // switching it to something else.
-        if (!filmStock.startsWith("fotu:")) {
-            try {
+        // Detail pass: the camera page reads the same shared preset, so a
+        // film tapped on the home strip is the film the camera shoots with
+        // -- no separate choice on the camera page. Both engines now: a
+        // fotu: stock sets the Fotufilm engine and its preset, an engine-1
+        // stock sets the SpektraLab engine and its preset. The camera
+        // renders both (FilmRenderService), so the strip and the camera can
+        // never disagree about which film is in use.
+        try {
+            if (filmStock.startsWith("fotu:")) {
+                FilmRollStore.setEngine(this, FilmRollStore.ENGINE_FOTUFILM);
+                FilmRollStore.setFotuFilmPreset(this, filmStock);
+            } else {
+                FilmRollStore.setEngine(this, FilmRollStore.ENGINE_SPEKTRALAB);
                 FilmRollStore.setFilmPreset(this, filmStock);
-            } catch (Throwable ignored) {
-                // SharedPreferences apply() does not throw in practice; the
-                // camera keeps its last preset if the write ever fails.
             }
+        } catch (Throwable ignored) {
+            // SharedPreferences apply() does not throw in practice; the
+            // camera keeps its last preset if the write ever fails.
         }
         // No `applySessionParams()` here any more: it wrote the engine from the
         // UI thread, which both raced the catalogue queue and could park the UI

@@ -95,6 +95,14 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:launchMode="singleTop"
             android:screenOrientation="portrait"/>
+        <!-- Detail pass: the darkroom, standalone. Launched internally
+             only, from the roll page's "进冲洗室" button; same portrait lock
+             as the camera and the roll page. -->
+        <activity android:name=".DarkroomActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"/>
         <!-- Phase 2: the develop + scan worker (foreground service, dataSync).
              Started by the roll page and by MainActivity's startup warm-up
              (resume after a kill); never exported, never bound. -->

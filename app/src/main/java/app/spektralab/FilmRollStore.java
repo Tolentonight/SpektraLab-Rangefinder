@@ -54,6 +54,15 @@ public final class FilmRollStore {
     private static final String KEY_REALISTIC = "realistic_mode";
     private static final String KEY_FILM = "film_preset";
     private static final String KEY_DEVELOP_FAST = "develop_fast";
+    /** Detail pass: which render engine the camera shoots with. 0 is the
+     *  SpektraLab engine (FilmPresets, 22 films); 1 is Fotufilm
+     *  (FotuFilm.readCatalog, 47 stocks). The film for each engine is kept
+     *  separately so switching engines never loses the other engine's
+     *  choice. */
+    public static final int ENGINE_SPEKTRALAB = 0;
+    public static final int ENGINE_FOTUFILM = 1;
+    private static final String KEY_ENGINE = "engine";
+    private static final String KEY_FILM_FOTU = "film_preset_fotu";
 
     private static final String DIR = "filmrolls";
     private static final String INDEX = "rolls.json";
@@ -201,6 +210,41 @@ public final class FilmRollStore {
 
     public static void setFilmPreset(Context ctx, String film) {
         prefs(ctx).edit().putString(KEY_FILM, film).apply();
+    }
+
+    /** Detail pass: the render engine the camera shoots with (0 SpektraLab,
+     *  1 Fotufilm). Derived from the stock id wherever a film is chosen, so
+     *  the home strip and the camera can never disagree about it. */
+    public static int getEngine(Context ctx) {
+        return prefs(ctx).getInt(KEY_ENGINE, ENGINE_SPEKTRALAB);
+    }
+
+    public static void setEngine(Context ctx, int engine) {
+        prefs(ctx).edit().putInt(KEY_ENGINE,
+                engine == ENGINE_FOTUFILM ? ENGINE_FOTUFILM : ENGINE_SPEKTRALAB).apply();
+    }
+
+    /** The Fotufilm stock the camera shoots with, stored with its "fotu:"
+     *  prefix (self-describing, like the engine-1 ids). Null until the user
+     *  first picks a Fotufilm stock; callers fall back to the catalog's
+     *  first stock then. */
+    public static String getFotuFilmPreset(Context ctx) {
+        return prefs(ctx).getString(KEY_FILM_FOTU, null);
+    }
+
+    public static void setFotuFilmPreset(Context ctx, String film) {
+        prefs(ctx).edit().putString(KEY_FILM_FOTU, film).apply();
+    }
+
+    /** The film the next shot (or the next roll) uses, for the active
+     *  engine. The caller supplies the Fotufilm fallback (the catalog's
+     *  first stock) because this store does not read the catalog. */
+    public static String getActiveFilmPreset(Context ctx, String fotuFallback) {
+        if (getEngine(ctx) == ENGINE_FOTUFILM) {
+            final String f = getFotuFilmPreset(ctx);
+            return (f == null || f.isEmpty()) ? fotuFallback : f;
+        }
+        return getFilmPreset(ctx);
     }
 
     public static boolean isDevelopFast(Context ctx) {
@@ -554,6 +598,55 @@ public final class FilmRollStore {
                 setRollFilm(ctx, active.rollId, next.filmStock, next.printStock);
             }
             setFilmPreset(ctx, next.filmStock);
+            return next;
+        }
+    }
+
+    /** Detail pass: the Fotufilm counterpart of cycleFilmPreset. Cycles the
+     *  catalog the caller read (FotuFilm.readCatalog) and returns the new
+     *  stock id with its "fotu:" prefix. Like cycleFilmPreset it updates
+     *  the active roll's film while shooting/ready (keeping the roll's
+     *  paper -- the Fotufilm render path ignores printStock and uses the
+     *  stock's default medium), and always the shared fotu preset. The
+     *  fallback is the catalog's first stock, used until the user first
+     *  picks a Fotufilm stock. */
+    public static String cycleFotuFilmPreset(Context ctx,
+                                             java.util.List<app.spektralab.engine.FotuFilm.Stock> catalog,
+                                             String fallback) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            FilmRoll active = null;
+            for (FilmRoll r : rolls) {
+                if (isActive(r.status)) {
+                    active = r;
+                    break;
+                }
+            }
+            final boolean rollIsFotu = active != null
+                    && (STATUS_SHOOTING.equals(active.status)
+                    || STATUS_READY_TO_DEVELOP.equals(active.status))
+                    && app.spektralab.engine.FotuFilm.isFotu(active.filmStock);
+            final String effective = rollIsFotu ? active.filmStock
+                    : (getFotuFilmPreset(ctx) != null ? getFotuFilmPreset(ctx) : fallback);
+            String next = fallback;
+            if (catalog != null && !catalog.isEmpty()) {
+                int at = -1;
+                for (int i = 0; i < catalog.size(); i++) {
+                    if ((app.spektralab.engine.FotuFilm.PREFIX + catalog.get(i).id)
+                            .equals(effective)) {
+                        at = i;
+                        break;
+                    }
+                }
+                next = app.spektralab.engine.FotuFilm.PREFIX
+                        + catalog.get((at + 1) % catalog.size()).id;
+            }
+            if (active != null
+                    && (STATUS_SHOOTING.equals(active.status)
+                    || STATUS_READY_TO_DEVELOP.equals(active.status))) {
+                setRollFilm(ctx, active.rollId, next, active.printStock);
+            }
+            setFotuFilmPreset(ctx, next);
             return next;
         }
     }
