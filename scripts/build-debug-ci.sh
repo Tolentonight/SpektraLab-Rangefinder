@@ -50,12 +50,18 @@ NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
 export ANDROID_SDK="$SDK" ANDROID_SDK_ROOT="$SDK" ANDROID_NDK="$NDK" ANDROID_NDK_HOME="$NDK"
 export PATH="$SDK/build-tools/36.0.0:$SDK/platform-tools:$PATH"
 
-setup_compat() {
-  log "compat layout: ROOT=$ROOT SDK=$SDK NDK=$NDK"
+setup_links() {
+  # The symlinks every Termux script needs, including build-dex.sh, which
+  # does cd "$HOME/SpektraLab-apk" as its first step. The java job runs
+  # only this; it does not need the engine checkout.
+  log "compat links: ROOT=$ROOT SDK=$SDK NDK=$NDK"
   mkdir -p "$HOME/Android" "$HOME/spk-debug"
   [ -e "$HOME/SpektraLab-apk" ] || ln -s "$ROOT" "$HOME/SpektraLab-apk"
   [ -e "$HOME/Android/Sdk" ] || ln -s "$SDK" "$HOME/Android/Sdk"
   [ -e "$HOME/spk-debug/fotu-apk" ] || ln -s "$ROOT/app/build/fotu-apk" "$HOME/spk-debug/fotu-apk"
+}
+
+setup_engine() {
   # Upstream engine, pinned exactly as README's build section says.
   local eng_parent="$ROOT/.."
   local eng_dir="$eng_parent/SpektraLab-android-adreno"
@@ -76,6 +82,11 @@ setup_compat() {
   [ -e "$HOME/SpektraLab-android-adreno" ] || ln -s "$eng_dir" "$HOME/SpektraLab-android-adreno"
 }
 
+setup_compat() {
+  setup_links
+  setup_engine
+}
+
 setup_vendor_prefix() {
   # Vendor .so taken from the official release APK (see header). The APK
   # already carries them under their shipped names; restore the names
@@ -84,7 +95,10 @@ setup_vendor_prefix() {
   mkdir -p "$prefix/lib" "$prefix/include"
   local apk_lib="$ROOT/app/build/fetch-cache/extracted/lib/arm64-v8a"
   [ -d "$apk_lib" ] || fail "APK libraries not extracted — run bash scripts/fetch_assets.sh first"
-  cp -a "$apk_lib/libraw.so" "$apk_lib/libraw_r.so" "$apk_lib/liblcms2.so" "$prefix/lib/" 2>/dev/null || fail "vendor libraries missing from the extracted APK"
+  for lib in libraw.so libraw_r.so liblcms2.so libjpeg_8.so libz_1.so; do
+    [ -f "$apk_lib/$lib" ] || fail "vendor library missing from the extracted APK: $lib (fetch_assets.sh must extract lib/arm64-v8a/*)"
+  done
+  cp -a "$apk_lib/libraw.so" "$apk_lib/libraw_r.so" "$apk_lib/liblcms2.so" "$prefix/lib/"
   cp -a "$apk_lib/libjpeg_8.so" "$prefix/lib/libjpeg.so.8"
   cp -a "$apk_lib/libz_1.so" "$prefix/lib/libz.so.1"
   if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then
@@ -158,6 +172,7 @@ PY
 
 case "$MODE" in
   java)
+    setup_links
     run_java
     ;;
   native)
