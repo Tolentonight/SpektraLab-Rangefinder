@@ -12,22 +12,25 @@ import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
 /**
- * Phase 3: the film cartridge window (bottom deck, right).
+ * Phase 3 (polish): the film cartridge window (bottom deck, right),
+ * translated from the HTML/CSS prototype (.film-canister-slot).
  *
- * <p>The current film as a miniature film box (FilmBoxArt), sitting in a
- * cartridge slot in the hardware body. Two gestures, no click-to-cycle:
+ * <p>The current film as a miniature film box (FilmBoxArt) filling the
+ * window (62dp tall, 14dp radius). No dark slot, no groove outline --
+ * the window floats on the body with the soft outer shadow and a top
+ * highlight, and the box art itself is the face. Pressing sinks the
+ * window (2dp, 2dp) with the shadow shrinking.
+ *
+ * <p>Two gestures, no click-to-cycle (prototype thresholds):
  *
  * <ul>
- *   <li>Swipe left / right: the box follows the finger, and past a quarter
- *       of the width it slides out; the activity swaps the film, and the
- *       new box slides in from the other side. One light haptic tick per
+ *   <li>Swipe left / right: the box follows the finger, and past 28dp
+ *       it slides out; the activity swaps the film, and the new box
+ *       slides in from the other side. One light haptic tick per
  *       switch.</li>
- *   <li>Tap: opens the film drawer (the packaging-style second-level
- *       selector).</li>
+ *   <li>Tap (moved less than 22dp): opens the film drawer (the
+ *       packaging-style second-level selector).</li>
  * </ul>
- *
- * <p>Mini mode (setMini(true)) draws the box only, with no touch handling
- * -- the drawer cells reuse this view that way.
  */
 public class FilmCartridgeView extends View {
 
@@ -40,24 +43,22 @@ public class FilmCartridgeView extends View {
         void onOpenDrawer();
     }
 
-    private CameraSkin skin = CameraSkin.of(CameraSkin.Theme.HAZE,
-            CameraSkin.Chassis.CAPSULE);
+    private CameraSkin skin;
     private OnFilmActionListener listener;
     private FilmBoxArt.FilmInfo info;
-    private boolean mini = false;
     private boolean fast = false;
 
     /** Slide offset in px: 0 at rest, +/-width while a box exits/enters. */
     private float slideOffset = 0f;
     private ValueAnimator slideAnimator;
     private boolean switching = false;
+    private boolean pressedState = false;
 
     private float downX;
     private float downY;
     private boolean dragging = false;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF rect = new RectF();
 
     public FilmCartridgeView(Context context) {
         super(context);
@@ -91,18 +92,12 @@ public class FilmCartridgeView extends View {
         return info;
     }
 
-    /** Mini mode: a static box for the drawer grid. No touch, no slide. */
-    public void setMini(boolean mini) {
-        this.mini = mini;
-        setClickable(!mini);
-    }
-
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
     }
 
-    /** Phase 3: fast capture -- skip the slide animation on the cartridge
-     *  window, so a swipe swaps the film at once. */
+    /** Fast capture -- skip the slide animation on the cartridge window,
+     *  so a swipe swaps the film at once. */
     public void setFast(boolean fast) {
         this.fast = fast;
     }
@@ -156,9 +151,21 @@ public class FilmCartridgeView extends View {
         }
     }
 
+    private void setPressedState(boolean pressed) {
+        if (pressedState == pressed) return;
+        pressedState = pressed;
+        final float d = getResources().getDisplayMetrics().density;
+        animate().translationX(pressed ? d * 2f : 0f)
+                .translationY(pressed ? d * 2f : 0f)
+                .setDuration(90)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        invalidate();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (mini || !isEnabled() || switching) return false;
+        if (!isEnabled() || switching) return false;
         final float x = event.getX();
         final float y = event.getY();
         switch (event.getActionMasked()) {
@@ -167,6 +174,7 @@ public class FilmCartridgeView extends View {
                 dragging = false;
                 downX = x;
                 downY = y;
+                setPressedState(true);
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 final float dx = x - downX;
@@ -174,6 +182,7 @@ public class FilmCartridgeView extends View {
                 if (!dragging && Math.abs(dx) > dp(10)
                         && Math.abs(dx) > Math.abs(dy)) {
                     dragging = true;
+                    setPressedState(false);
                 }
                 if (dragging) {
                     final float w = getWidth();
@@ -185,23 +194,21 @@ public class FilmCartridgeView extends View {
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL: {
+                setPressedState(false);
                 if (!dragging) {
                     // A tap: open the drawer (only on UP, and only if the
-                    // finger barely moved -- a drag that returns is not a tap).
+                    // finger barely moved -- prototype: 22dp).
                     if (event.getActionMasked() == MotionEvent.ACTION_UP
-                            && Math.abs(x - downX) < dp(10)
-                            && Math.abs(y - downY) < dp(10)
+                            && Math.abs(x - downX) < dp(22)
+                            && Math.abs(y - downY) < dp(22)
                             && listener != null) {
                         listener.onOpenDrawer();
                     }
                     return true;
                 }
                 dragging = false;
-                final float w = getWidth();
-                if (Math.abs(slideOffset) > w * 0.25f) {
-                    // Past the threshold: slide out, then let the activity
-                    // swap the film and slide the new one in. In fast
-                    // capture the swap happens at once, no slide.
+                // Prototype swipe threshold: 28dp.
+                if (Math.abs(slideOffset) > dp(28)) {
                     final int direction = slideOffset < 0 ? 1 : -1;
                     if (fast) {
                         switching = false;
@@ -213,6 +220,7 @@ public class FilmCartridgeView extends View {
                     }
                     switching = true;
                     performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    final float w = getWidth();
                     final float from = slideOffset;
                     final float to = direction > 0 ? -w : w;
                     slideAnimator = ValueAnimator.ofFloat(from, to);
@@ -250,32 +258,36 @@ public class FilmCartridgeView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        final int w = getWidth();
-        final int h = getHeight();
+        final CameraSkin s = skin;
+        if (s == null) return;
+        final float w = getWidth();
+        final float h = getHeight();
         if (w <= 0 || h <= 0) return;
         final float density = getResources().getDisplayMetrics().density;
 
-        // The cartridge slot: a dark groove the box sits in.
-        rect.set(0, 0, w, h);
-        final float radius = dp(8);
+        // The window: soft outer shadow + top highlight, no dark slot,
+        // no groove outline. The box art fills it.
+        final RectF rect = new RectF(0, 0, w, h);
+        final float radius = dp(14);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(skin.bodyDark);
+        paint.setColor(0x00000000);
+        paint.setShadowLayer(density * (pressedState ? 2f : 6f), 0,
+                density * (pressedState ? 1f : 6f),
+                pressedState ? s.groove : s.shadowSoftSm);
         canvas.drawRoundRect(rect, radius, radius, paint);
-        // Slot inner top shade.
-        paint.setColor(0x40000000);
-        canvas.drawRoundRect(new RectF(rect.left, rect.top,
-                rect.right, rect.top + dp(5)), radius, radius, paint);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(dp(1));
-        paint.setColor(skin.groove);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.FILL);
+        paint.clearShadowLayer();
+        // Top highlight.
+        paint.setColor(0x47FFFFFF);
+        final RectF hi = new RectF(rect.left + radius, rect.top,
+                rect.right - radius, rect.top + density);
+        canvas.drawRoundRect(hi, density * 0.5f, density * 0.5f, paint);
 
-        // The box, inset 3dp inside the slot, sliding with the gesture.
+        // The box, inset 1.5dp, sliding with the gesture.
         if (info != null) {
             canvas.save();
             canvas.translate(slideOffset, 0);
-            final RectF box = new RectF(dp(3), dp(3), w - dp(3), h - dp(3));
+            final RectF box = new RectF(dp(1.5f), dp(1.5f),
+                    w - dp(1.5f), h - dp(1.5f));
             FilmBoxArt.drawBox(canvas, box, info, density);
             canvas.restore();
         }

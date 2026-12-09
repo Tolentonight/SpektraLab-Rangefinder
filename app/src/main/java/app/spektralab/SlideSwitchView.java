@@ -3,10 +3,8 @@ package app.spektralab;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.util.AttributeSet;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
@@ -14,19 +12,22 @@ import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
 /**
- * Phase 3: a hardware slide switch with N positions.
+ * Phase 3 (polish): a hardware slide switch with N positions, restyled
+ * to the prototype's soft language (no heavy outlines).
  *
- * <p>A grooved track with one thumb that slides between labelled segments --
- * the physical toggle on a Teenage Engineering-style body. Tap a segment
- * to jump to it, or drag the thumb and let it snap to the nearest segment.
- * Every position change gives one light haptic tick
- * (HapticFeedbackConstants.VIRTUAL_KEY).
+ * <p>A recessed well (well colour + inner recess + 1px light hairline)
+ * with one thumb that slides between labelled segments -- the physical
+ * toggle on a Teenage Engineering-style body. Tap a segment to jump to
+ * it, or drag the thumb and let it snap to the nearest segment. Every
+ * position change gives one light haptic tick
+ * (HapticFeedbackConstants.VIRTUAL_KEY). The thumb is the accent
+ * gradient with a soft shadow and a top highlight; the selected label
+ * sits on it in shutter-text colour.
  *
- * <p>Used for: flash (3 positions: 关 / 自动 / 开), the engine toggle
- * (2: SpektraLab / Fotufilm), the settings toggles (2: 关 / 开), the grid
- * mode (3: 关 / 九宫格 / 黄金分割), metering (3: 矩阵 / 中央重点 / 点),
- * and -- in vertical mode -- the lens strip on the viewfinder's right edge
- * (3: 广 / 主 / 长).
+ * <p>After the polish this view is only the lens strip on the
+ * viewfinder's right edge (vertical, 3: 广 / 主 / 长). The engine
+ * toggle, the settings toggles and the flash button are the prototype's
+ * dedicated controls (EngineSwitchView, HwSwitchView, TactilePillButton).
  *
  * <p>Programmatic setPosition() never fires the listener; only the user's
  * tap or drag does. That keeps the activity's sync pass from echoing back
@@ -212,49 +213,16 @@ public class SlideSwitchView extends View {
         // at the pre-layout coordinate.
         if (thumbAnimator == null && !dragging) thumbPos = centreFor(position);
 
+        final float density = getResources().getDisplayMetrics().density;
         final float radius = dp(9);
         rect.set(dp(2), dp(2), w - dp(2), h - dp(2));
 
-        // Track: dark groove with a light bottom edge.
-        paint.setStyle(Paint.Style.FILL);
-        paint.setShader(null);
-        paint.setColor(skin.toggleTrack);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(dp(1));
-        paint.setColor(skin.groove);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.FILL);
-        // Inner top shade: the groove depth.
-        final LinearGradient shade = vertical
-                ? new LinearGradient(0, rect.top, dp(6), rect.top,
-                new int[]{0x40000000, 0x00000000}, null, Shader.TileMode.CLAMP)
-                : new LinearGradient(0, rect.top, 0, rect.top + dp(6),
-                new int[]{0x40000000, 0x00000000}, null, Shader.TileMode.CLAMP);
-        paint.setShader(shade);
-        if (vertical) {
-            canvas.drawRect(rect.left, rect.top, rect.left + dp(6), rect.bottom, paint);
-        } else {
-            canvas.drawRect(rect.left, rect.top, rect.right, rect.top + dp(6), paint);
-        }
-        paint.setShader(null);
+        // Track: a recessed well (no dark groove stroke, no dividers --
+        // the prototype separates segments with the thumb alone).
+        TactileStyle.drawWell(canvas, rect, radius, density, skin);
 
-        // Segment dividers.
-        paint.setColor(skin.groove);
-        paint.setStrokeWidth(dp(1));
+        // Thumb: accent gradient, soft shadow, top highlight, hairline.
         final int n = labels.length;
-        for (int i = 1; i < n; i++) {
-            if (vertical) {
-                final float y = rect.top + (rect.height() / n) * i;
-                canvas.drawLine(rect.left + dp(6), y, rect.right - dp(6), y, paint);
-            } else {
-                final float x = rect.left + (rect.width() / n) * i;
-                canvas.drawLine(x, rect.top + dp(6), x, rect.bottom - dp(6), paint);
-            }
-        }
-
-        // Thumb: accent block with a vertical gradient, top highlight and
-        // a soft drop shadow.
         final float segLen = trackLen() / n;
         final float pad = dp(3);
         final RectF thumb = vertical
@@ -262,30 +230,11 @@ public class SlideSwitchView extends View {
                 rect.right - pad, thumbPos + segLen / 2f - pad)
                 : new RectF(thumbPos - segLen / 2f + pad, rect.top + pad,
                 thumbPos + segLen / 2f - pad, rect.bottom - pad);
-        // Drop shadow: the same shape, offset down-right, translucent black.
-        paint.setColor(0x55000000);
-        final RectF shadow = new RectF(thumb);
-        shadow.offset(dp(1.5f), dp(2));
-        canvas.drawRoundRect(shadow, dp(7), dp(7), paint);
-        final LinearGradient thumbGrad = new LinearGradient(0, thumb.top, 0, thumb.bottom,
-                new int[]{skin.toggleThumb, skin.accentDark},
-                null, Shader.TileMode.CLAMP);
-        paint.setShader(thumbGrad);
-        canvas.drawRoundRect(thumb, dp(7), dp(7), paint);
-        paint.setShader(null);
-        // Top highlight line on the thumb.
-        paint.setColor(0x55FFFFFF);
-        paint.setStrokeWidth(dp(1));
-        if (vertical) {
-            canvas.drawLine(thumb.left + dp(6), thumb.top + dp(2),
-                    thumb.right - dp(6), thumb.top + dp(2), paint);
-        } else {
-            canvas.drawLine(thumb.left + dp(6), thumb.top + dp(2),
-                    thumb.right - dp(6), thumb.top + dp(2), paint);
-        }
+        TactileStyle.drawRaised(canvas, thumb, dp(7), density, skin,
+                skin.accent, skin.accentDeep, false, false);
 
         // Labels: unselected segments in dim text, the selected one on the
-        // thumb in accent text.
+        // thumb in shutter-text colour.
         paint.setTextAlign(Paint.Align.CENTER);
         paint.setTextSize(dp(12));
         for (int i = 0; i < n; i++) {
@@ -299,7 +248,7 @@ public class SlideSwitchView extends View {
                 canvas.drawText(labels[i], c, h / 2f + dp(4), paint);
             }
         }
-        paint.setColor(skin.accentText);
+        paint.setColor(skin.shutterText);
         paint.setFakeBoldText(true);
         if (vertical) {
             canvas.drawText(labels[position], w / 2f, thumbPos + dp(4), paint);

@@ -13,20 +13,30 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Phase 3: the film cartridge artwork.
+ * Phase 3 (polish): the film cartridge artwork, translated from the
+ * HTML/CSS prototype (renderFilmCanisterFace / renderFilmBoxGrid).
  *
  * <p>One static draw routine that paints a miniature film box -- the
- * classic packaging, not a text list. Each brand gets its own scheme:
- * Kodak yellow + black band + red stripe, Fujifilm green + white band,
- * black-and-white silver, and a dark neutral box for anything else
- * (including Fotufilm stocks whose brand is unknown). The box carries the
- * brand, the film code, and a small "135 · 36EXP" foot -- the way a real
- * 35 mm box does.
+ * classic packaging, not a text list. Layout (prototype):
  *
- * <p>Used by the cartridge window (FilmCartridgeView), the drawer cells
- * (FilmDrawerView, via a small static box view), and anywhere else a film
- * needs a face. All drawing is plain Canvas; the text size auto-fits the
- * box so long stock names (Fotufilm's) never overflow.
+ * <ul>
+ *   <li>top band (boxTop): brand on the left, short code on the right,
+ *       white bold 8sp;</li>
+ *   <li>accent stripe (boxStripe, 4dp) under the band;</li>
+ *   <li>film name (boxText, bold, auto-fit) in the middle;</li>
+ *   <li>ISO line (boxText, 8sp, 0.8 opacity) under the name.</li>
+ * </ul>
+ *
+ * <p>Colours are the prototype's exact film values: Kodak = Portra 400
+ * (yellow body #F5B818, black top #1C1D21, red stripe #D93829), Fuji =
+ * Superia X-TRA (green body #248A5E, green top #1B6B4A, white stripe),
+ * B&amp;W = HP5 Plus (silver body #E3E5E8, black top, red stripe),
+ * generic/dark = Cinestill 800T (dark body #272A36, black top, red
+ * stripe). The box itself has no outline -- the slot or the drawer
+ * card provides the frame.
+ *
+ * <p>Used by the cartridge window (FilmCartridgeView) and the drawer
+ * cells (FilmDrawerView). All drawing is plain Canvas.
  */
 public final class FilmBoxArt {
 
@@ -36,20 +46,23 @@ public final class FilmBoxArt {
     public static final int SCHEME_GENERIC = 3;
 
     /** One film, as a box. stockId is the id the render path uses
-     *  (engine-1 id, or "fotu:<id>"); code is the short text on the box. */
+     *  (engine-1 id, or "fotu:<id>"); code is the short text on the box
+     *  (e.g. "P400"); iso is the spec line (e.g. "ISO 400 · 36EXP"). */
     public static final class FilmInfo {
         public final String stockId;
         public final String brand;
         public final String code;
         public final String name;
+        public final String iso;
         public final int scheme;
 
         public FilmInfo(String stockId, String brand, String code,
-                        String name, int scheme) {
+                        String name, String iso, int scheme) {
             this.stockId = stockId;
             this.brand = brand;
             this.code = code;
             this.name = name;
+            this.iso = iso;
             this.scheme = scheme;
         }
     }
@@ -69,20 +82,57 @@ public final class FilmBoxArt {
         return SCHEME_GENERIC;
     }
 
+    /** Short code from a display name, e.g. "Portra 400" -> "P400",
+     *  "Vision3 50D" -> "V50D", "2383" -> "2383". */
+    public static String shortCode(String displayName) {
+        if (displayName == null || displayName.isEmpty()) return "";
+        final String upper = displayName.toUpperCase(java.util.Locale.US);
+        // Find the trailing number / number+letter (ISO or stock number).
+        final java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("(\\d+[A-Z]?(?:\\+\\d)?)\\s*$")
+                        .matcher(upper);
+        String num = "";
+        String word = upper;
+        if (m.find()) {
+            num = m.group(1);
+            word = upper.substring(0, m.start()).trim();
+        }
+        if (word.isEmpty()) return num;
+        final String first = word.substring(0, 1);
+        // "Portra 800 +1" keeps its push suffix on the code.
+        return first + num;
+    }
+
+    /** ISO line from a display name, e.g. "ISO 400 · 36EXP". */
+    public static String isoLine(String displayName, boolean monochrome) {
+        if (displayName == null) return "35MM · 36EXP";
+        final java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("(\\d+)")
+                        .matcher(displayName);
+        if (m.find()) {
+            return "ISO " + m.group(1)
+                    + (monochrome ? " · B&W" : " · 36EXP");
+        }
+        return monochrome ? "B&W · 36EXP" : "35MM · 36EXP";
+    }
+
     public static FilmInfo fromPreset(FilmPresets.Preset preset) {
         final String id = preset.filmStock;
         final String brand = id.startsWith("kodak_") ? "KODAK"
                 : id.startsWith("fujifilm_") ? "FUJIFILM" : "";
-        return new FilmInfo(id, brand, preset.displayName.toUpperCase(
-                java.util.Locale.US), preset.displayName,
+        return new FilmInfo(id, brand, shortCode(preset.displayName),
+                preset.displayName, isoLine(preset.displayName, false),
                 schemeFor(brand, id));
     }
 
     public static FilmInfo fromStock(FotuFilm.Stock stock) {
         final String id = FotuFilm.PREFIX + stock.id;
         final String brand = stock.brand == null ? "" : stock.brand;
-        return new FilmInfo(id, brand, stock.name.toUpperCase(
-                java.util.Locale.US), stock.name, schemeFor(brand, stock.id));
+        final String sub = stock.subtitle == null ? "" : stock.subtitle;
+        final String iso = !sub.isEmpty() && sub.length() <= 22 ? sub
+                : isoLine(stock.name, stock.monochrome);
+        return new FilmInfo(id, brand, shortCode(stock.name),
+                stock.name, iso, schemeFor(brand, stock.id));
     }
 
     public static List<FilmInfo> presetsToInfos(List<FilmPresets.Preset> presets) {
@@ -108,7 +158,8 @@ public final class FilmBoxArt {
 
     /**
      * Paint the box into rect. The box is clipped to a rounded rect
-     * (radius 6dp); the caller draws any slot/frame around it.
+     * (radius 6dp); the caller draws any slot/frame around it. No
+     * outline -- the prototype's box has none.
      */
     public static void drawBox(Canvas canvas, RectF rect, FilmInfo info,
                                float density) {
@@ -116,41 +167,36 @@ public final class FilmBoxArt {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final float radius = 6f * density;
 
-        // --- body ---
+        // --- prototype colours per scheme ---
         final int body;
         final int band;
-        final int bandText;
-        final int codeText;
         final int stripe;
+        final int text;
         switch (info.scheme) {
-            case SCHEME_KODAK:
-                body = 0xFFFFD200;
-                band = 0xFF111111;
-                bandText = 0xFFFFFFFF;
-                codeText = 0xFF111111;
-                stripe = 0xFFE30613;
+            case SCHEME_KODAK: // Portra 400
+                body = 0xFFF5B818;
+                band = 0xFF1C1D21;
+                stripe = 0xFFD93829;
+                text = 0xFF181612;
                 break;
-            case SCHEME_FUJI:
-                body = 0xFF00855A;
-                band = 0xFFFFFFFF;
-                bandText = 0xFF00855A;
-                codeText = 0xFFFFFFFF;
-                stripe = 0xFFFFFFFF;
+            case SCHEME_FUJI: // Superia X-TRA
+                body = 0xFF248A5E;
+                band = 0xFF1B6B4A;
+                stripe = 0xFFE8ECEF;
+                text = 0xFFFFFFFF;
                 break;
-            case SCHEME_BW:
-                body = 0xFFD8D8D8;
-                band = 0xFF111111;
-                bandText = 0xFFFFFFFF;
-                codeText = 0xFF111111;
-                stripe = 0xFF111111;
+            case SCHEME_BW: // HP5 Plus
+                body = 0xFFE3E5E8;
+                band = 0xFF141518;
+                stripe = 0xFFD43B2B;
+                text = 0xFF141518;
                 break;
-            case SCHEME_GENERIC:
+            case SCHEME_GENERIC: // Cinestill 800T (dark)
             default:
-                body = 0xFF2A2A2E;
-                band = 0xFFFFD200;
-                bandText = 0xFF232323;
-                codeText = 0xFFFFFFFF;
-                stripe = 0xFFFFD200;
+                body = 0xFF272A36;
+                band = 0xFF18191F;
+                stripe = 0xFFFF3B30;
+                text = 0xFFFFE5B4;
                 break;
         }
         canvas.save();
@@ -161,47 +207,51 @@ public final class FilmBoxArt {
         paint.setColor(body);
         canvas.drawRect(rect, paint);
 
-        // --- top brand band (28% of the height) ---
-        final float bandH = rect.height() * 0.28f;
+        // --- top brand band: brand left, short code right ---
+        final float bandH = rect.height() * 0.30f;
         paint.setColor(band);
         canvas.drawRect(rect.left, rect.top, rect.right, rect.top + bandH, paint);
         final String brand = info.brand == null || info.brand.isEmpty()
                 ? (info.scheme == SCHEME_GENERIC ? "FOTUFILM" : "")
                 : info.brand.toUpperCase(java.util.Locale.US);
-        if (!brand.isEmpty()) {
-            paint.setColor(bandText);
-            paint.setTextAlign(Paint.Align.CENTER);
-            paint.setFakeBoldText(true);
-            paint.setTextSize(fitTextSize(paint, brand, rect.width() * 0.85f,
-                    11f * density));
-            canvas.drawText(brand, rect.centerX(),
-                    rect.top + bandH / 2f + paint.getTextSize() * 0.35f, paint);
-            paint.setFakeBoldText(false);
-        }
-
-        // --- accent stripe under the band ---
-        paint.setColor(stripe);
-        canvas.drawRect(rect.left, rect.top + bandH, rect.right,
-                rect.top + bandH + 2.5f * density, paint);
-
-        // --- film code (auto-fit) ---
-        paint.setColor(codeText);
-        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setColor(0xFFFFFFFF);
         paint.setFakeBoldText(true);
-        final float codeSize = fitTextSize(paint, info.code,
-                rect.width() * 0.88f, 13f * density);
-        paint.setTextSize(codeSize);
-        canvas.drawText(info.code, rect.centerX(),
-                rect.top + bandH + (rect.height() - bandH) * 0.55f
-                        + codeSize * 0.35f, paint);
+        final float bandText = 8f * density;
+        paint.setTextSize(bandText);
+        if (!brand.isEmpty()) {
+            paint.setTextAlign(Paint.Align.LEFT);
+            canvas.drawText(brand, rect.left + 4f * density,
+                    rect.top + bandH / 2f + bandText * 0.35f, paint);
+        }
+        if (info.code != null && !info.code.isEmpty()) {
+            paint.setTextAlign(Paint.Align.RIGHT);
+            canvas.drawText(info.code, rect.right - 4f * density,
+                    rect.top + bandH / 2f + bandText * 0.35f, paint);
+        }
         paint.setFakeBoldText(false);
 
-        // --- foot: "135 · 36EXP" ---
-        paint.setColor(codeText);
-        paint.setAlpha(180);
+        // --- accent stripe under the band (4dp) ---
+        paint.setColor(stripe);
+        canvas.drawRect(rect.left, rect.top + bandH, rect.right,
+                rect.top + bandH + 4f * density, paint);
+
+        // --- film name (auto-fit, bold) ---
+        paint.setColor(text);
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setFakeBoldText(true);
+        final float nameSize = fitTextSize(paint, info.name,
+                rect.width() * 0.88f, 11f * density);
+        paint.setTextSize(nameSize);
+        final float nameY = rect.top + bandH + 4f * density
+                + (rect.height() - bandH - 4f * density) * 0.42f;
+        canvas.drawText(info.name, rect.centerX(), nameY, paint);
+        paint.setFakeBoldText(false);
+
+        // --- ISO line ---
+        paint.setAlpha(204);
         paint.setTextSize(8f * density);
-        canvas.drawText("135 · 36EXP", rect.centerX(),
-                rect.bottom - 4f * density, paint);
+        canvas.drawText(info.iso == null ? "" : info.iso, rect.centerX(),
+                nameY + 11f * density, paint);
         paint.setAlpha(255);
 
         // --- top highlight + bottom shade (the box's 2.5D light) ---
@@ -217,13 +267,6 @@ public final class FilmBoxArt {
         canvas.drawRect(rect, paint);
         paint.setShader(null);
         canvas.restore();
-
-        // --- groove outline ---
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(1f * density);
-        paint.setColor(0x66000000);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.FILL);
     }
 
     /** Largest text size (up to maxPx) at which text fits in maxWidth. */

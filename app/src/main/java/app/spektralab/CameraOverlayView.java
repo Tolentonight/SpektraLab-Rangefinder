@@ -7,17 +7,23 @@ import android.util.AttributeSet;
 import android.view.View;
 
 /**
- * Phase 3: the viewfinder overlay -- guides and the level indicator.
+ * Phase 3 (polish): the viewfinder overlay -- guides and the level
+ * indicator, translated from the HTML/CSS prototype (.grid-overlay +
+ * .level-overlay).
  *
  * <p>Transparent, drawn over the live preview. Two optional aids, both
- * toggled from the camera settings panel:
+ * toggled from the camera settings sheet:
  *
  * <ul>
- *   <li>Grid: thirds (3x3) or golden ratio (0.382 / 0.618) lines.</li>
- *   <li>Level: a horizontal line through the centre, rotated by the
+ *   <li>Grid: 3x3 thirds lines (prototype; the golden-ratio mode is
+ *       still supported by the code but the settings UI offers only
+ *       the prototype's on/off).</li>
+ *   <li>Level: an amber horizontal line (60% of the width, 1.5dp,
+ *       amber-400 with a glow) with a centre dot, rotated by the
  *       device's roll angle (from the accelerometer, smoothed), so it
- *       stays level with the horizon while the phone tilts. Within 1.5
- *       degrees of level it turns green and shows the angle.</li>
+ *       stays level with the horizon while the phone tilts. An angle
+ *       badge sits at the bottom-right (dark pill, amber-300 mono
+ *       text, e.g. "+3.5°").</li>
  * </ul>
  *
  * <p>The view never consumes touches (no onTouchEvent override, not
@@ -108,34 +114,55 @@ public class CameraOverlayView extends View {
             }
         }
 
-        // --- level line ---
+        // --- level line (prototype: amber, glow, centre dot, angle badge) ---
         if (levelEnabled) {
-            final boolean level = Math.abs(rollDeg) < 1.5f;
-            paint.setColor(level ? skin.levelOk : skin.levelLine);
-            paint.setStrokeWidth(dp(1.5f));
             final float cx = w / 2f;
             final float cy = h / 2f;
             final float half = w * 0.3f;
             canvas.save();
             canvas.rotate(-rollDeg, cx, cy);
+            // Glow: the same line, wider and translucent.
+            paint.setColor(skin.levelLine);
+            paint.setAlpha(110);
+            paint.setStrokeWidth(dp(4.5f));
             canvas.drawLine(cx - half, cy, cx + half, cy, paint);
-            // Centre tick: the exact middle of the line.
-            canvas.drawLine(cx, cy - dp(5), cx, cy + dp(5), paint);
+            // Core line: 1.5dp, full amber.
+            paint.setAlpha(255);
+            paint.setStrokeWidth(dp(1.5f));
+            canvas.drawLine(cx - half, cy, cx + half, cy, paint);
+            // Centre dot: amber ring, translucent fill.
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(skin.levelLine);
+            paint.setAlpha(102);
+            canvas.drawCircle(cx, cy, dp(4), paint);
+            paint.setAlpha(255);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(1.5f));
+            canvas.drawCircle(cx, cy, dp(4), paint);
             canvas.restore();
-            if (level) {
-                paint.setStyle(Paint.Style.FILL);
-                paint.setTextAlign(Paint.Align.CENTER);
-                paint.setTextSize(dp(11));
-                canvas.drawText("水平", cx, cy + dp(22), paint);
-                paint.setStyle(Paint.Style.STROKE);
-            } else {
-                paint.setStyle(Paint.Style.FILL);
-                paint.setTextAlign(Paint.Align.CENTER);
-                paint.setTextSize(dp(11));
-                canvas.drawText(String.format(java.util.Locale.US, "%.1f°",
-                        Math.abs(rollDeg)), cx, cy + dp(22), paint);
-                paint.setStyle(Paint.Style.STROKE);
-            }
+
+            // Angle badge, bottom-right (prototype: dark pill, amber text).
+            final String badge = String.format(java.util.Locale.US,
+                    "%s%.1f°", rollDeg >= 0 ? "+" : "", rollDeg);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setTextSize(dp(10));
+            paint.setFakeBoldText(true);
+            final float textW = paint.measureText(badge);
+            final float padX = dp(8);
+            final float padY = dp(4);
+            final float bw = textW + padX * 2;
+            final float bh = dp(10) + padY * 2;
+            final float bx = w - dp(10) - bw;
+            final float by = h - dp(10) - bh;
+            paint.setColor(0x99000000);
+            canvas.drawRoundRect(bx, by, bx + bw, by + bh,
+                    dp(6), dp(6), paint);
+            paint.setColor(skin.levelText);
+            paint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText(badge, bx + bw / 2f,
+                    by + bh / 2f + dp(10) * 0.35f, paint);
+            paint.setFakeBoldText(false);
+            paint.setTextAlign(Paint.Align.LEFT);
         }
     }
 }

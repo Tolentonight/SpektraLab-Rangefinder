@@ -11,24 +11,28 @@ import android.util.AttributeSet;
 import android.view.View;
 
 /**
- * Phase 3: the bottom deck's left window.
+ * Phase 3 (polish): the bottom deck's left window, translated from the
+ * HTML/CSS prototype (#previewThumbBtn / #rollCounterBtn).
  *
  * <p>Two faces, one slot -- the blind-shooting rule is enforced here, in
- * the view itself:
+ * the view itself. The window is a tactile button (surface, soft
+ * shadow, 1px light hairline, 16dp radius, 62dp tall):
  *
  * <ul>
  *   <li>Normal mode: the latest finished photo as a rounded thumbnail
- *       (centre-cropped). Tap opens it in the viewer. No photo yet shows
- *       a small picture glyph.</li>
+ *       (centre-cropped, 12dp radius) with a shot-count badge
+ *       ("1张", dark pill, bottom-right). Tap opens it in the viewer.
+ *       No photo yet shows a small picture glyph.</li>
  *   <li>Realistic mode: the photo is strictly hidden. The window becomes
- *       the roll counter ("14/36" + the film code). Tap opens the roll
+ *       the roll counter -- "盲拍胶卷" (9sp) / count ("12/36", mono
+ *       bold) / "点此剪片" (9sp, accent-secondary). Tap opens the roll
  *       page (load a roll / early cut lives there).</li>
  * </ul>
  *
  * <p>The activity sets the face (setRealistic), the thumbnail
- * (setThumbnail, loaded on a worker thread), and the roll text
- * (setRoll). Taps are a plain OnClickListener -- the activity decides
- * where they go.
+ * (setThumbnail, loaded on a worker thread), the shot count
+ * (setShotCount) and the roll text (setRoll). Taps are a plain
+ * OnClickListener -- the activity decides where they go.
  */
 public class RollStatusView extends View {
 
@@ -37,8 +41,8 @@ public class RollStatusView extends View {
 
     private boolean realistic = false;
     private Bitmap thumbnail;
+    private int shotCount = 0;
     private String rollCount = "";
-    private String rollFilm = "";
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
@@ -74,9 +78,15 @@ public class RollStatusView extends View {
         invalidate();
     }
 
-    public void setRoll(String count, String film) {
+    public void setShotCount(int shotCount) {
+        this.shotCount = shotCount;
+        invalidate();
+    }
+
+    /** Roll counter text, e.g. "12/36". The film itself is shown in the
+     *  cartridge window, so this view shows no film code. */
+    public void setRoll(String count) {
         this.rollCount = count == null ? "" : count;
-        this.rollFilm = film == null ? "" : film;
         invalidate();
     }
 
@@ -92,35 +102,30 @@ public class RollStatusView extends View {
         if (w <= 0 || h <= 0) return;
         final float density = getResources().getDisplayMetrics().density;
 
-        final float radius = dp(10);
         rect.set(0, 0, w, h);
+        // Tactile window: surface, soft shadow, hairline, 16dp radius.
+        TactileStyle.drawRaised(canvas, rect, dp(16), density, skin,
+                skin.surface, skin.surface, false, false);
 
-        // Slot: dark groove with a light bottom edge.
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(skin.bodyDark);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(dp(1));
-        paint.setColor(skin.groove);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.FILL);
-
-        final float inset = dp(3);
+        final float inset = dp(4);
         final RectF inner = new RectF(inset, inset, w - inset, h - inset);
 
         if (realistic) {
-            // Roll counter: big count, small film code under it.
-            paint.setColor(skin.text);
+            // "盲拍胶卷" / count / "点此剪片", centred.
+            paint.setStyle(Paint.Style.FILL);
             paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(skin.text);
+            paint.setAlpha(191);
             paint.setFakeBoldText(true);
-            paint.setTextSize(dp(17));
-            canvas.drawText(rollCount, w / 2f, h / 2f + dp(1), paint);
+            paint.setTextSize(dp(9));
+            canvas.drawText("盲拍胶卷", w / 2f, h / 2f - dp(9), paint);
+            paint.setAlpha(255);
+            paint.setTextSize(dp(13));
+            canvas.drawText(rollCount, w / 2f, h / 2f + dp(5), paint);
             paint.setFakeBoldText(false);
-            paint.setColor(skin.textDim);
-            paint.setTextSize(dp(10));
-            final String film = rollFilm.length() > 12
-                    ? rollFilm.substring(0, 12) : rollFilm;
-            canvas.drawText(film, w / 2f, h / 2f + dp(15), paint);
+            paint.setColor(skin.accentSecondary);
+            paint.setTextSize(dp(9));
+            canvas.drawText("点此剪片", w / 2f, h / 2f + dp(17), paint);
             return;
         }
 
@@ -128,7 +133,7 @@ public class RollStatusView extends View {
             // Centre-crop the thumbnail into the inner rounded rect.
             canvas.save();
             final Path clip = new Path();
-            clip.addRoundRect(inner, dp(8), dp(8), Path.Direction.CW);
+            clip.addRoundRect(inner, dp(12), dp(12), Path.Direction.CW);
             canvas.clipPath(clip);
             final int bw = thumbnail.getWidth();
             final int bh = thumbnail.getHeight();
@@ -141,11 +146,32 @@ public class RollStatusView extends View {
             dstRect.set(dx, dy, dx + dw, dy + dh);
             canvas.drawBitmap(thumbnail, srcRect, dstRect, paint);
             canvas.restore();
+            // Shot-count badge, bottom-right (prototype: dark pill).
+            if (shotCount > 0) {
+                final String badge = shotCount + "张";
+                paint.setTextSize(dp(9));
+                paint.setFakeBoldText(true);
+                final float textW = paint.measureText(badge);
+                final float bw2 = textW + dp(10);
+                final float bh2 = dp(16);
+                final float bx = w - dp(6) - bw2;
+                final float by = h - dp(6) - bh2;
+                paint.setColor(0xB3000000);
+                canvas.drawRoundRect(bx, by, bx + bw2, by + bh2,
+                        dp(4), dp(4), paint);
+                paint.setColor(0xFFFFFFFF);
+                paint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText(badge, bx + bw2 / 2f,
+                        by + bh2 / 2f + dp(9) * 0.35f, paint);
+                paint.setFakeBoldText(false);
+                paint.setTextAlign(Paint.Align.LEFT);
+            }
             return;
         }
 
         // No photo yet: a small picture glyph (mountain + sun).
         paint.setColor(skin.textDim);
+        paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1.5f));
         final float cx = w / 2f;
         final float cy = h / 2f;

@@ -196,6 +196,16 @@ public final class CameraSettings {
         prefs(context).edit().putBoolean(KEY_FAST_CAPTURE, fast).apply();
     }
 
+    /** Phase 3 (polish): finished shots, for the roll window's count
+     *  badge ("1张"). Persisted, so the badge survives reopening. */
+    public static int getShotCount(Context context) {
+        return prefs(context).getInt(KEY_SHOT_COUNT, 0);
+    }
+
+    public static void setShotCount(Context context, int count) {
+        prefs(context).edit().putInt(KEY_SHOT_COUNT, count).apply();
+    }
+
     /** Phase 3: the last finished photo's album Uri (string), or null. */
     public static String getLastFinishedUri(Context context) {
         return prefs(context).getString(KEY_LAST_FINISHED_URI, null);

@@ -5,7 +5,6 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.Build;
@@ -14,49 +13,42 @@ import android.os.Vibrator;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 
 /**
- * Phase 3: the physical shutter button.
+ * Phase 3 (polish): the physical shutter button, translated from the
+ * HTML/CSS prototype (.shutter-btn).
  *
- * <p>A high-saturation hardware key -- a big capsule on the Capsule
- * chassis, a big round button on the ToyDial chassis -- drawn with plain
- * Canvas: a soft drop shadow, a domed vertical gradient body, a top
- * highlight, and a bottom inner shadow. Real press physics: on finger
- * down the button sinks 2.5dp down-right, the outer shadow shrinks, the
- * inner shadow deepens, and one crisp strong vibration fires; on release
- * it springs back with a slight overshoot and the shutter fires.
+ * <p>Capsule chassis: a wide capsule (the centre deck cell's full width,
+ * 62dp tall, radius 999px). Toy-dial chassis: a 68x68dp round disc.
+ * Fill is the accent gradient (accent -&gt; accent-deep), text/ring in
+ * shutter-text colour. No heavy border: the shape is defined by a hard
+ * offset ledge in well colour ("0 5px 0"), a soft blurred shadow
+ * ("0 10px 18px rgba(10,14,24,0.34)") and a top highlight
+ * ("inset 0 2px 1px rgba(255,255,255,0.42)"). A 20dp inner ring (2dp
+ * stroke, 0.78 opacity) with an 8dp centre dot marks the key.
  *
- * <p>The vibration is a direct Vibrator one-shot (18 ms, default
- * amplitude) -- performHapticFeedback's constants are all light taps,
- * and a shutter wants a real click. On API < 26 the legacy vibrate(ms)
- * is used.
- *
- * <p>Fast capture (CameraSettings fast capture): the press animation is
- * skipped -- the button still sinks instantly and fires on release, but
- * no animator runs, so the capture path starts at once.
+ * <p>Press: the button sinks (2.5dp, 3dp) in 85ms, the ledge shrinks to
+ * 1dp, the soft shadow shrinks, the inner shade deepens ("inset 0 3px
+ * 8px rgba(0,0,0,0.32)"), and a strong vibrator click fires (18ms
+ * one-shot). On release it springs back (140ms, overshoot) and the
+ * shutter fires. Fast capture skips the sink animation.
  */
 public class ShutterButtonView extends View {
-
-    /** Physical sink depth, in dp (the spec's 2.5dp). */
-    private static final float SINK_DP = 2.5f;
 
     public interface OnShutterListener {
         void onShutter();
     }
 
-    private CameraSkin skin = CameraSkin.of(CameraSkin.Theme.HAZE,
-            CameraSkin.Chassis.CAPSULE);
+    private CameraSkin skin;
     private OnShutterListener listener;
-    private boolean fastCapture = false;
 
-    private boolean pressed = false;
-    /** Current sink, 0..SINK_DP in dp. */
-    private float sink = 0f;
-    private ValueAnimator sinkAnimator;
+    private boolean pressedState = false;
+    private boolean fastCapture = false;
+    private ValueAnimator pressAnimator;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF rect = new RectF();
 
     public ShutterButtonView(Context context) {
         super(context);
@@ -70,10 +62,11 @@ public class ShutterButtonView extends View {
 
     private void init() {
         setClickable(true);
+        setFocusable(true);
     }
 
     public void setSkin(CameraSkin skin) {
-        if (skin != null) this.skin = skin;
+        this.skin = skin;
         invalidate();
     }
 
@@ -81,45 +74,19 @@ public class ShutterButtonView extends View {
         this.listener = listener;
     }
 
+    /** Fast capture: skip the sink animation, fire at once. */
     public void setFastCapture(boolean fastCapture) {
         this.fastCapture = fastCapture;
     }
 
-    private float dp(float v) {
-        return v * getResources().getDisplayMetrics().density;
-    }
-
-    private void animateSink(float target, long duration, boolean overshoot) {
-        if (sinkAnimator != null) {
-            sinkAnimator.cancel();
-            sinkAnimator = null;
-        }
-        if (fastCapture || duration <= 0) {
-            sink = target;
-            invalidate();
-            return;
-        }
-        sinkAnimator = ValueAnimator.ofFloat(sink, target);
-        sinkAnimator.setDuration(duration);
-        if (overshoot) {
-            sinkAnimator.setInterpolator(new OvershootInterpolator(2f));
-        }
-        sinkAnimator.addUpdateListener(a -> {
-            sink = (Float) a.getAnimatedValue();
-            invalidate();
-        });
-        sinkAnimator.start();
-    }
-
-    /** One crisp strong click. */
-    private void buzz() {
+    private void strongClick() {
+        final Vibrator vibrator = (Vibrator) getContext()
+                .getSystemService(Context.VIBRATOR_SERVICE);
+        if (vibrator == null || !vibrator.hasVibrator()) return;
         try {
-            final Vibrator vibrator =
-                    (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
-            if (vibrator == null || !vibrator.hasVibrator()) return;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createOneShot(
-                        18, VibrationEffect.DEFAULT_AMPLITUDE));
+                vibrator.vibrate(VibrationEffect.createOneShot(18,
+                        VibrationEffect.DEFAULT_AMPLITUDE));
             } else {
                 vibrator.vibrate(18);
             }
@@ -127,100 +94,113 @@ public class ShutterButtonView extends View {
         }
     }
 
+    private void animatePress(boolean down) {
+        final float density = getResources().getDisplayMetrics().density;
+        if (pressAnimator != null) pressAnimator.cancel();
+        final float tx = down ? density * 2.5f : 0f;
+        final float ty = down ? density * 3f : 0f;
+        pressAnimator = ValueAnimator.ofFloat(0f, 1f);
+        pressAnimator.setDuration(down ? 85 : 140);
+        pressAnimator.setInterpolator(down
+                ? new DecelerateInterpolator()
+                : new OvershootInterpolator(2f));
+        final float fromX = getTranslationX();
+        final float fromY = getTranslationY();
+        pressAnimator.addUpdateListener(a -> {
+            final float f = (Float) a.getAnimatedValue();
+            setTranslationX(fromX + (tx - fromX) * f);
+            setTranslationY(fromY + (ty - fromY) * f);
+        });
+        pressAnimator.start();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (!isEnabled()) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                pressed = true;
-                animateSink(SINK_DP, 70, false);
-                buzz();
+                pressedState = true;
+                if (!fastCapture) animatePress(true);
+                strongClick();
+                invalidate();
                 return true;
-            case MotionEvent.ACTION_UP:
-                if (!pressed) return false;
-                pressed = false;
-                animateSink(0f, 140, true);
+            case MotionEvent.ACTION_UP: {
+                if (!pressedState) return false;
+                pressedState = false;
+                if (!fastCapture) animatePress(false);
+                invalidate();
                 if (listener != null) listener.onShutter();
                 return true;
+            }
             case MotionEvent.ACTION_CANCEL:
-                pressed = false;
-                animateSink(0f, 140, true);
+                pressedState = false;
+                if (!fastCapture) animatePress(false);
+                invalidate();
                 return true;
             default:
-                return false;
+                return super.onTouchEvent(event);
         }
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        final int w = getWidth();
-        final int h = getHeight();
+        final CameraSkin s = skin;
+        if (s == null) return;
+        final float density = getResources().getDisplayMetrics().density;
+        final float w = getWidth();
+        final float h = getHeight();
         if (w <= 0 || h <= 0) return;
-        final boolean circle = skin.shutterIsCircle();
 
-        // The button's shape, inset for its shadow.
-        final float inset = dp(6);
-        rect.set(inset, inset, w - inset, h - inset);
-        final float radius = circle
-                ? Math.min(rect.width(), rect.height()) / 2f
-                : rect.height() / 2f;
+        final RectF rect = new RectF(0, 0, w, h);
+        final float radius = Math.min(w, h) / 2f;
 
-        // Outer shadow: the same shape, offset down, translucent black.
-        // It shrinks as the button sinks (pressed = less shadow).
-        final float shadowAlpha = pressed ? 0.18f : 0.38f;
-        final float shadowDy = pressed ? dp(1.5f) : dp(4);
+        // 1. Hard offset ledge in well colour ("0 5px 0" / "0 1px 0").
+        final float ledge = density * (pressedState ? 1f : 5f);
         paint.setShader(null);
-        paint.setColor(0xFF000000);
-        paint.setAlpha((int) (255 * shadowAlpha));
-        final RectF shadowRect = new RectF(rect);
-        shadowRect.offset(dp(1), shadowDy);
-        canvas.drawRoundRect(shadowRect, radius, radius, paint);
-        paint.setAlpha(255);
+        paint.clearShadowLayer();
+        paint.setColor(s.well);
+        final RectF ledgeRect = new RectF(rect);
+        ledgeRect.offset(0, ledge);
+        canvas.drawRoundRect(ledgeRect, radius, radius, paint);
 
-        // Body, sunk down-right by the press.
-        canvas.save();
-        canvas.translate(dp(sink), dp(sink));
-        final Path clip = new Path();
-        clip.addRoundRect(rect, radius, radius, Path.Direction.CW);
-        canvas.clipPath(clip);
-        final LinearGradient bodyGrad = new LinearGradient(
-                0, rect.top, 0, rect.bottom,
-                new int[]{skin.shutterLight, skin.shutter, skin.shutterDark},
-                new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP);
-        paint.setShader(bodyGrad);
+        // 2. Soft shadow + accent gradient fill.
+        paint.setShader(new LinearGradient(rect.left, rect.top,
+                rect.left, rect.bottom, s.accent, s.accentDeep,
+                Shader.TileMode.CLAMP));
+        paint.setShadowLayer(density * (pressedState ? 6f : 10f),
+                0, density * (pressedState ? 3f : 10f),
+                pressedState ? 0x40101418 : 0x57101418);
+        canvas.drawRoundRect(rect, radius, radius, paint);
+        paint.clearShadowLayer();
+        paint.setShader(null);
+
+        // 3. Top highlight ("inset 0 2px 1px rgba(255,255,255,0.42)").
+        paint.setShader(new LinearGradient(rect.left, rect.top,
+                rect.left, rect.top + rect.height() * 0.35f,
+                0x6BFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
         canvas.drawRoundRect(rect, radius, radius, paint);
         paint.setShader(null);
-        // Top highlight: a soft white wash over the top third.
-        final LinearGradient hi = new LinearGradient(0, rect.top, 0,
-                rect.top + rect.height() * 0.4f,
-                new int[]{0x66FFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
-        paint.setShader(hi);
-        canvas.drawRect(rect, paint);
-        paint.setShader(null);
-        // Bottom inner shadow: dark at the bottom, deeper when pressed.
-        final float innerAlpha = pressed ? 0.5f : 0.28f;
-        final LinearGradient lo = new LinearGradient(0,
-                rect.bottom - rect.height() * 0.4f, 0, rect.bottom,
-                new int[]{0x00000000, (int) (255 * innerAlpha) << 24},
-                null, Shader.TileMode.CLAMP);
-        paint.setShader(lo);
-        canvas.drawRect(rect, paint);
-        paint.setShader(null);
-        canvas.restore();
 
-        // Edge: a thin groove outline around the body.
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(dp(1));
-        paint.setColor(skin.groove);
-        canvas.drawRoundRect(rect, radius, radius, paint);
-        paint.setStyle(Paint.Style.FILL);
-
-        // Capsule chassis: a small white dot in the centre, the shutter's
-        // tell-tale (reference image 1). The round toy shutter stays clean.
-        if (!circle) {
-            paint.setColor(0xE6FFFFFF);
-            canvas.drawCircle(w / 2f, h / 2f, dp(5), paint);
+        // 4. Pressed: deepen the inner shade.
+        if (pressedState) {
+            paint.setShader(new LinearGradient(rect.left, rect.top,
+                    rect.left, rect.top + rect.height() * 0.5f,
+                    0x52000000, 0x00000000, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, radius, radius, paint);
+            paint.setShader(null);
         }
+
+        // 5. Inner ring (20dp, 2dp stroke, 0.78 opacity) + 8dp dot.
+        final float cx = w / 2f;
+        final float cy = h / 2f;
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(density * 2f);
+        paint.setColor(s.shutterText);
+        paint.setAlpha(199);
+        canvas.drawCircle(cx, cy, density * 10f, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setAlpha(255);
+        canvas.drawCircle(cx, cy, density * 4f, paint);
     }
 }
