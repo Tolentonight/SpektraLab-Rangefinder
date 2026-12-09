@@ -15245,6 +15245,10 @@ public class MainActivity extends Activity {
      * and handed to FilmRenderService, so the camera page renders with the
      * same engine the canvas uses instead of building a second device.
      */
+    /** Phase 2 linkage: the camera hands its finished photo back through
+     *  onActivityResult (the gallery picker uses requestCode 1). */
+    private static final int REQUEST_CAMERA = 2;
+
     private void openCamera() {
         new Thread(() -> {
             final SpektraLabEngine engine;
@@ -15256,7 +15260,8 @@ public class MainActivity extends Activity {
                 return;
             }
             FilmRenderService.bind(engine, maxImportPixels(), IMPORT_LONG_EDGE);
-            runOnUiThread(() -> startActivity(new Intent(this, CameraActivity.class)));
+            runOnUiThread(() -> startActivityForResult(
+                    new Intent(this, CameraActivity.class), REQUEST_CAMERA));
         }, "phase1-open-camera").start();
     }
 
@@ -35181,6 +35186,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_CAMERA) {
+            // Phase 2 linkage: the camera hands the finished photo back, and
+            // the editor opens it -- no re-pick, no re-import. Realistic mode
+            // returns no result (nothing is developed yet); its photos arrive
+            // on the roll page after developing.
+            if (resultCode == RESULT_OK && data != null) {
+                final String u = data.getStringExtra(CameraActivity.EXTRA_FINISHED_URI);
+                if (u != null) loadImage(Uri.parse(u));
+            }
+            return;
+        }
         if (requestCode != 1) return;
         if (resultCode != RESULT_OK) return;          // the user cancelled
         // RESULT_OK with no URI happens on ROMs whose picker cannot hand back a
@@ -37350,6 +37366,20 @@ public class MainActivity extends Activity {
             // choice is remembered for the first render.
             showInAppToast("选择一张胶片开始渲染");
             return;
+        }
+        // Phase 2 linkage: the camera page reads the same shared preset, so
+        // a film tapped on the home strip is the film the camera shoots
+        // with -- no separate choice on the camera page. Engine-1 stocks
+        // only: the camera cannot render a fotu: stock yet, so one leaves
+        // the camera's preset on the last engine-1 film instead of silently
+        // switching it to something else.
+        if (!filmStock.startsWith("fotu:")) {
+            try {
+                FilmRollStore.setFilmPreset(this, filmStock);
+            } catch (Throwable ignored) {
+                // SharedPreferences apply() does not throw in practice; the
+                // camera keeps its last preset if the write ever fails.
+            }
         }
         // No `applySessionParams()` here any more: it wrote the engine from the
         // UI thread, which both raced the catalogue queue and could park the UI

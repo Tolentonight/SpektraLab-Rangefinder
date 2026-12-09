@@ -68,6 +68,11 @@ public class CameraActivity extends Activity {
 
     private static final int REQUEST_CAMERA_PERMISSION = 1;
 
+    /** Phase 2 linkage: the result extra carrying the finished photo's album
+     *  Uri back to MainActivity, which opens it in the editor. Realistic
+     *  mode sets no result (nothing is developed yet). */
+    public static final String EXTRA_FINISHED_URI = "finishedUri";
+
     private static final SparseIntArray ORIENTATIONS = new SparseIntArray();
 
     static {
@@ -854,6 +859,11 @@ public class CameraActivity extends Activity {
                 runOnUiThread(() -> {
                     Toast.makeText(getApplicationContext(),
                             "成片已保存到相册", Toast.LENGTH_LONG).show();
+                    // Phase 2 linkage: hand the finished photo back so the
+                    // home editor opens it instead of showing the old frame.
+                    final Intent result = new Intent();
+                    result.putExtra(EXTRA_FINISHED_URI, finished.toString());
+                    setResult(RESULT_OK, result);
                     finish();
                 });
             } catch (Throwable t) {

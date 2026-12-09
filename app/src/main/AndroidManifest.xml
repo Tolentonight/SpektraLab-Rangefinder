@@ -85,6 +85,16 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:launchMode="singleTop"
             android:screenOrientation="portrait"/>
+        <!-- Phase 2: the film-roll page. Launched internally only, from the
+             camera page's roll button; same portrait lock as the camera.
+             (Missing this declaration was why tapping "装卷" bounced straight
+             back to the home screen: starting an undeclared activity throws
+             ActivityNotFoundException and the system drops back to MainActivity.) -->
+        <activity android:name=".FilmRollActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"/>
         <!-- Phase 2: the develop + scan worker (foreground service, dataSync).
              Started by the roll page and by MainActivity's startup warm-up
              (resume after a kill); never exported, never bound. -->
