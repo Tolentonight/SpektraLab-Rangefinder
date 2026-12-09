@@ -111,6 +111,55 @@ setup_compat() {
   setup_toolchain
 }
 
+setup_vendor_headers() {
+  # The .so files staged from the APK are only half of what the compiler
+  # needs: build-engine.sh passes -I$PREFIX/include, and the engine/JNI
+  # sources include <libraw/libraw.h> (io/raw_decoder.cpp,
+  # spektralab_raw_jni.cpp). On Termux those headers come from `pkg
+  # install libraw`; the APK carries no headers, so stage them here.
+  # LibRaw 0.22.2 matches the staged .so (same version upstream documents);
+  # lcms2 / libjpeg / zlib headers come from the runner's -dev packages —
+  # their C APIs have been stable for years, and staging them now avoids
+  # one failed build per missing header.
+  local prefix="$ROOT/app/build/ci-prefix"
+  mkdir -p "$prefix/include"
+  local raw_tar="$ROOT/app/build/fetch-cache/LibRaw-0.22.2.tar.gz"
+  local raw_dir="$ROOT/app/build/fetch-cache/libraw-0.22.2"
+  mkdir -p "$ROOT/app/build/fetch-cache"
+  if [ ! -f "$raw_tar" ]; then
+    log "downloading LibRaw 0.22.2 headers tarball"
+    curl -fsSL -o "$raw_tar" "https://www.libraw.org/data/LibRaw-0.22.2.tar.gz" || fail "could not download LibRaw 0.22.2 tarball from libraw.org"
+  fi
+  if [ ! -d "$raw_dir" ]; then
+    mkdir -p "$raw_dir"
+    tar -xzf "$raw_tar" -C "$raw_dir" --strip-components=1 || fail "could not extract LibRaw tarball"
+  fi
+  [ -f "$raw_dir/libraw/libraw.h" ] || fail "LibRaw tarball has no libraw/libraw.h"
+  mkdir -p "$prefix/include/libraw"
+  if [ -f "$raw_dir/libraw/libraw_config.h" ]; then
+    cp -a "$raw_dir/libraw/"*.h "$prefix/include/libraw/"
+    log "LibRaw 0.22.2 headers staged from tarball"
+  else
+    # Fallback: apt's libraw-dev (0.20.2 on ubuntu-22.04) carries a
+    # generated libraw_config.h. Its API is older than the staged 0.22.2
+    # .so; if the engine uses a newer LibRaw call the compiler will say
+    # so loudly instead of silently linking the wrong thing.
+    log "tarball lacks libraw_config.h — falling back to apt libraw-dev headers"
+    sudo apt-get update -qq >/dev/null 2>&1 || true
+    sudo apt-get install -y -qq libraw-dev >/dev/null 2>&1 || fail "apt install libraw-dev failed"
+    [ -f /usr/include/libraw/libraw.h ] || fail "apt libraw-dev has no libraw.h"
+    cp -a /usr/include/libraw/*.h "$prefix/include/libraw/"
+    log "LibRaw headers staged from apt libraw-dev (0.20.2 fallback)"
+  fi
+  sudo apt-get update -qq >/dev/null 2>&1 || true
+  sudo apt-get install -y -qq liblcms2-dev libjpeg-turbo8-dev zlib1g-dev >/dev/null 2>&1 || fail "apt install of lcms2/jpeg/zlib -dev packages failed"
+  for h in lcms2.h jpeglib.h jconfig.h jmorecfg.h jerror.h zlib.h zconf.h; do
+    [ -f "/usr/include/$h" ] || fail "apt header missing: /usr/include/$h"
+  done
+  cp -a /usr/include/lcms2.h /usr/include/jpeglib.h /usr/include/jconfig.h /usr/include/jmorecfg.h /usr/include/jerror.h /usr/include/zlib.h /usr/include/zconf.h "$prefix/include/"
+  log "lcms2/jpeg/zlib headers staged"
+}
+
 setup_vendor_prefix() {
   # Vendor .so taken from the official release APK (see header). The APK
   # already carries them under their shipped names; restore the names
@@ -203,12 +252,14 @@ case "$MODE" in
     setup_compat
     bash "$ROOT/scripts/fetch_assets.sh"
     setup_vendor_prefix
+    setup_vendor_headers
     run_native
     ;;
   full)
     setup_compat
     bash "$ROOT/scripts/fetch_assets.sh"
     setup_vendor_prefix
+    setup_vendor_headers
     run_native
     run_fotu_and_libs
     run_java
