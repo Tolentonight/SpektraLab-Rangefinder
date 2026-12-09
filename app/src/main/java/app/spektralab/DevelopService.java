@@ -146,7 +146,7 @@ public class DevelopService extends Service {
                 fail("渲染引擎未就绪：请先打开一次相机，再回来冲洗。");
                 return;
             }
-            final FilmRollStore.FilmRoll roll = FilmRollStore.getRoll(rollId);
+            final FilmRollStore.FilmRoll roll = FilmRollStore.getRoll(this, rollId);
             if (roll == null) {
                 fail("胶卷不存在。");
                 return;
