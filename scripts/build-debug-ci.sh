@@ -255,6 +255,17 @@ setup_vendor_prefix() {
   cp -a "$apk_lib/libraw.so" "$apk_lib/libraw_r.so" "$apk_lib/liblcms2.so" "$prefix/lib/"
   cp -a "$apk_lib/libjpeg_8.so" "$prefix/lib/libjpeg.so.8"
   cp -a "$apk_lib/libz_1.so" "$prefix/lib/libz.so.1"
+  # The link line in build-native.sh uses -ljpeg and -lz, and the linker
+  # only accepts the unversioned names (libjpeg.so / libz.so). The APK
+  # ships the versioned runtime names (libjpeg_8.so / libz_1.so, renamed
+  # by build-libs.sh); on Termux the -dev packages provide the unversioned
+  # linker symlinks. Recreate them here — the same layout a -dev package
+  # has. (Build #12 proved -lraw/-lraw_r resolve and only -ljpeg was
+  # missing; -lz resolves from the NDK sysroot, the symlink here is
+  # belt-and-braces for the same versioned-name pattern.)
+  ln -sfn libjpeg.so.8 "$prefix/lib/libjpeg.so"
+  ln -sfn libz.so.1 "$prefix/lib/libz.so"
+  [ -e "$prefix/lib/libjpeg.so" ] && [ -e "$prefix/lib/libz.so" ] || fail "vendor linker symlinks missing in $prefix/lib"
   if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then
     sudo mkdir -p /data/data/com.termux/files
     sudo ln -sfn "$prefix" /data/data/com.termux/files/usr
