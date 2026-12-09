@@ -467,9 +467,9 @@ public class CameraActivity extends Activity {
             }
             session.capture(builder.build(), stillCallback, cameraHandler);
         } catch (CameraAccessException e) {
-            onCaptureFailed("拍摄失败：" + e.getMessage());
+            reportCaptureFailure("拍摄失败：" + e.getMessage());
         } catch (Throwable t) {
-            onCaptureFailed("拍摄失败：" + t.getMessage());
+            reportCaptureFailure("拍摄失败：" + t.getMessage());
         }
     }
 
@@ -496,7 +496,7 @@ public class CameraActivity extends Activity {
                 public void onCaptureFailed(CameraCaptureSession session,
                                             CaptureRequest request,
                                             CaptureFailure failure) {
-                    onCaptureFailed("拍摄失败（" + failure.getReason() + "）。");
+                    reportCaptureFailure("拍摄失败（" + failure.getReason() + "）。");
                 }
             };
 
@@ -535,7 +535,7 @@ public class CameraActivity extends Activity {
             onCaptured(out);
         } catch (Throwable t) {
             out.delete();
-            onCaptureFailed("DNG 保存失败：" + t.getMessage());
+            reportCaptureFailure("DNG 保存失败：" + t.getMessage());
         } finally {
             image.close();
             if (creator != null) creator.close();
@@ -555,7 +555,7 @@ public class CameraActivity extends Activity {
             onCaptured(out);
         } catch (Throwable t) {
             out.delete();
-            onCaptureFailed("JPEG 保存失败：" + t.getMessage());
+            reportCaptureFailure("JPEG 保存失败：" + t.getMessage());
         } finally {
             image.close();
         }
@@ -585,7 +585,7 @@ public class CameraActivity extends Activity {
         }, "phase1-render").start();
     }
 
-    private void onCaptureFailed(final String message) {
+    private void reportCaptureFailure(final String message) {
         runOnUiThread(() -> {
             setStatus(message);
             Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
