@@ -6,9 +6,16 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -39,7 +46,6 @@ import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
-import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -50,6 +56,7 @@ import app.spektralab.engine.FotuFilm;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -91,12 +98,43 @@ public class CameraActivity extends Activity {
 
     private AutoFitTextureView previewView;
     private TextView statusText;
-    private Button shutterButton;
 
-    /** Phase 2: realistic mode -- the film switcher, the roll button, the cut button. */
-    private Button filmButton;
-    private Button rollButton;
-    private Button cutButton;
+    /** Phase 3: the tactile hardware deck. The old click-to-cycle buttons
+     *  (film/roll/cut row + the scrolling controls row) are gone; the page
+     *  is now a top bar, a viewfinder, an EV dial, and a three-segment
+     *  bottom deck, all drawn as hardware. */
+    private ShutterButtonView shutterButton;
+    private RollStatusView rollStatusView;
+    private FilmCartridgeView cartridgeView;
+    private FilmDrawerView filmDrawer;
+    private EvDialView evDial;
+    private SlideSwitchView flashSwitch;
+    private SlideSwitchView engineSwitch;
+    private SlideSwitchView lensStrip;
+    private CameraOverlayView overlayView;
+    private android.widget.Button settingsButton;
+    private android.widget.ScrollView settingsPanel;
+    private LinearLayout settingsContent;
+    private LinearLayout themeButtonRow;
+    private LinearLayout chassisButtonRow;
+    private View rootView;
+    private LinearLayout deckView;
+    private boolean resumed = false;
+    /** Settings-panel controls, kept so syncSettingsPanel can update them
+     *  without rebuilding the panel. */
+    private SlideSwitchView gridSwitch;
+    private SlideSwitchView levelSwitch;
+    private SlideSwitchView realisticSwitch;
+    private SlideSwitchView fastCaptureSwitch;
+    private SlideSwitchView meteringSwitch;
+    private LinearLayout wbChipRow;
+    private LinearLayout shutterChipRow;
+    private LinearLayout isoChipRow;
+    private boolean settingsBuilt = false;
+    private String chipCapsSignature = "";
+
+    private CameraSkin skin;
+
     private boolean realisticMode = false;
     private volatile FilmRollStore.FilmRoll currentRoll;
     private volatile File captureTarget;
@@ -105,7 +143,7 @@ public class CameraActivity extends Activity {
     private MediaActionSound shutterSound;
 
     /** Detail pass: device capability caps, read once per open (see
-     *  readCaps). Every control button checks its cap before acting, so a
+     *  readCaps). Every control checks its cap before acting, so a
      *  phone that cannot do something never offers it. */
     private Range<Integer> evRange;
     private Rational evStep;
@@ -132,20 +170,31 @@ public class CameraActivity extends Activity {
     /** Detail pass: the Fotufilm catalog, read once per page, for the
      *  engine-2 film button and its display names. */
     private List<FotuFilm.Stock> fotuStocks;
-    /** Detail pass: the shooting-control buttons and the settings panel
-     *  (gear). The panel holds the realistic-mode switch, which used to
-     *  live as a pill on the home screen. */
-    private Button evButton;
-    private Button flashButton;
-    private Button wbButton;
-    private Button meteringButton;
-    private Button shutterSpeedButton;
-    private Button isoButton;
-    private Button lensButton;
-    private Button engineButton;
-    private Button gearButton;
-    private LinearLayout settingsPanel;
-    private Button realisticToggleButton;
+    /** Phase 3: the active engine's films as boxes, for the cartridge
+     *  window and the drawer. Rebuilt when the engine changes. */
+    private List<FilmBoxArt.FilmInfo> filmInfos;
+    /** Phase 3: the Uri the roll window's thumbnail currently shows, so a
+     *  refresh does not reload the same bitmap. */
+    private String lastThumbUri;
+
+    /** Phase 3: the level indicator's sensor. Registered while the page
+     *  is resumed and the level is enabled; the overlay smooths the roll
+     *  itself. */
+    private SensorManager sensorManager;
+    private Sensor accelerometer;
+    private final SensorEventListener levelListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (overlayView == null) return;
+            final float x = event.values[0];
+            final float y = event.values[1];
+            overlayView.setRoll((float) Math.toDegrees(Math.atan2(x, y)));
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
 
     private boolean permissionGranted = false;
     private HandlerThread cameraThread;
@@ -178,7 +227,16 @@ public class CameraActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Phase 3: the skin loads before the UI is built, so every view
+        // is born in the right theme and chassis.
+        skin = CameraSkin.load(this);
         buildUi();
+        // Phase 3: the level indicator's sensor, if the device has one.
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        if (sensorManager != null) {
+            accelerometer = sensorManager.getDefaultSensor(
+                    Sensor.TYPE_ACCELEROMETER);
+        }
         // Phase 2: the mode switch (now in this page's settings panel, not
         // the home pill) and the film the next immediate render -- or the
         // next roll -- starts on, for the active engine. The Fotufilm
@@ -195,7 +253,7 @@ public class CameraActivity extends Activity {
         // camera's caps before anything opens, so the control buttons are
         // correct from the first frame.
         resolveLensesAndCaps();
-        refreshControlButtons();
+        syncAllControls();
         shutterSound = new MediaActionSound();
         shutterSound.load(MediaActionSound.SHUTTER_CLICK);
         if (checkSelfPermission(Manifest.permission.CAMERA)
@@ -211,10 +269,11 @@ public class CameraActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (permissionGranted && !rendering && cameraDevice == null) {
             startCameraWhenReady();
         }
-        refreshControlButtons();
+        syncAllControls();
         refreshRollUi();
     }
 
@@ -232,6 +291,8 @@ public class CameraActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        updateLevelSensor();
         closeCamera();
         super.onPause();
     }
@@ -253,171 +314,182 @@ public class CameraActivity extends Activity {
 
     // ------------------------------------------------------------------ UI
 
+    // ------------------------------------------------------------------ UI
+
+    /** Phase 3: the tactile camera page -- top bar, viewfinder, EV dial,
+     *  three-segment bottom deck. The old click-to-cycle rows are gone:
+     *  flash and engine are slide switches, exposure is a dial, the film
+     *  is a cartridge window, the shutter is a physical key. */
     private void buildUi() {
         final FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF000000);
+        root.setBackgroundColor(skin.body);
+        rootView = root;
+
+        final LinearLayout mainCol = new LinearLayout(this);
+        mainCol.setOrientation(LinearLayout.VERTICAL);
+        root.addView(mainCol, new FrameLayout.LayoutParams(-1, -1));
+
+        // --- top bar: flash switch | engine toggle | settings ---
+        final LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
+        flashSwitch = new SlideSwitchView(this,
+                new String[]{"关", "自动", "开"}, false);
+        flashSwitch.setSkin(skin);
+        flashSwitch.setOnPositionChangeListener(pos -> setFlash(pos));
+        topBar.addView(flashSwitch, new LinearLayout.LayoutParams(
+                dp(132), dp(36)));
+        engineSwitch = new SlideSwitchView(this,
+                new String[]{"SpektraLab", "Fotufilm"}, false);
+        engineSwitch.setSkin(skin);
+        engineSwitch.setOnPositionChangeListener(pos -> setEngine(
+                pos == 1 ? FilmRollStore.ENGINE_FOTUFILM
+                        : FilmRollStore.ENGINE_SPEKTRALAB));
+        final LinearLayout.LayoutParams engineLp =
+                new LinearLayout.LayoutParams(0, dp(36), 1f);
+        engineLp.setMargins(dp(10), 0, dp(10), 0);
+        topBar.addView(engineSwitch, engineLp);
+        settingsButton = hardwareButton("设置");
+        settingsButton.setOnClickListener(v -> toggleSettingsPanel());
+        topBar.addView(settingsButton, new LinearLayout.LayoutParams(
+                dp(64), dp(36)));
+        mainCol.addView(topBar, new LinearLayout.LayoutParams(-1, dp(52)));
+
+        // --- viewfinder: live preview + guides/level overlay + lens strip ---
+        final FrameLayout finderFrame = new FrameLayout(this);
         // Phase 2: the view sizes itself to the preview buffer's aspect
         // ratio and centres itself -- no more forced-fullscreen stretch.
         // (The Phase 1 transform matrix is gone: it did nothing in
         // portrait, which is why build #20 still looked squashed.)
         previewView = new AutoFitTextureView(this);
         previewView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        root.addView(previewView);
+        finderFrame.addView(previewView);
+        overlayView = new CameraOverlayView(this);
+        overlayView.setSkin(skin);
+        overlayView.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        finderFrame.addView(overlayView);
+        // The lens strip (reference image 1's 3x / 2x / 1x / 0.6x rail):
+        // a vertical slide switch on the viewfinder's right edge.
+        lensStrip = new SlideSwitchView(this,
+                new String[]{"广", "主", "长"}, true);
+        lensStrip.setSkin(skin);
+        lensStrip.setOnPositionChangeListener(pos -> setLens(
+                pos == 0 ? CameraSettings.LENS_WIDE
+                        : pos == 2 ? CameraSettings.LENS_TELE
+                        : CameraSettings.LENS_MAIN));
+        final FrameLayout.LayoutParams lensLp = new FrameLayout.LayoutParams(
+                dp(52), dp(180), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        lensLp.rightMargin = dp(8);
+        finderFrame.addView(lensStrip, lensLp);
+        mainCol.addView(finderFrame, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        final Button close = new Button(this);
-        close.setText("关闭");
-        close.setOnClickListener(v -> finish());
-        final FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(
-                -2, -2, Gravity.TOP | Gravity.END);
-        closeLp.topMargin = dp(16);
-        closeLp.rightMargin = dp(16);
-        root.addView(close, closeLp);
-
-        final LinearLayout bottom = new LinearLayout(this);
-        bottom.setOrientation(LinearLayout.VERTICAL);
-        bottom.setGravity(Gravity.CENTER_HORIZONTAL);
-        final FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
-                -1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        bottomLp.bottomMargin = dp(32);
-        // Phase 2: film switcher, roll page, early cut -- above the status line.
-        final LinearLayout topRow = new LinearLayout(this);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_HORIZONTAL);
-        filmButton = new Button(this);
-        filmButton.setText("Portra 400");
-        filmButton.setOnClickListener(v -> cycleFilm());
-        topRow.addView(filmButton, rowBtnLp());
-        rollButton = new Button(this);
-        rollButton.setText("胶卷");
-        rollButton.setOnClickListener(v ->
-                startActivity(new Intent(this, FilmRollActivity.class)));
-        topRow.addView(rollButton, rowBtnLp());
-        cutButton = new Button(this);
-        cutButton.setText("剪片");
-        cutButton.setVisibility(View.GONE);
-        cutButton.setOnClickListener(v -> confirmCut());
-        topRow.addView(cutButton, rowBtnLp());
-        // Detail pass: the settings gear. It opens the panel below, which
-        // holds the realistic-mode switch (moved in from the home pill).
-        gearButton = new Button(this);
-        gearButton.setText("设置");
-        gearButton.setOnClickListener(v -> {
-            if (settingsPanel != null) {
-                settingsPanel.setVisibility(
-                        settingsPanel.getVisibility() == View.VISIBLE
-                                ? View.GONE : View.VISIBLE);
-            }
-        });
-        topRow.addView(gearButton, rowBtnLp());
-        bottom.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
-        // Detail pass: the shooting controls, one small button each, in a
-        // horizontal scroll -- exposure, flash, white balance, metering,
-        // shutter, ISO, lens, engine. Each cycles its options and
-        // re-applies them to the live preview. Buttons a device cannot
-        // support are hidden by refreshControlButtons (see readCaps).
-        final HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
-        final LinearLayout controlsRow = new LinearLayout(this);
-        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
-        controlsRow.setGravity(Gravity.CENTER);
-        evButton = controlBtn("曝光 ±0");
-        evButton.setOnClickListener(v -> cycleEv());
-        controlsRow.addView(evButton);
-        flashButton = controlBtn("闪光：关");
-        flashButton.setOnClickListener(v -> cycleFlash());
-        controlsRow.addView(flashButton);
-        wbButton = controlBtn("白平衡：自动");
-        wbButton.setOnClickListener(v -> cycleWb());
-        controlsRow.addView(wbButton);
-        meteringButton = controlBtn("测光：矩阵");
-        meteringButton.setOnClickListener(v -> cycleMetering());
-        controlsRow.addView(meteringButton);
-        shutterSpeedButton = controlBtn("快门：自动");
-        shutterSpeedButton.setOnClickListener(v -> cycleShutter());
-        controlsRow.addView(shutterSpeedButton);
-        isoButton = controlBtn("ISO：自动");
-        isoButton.setOnClickListener(v -> cycleIso());
-        controlsRow.addView(isoButton);
-        lensButton = controlBtn("镜头：主");
-        lensButton.setOnClickListener(v -> cycleLens());
-        controlsRow.addView(lensButton);
-        engineButton = controlBtn("引擎：SpektraLab");
-        engineButton.setOnClickListener(v -> switchEngine());
-        controlsRow.addView(engineButton);
-        controlsScroll.addView(controlsRow,
-                new LinearLayout.LayoutParams(-2, -2));
-        final LinearLayout.LayoutParams controlsLp =
-                new LinearLayout.LayoutParams(-1, -2);
-        controlsLp.topMargin = dp(8);
-        bottom.addView(controlsScroll, controlsLp);
-        // Detail pass: the settings panel, hidden until the gear opens it.
-        // The realistic-mode switch lives here now, not on the home screen:
-        // it belongs to the camera, and the home screen no longer carries it.
-        settingsPanel = new LinearLayout(this);
-        settingsPanel.setOrientation(LinearLayout.VERTICAL);
-        settingsPanel.setVisibility(View.GONE);
-        realisticToggleButton = new Button(this);
-        realisticToggleButton.setTextSize(13);
-        realisticToggleButton.setOnClickListener(v -> {
-            final boolean next = !FilmRollStore.isRealisticMode(CameraActivity.this);
-            FilmRollStore.setRealisticMode(CameraActivity.this, next);
-            realisticMode = next;
-            Toast.makeText(getApplicationContext(), next
-                    ? "拟真模式已开：拍完不直接出片，按胶卷走。"
-                    : "拟真模式已关：拍完即出片。", Toast.LENGTH_SHORT).show();
-            refreshControlButtons();
-            refreshRollUi();
-        });
-        settingsPanel.addView(realisticToggleButton,
-                new LinearLayout.LayoutParams(-1, -2));
-        final TextView settingsNote = new TextView(this);
-        settingsNote.setText("拟真模式开：快门只存原片，不弹预览，不进相册；"
-                + "满卷或剪片后去冲洗室冲洗。关：拍完即渲染出片。");
-        settingsNote.setTextSize(11);
-        settingsNote.setTextColor(0xFFBBBBBB);
-        settingsNote.setPadding(0, dp(4), 0, 0);
-        settingsPanel.addView(settingsNote, new LinearLayout.LayoutParams(-1, -2));
-        final LinearLayout.LayoutParams panelLp =
-                new LinearLayout.LayoutParams(-1, -2);
-        panelLp.topMargin = dp(8);
-        bottom.addView(settingsPanel, panelLp);
+        // --- status strip (thin, under the viewfinder) ---
         statusText = new TextView(this);
         statusText.setText("取景中");
-        statusText.setTextColor(0xFFFFFFFF);
-        statusText.setTextSize(14);
+        statusText.setTextColor(skin.textDim);
+        statusText.setTextSize(12);
         statusText.setGravity(Gravity.CENTER);
-        bottom.addView(statusText, new LinearLayout.LayoutParams(-1, -2));
-        shutterButton = new Button(this);
-        shutterButton.setText("拍照");
-        shutterButton.setOnClickListener(v -> takePicture());
+        statusText.setPadding(0, dp(2), 0, dp(2));
+        mainCol.addView(statusText, new LinearLayout.LayoutParams(-1, -2));
+
+        // --- EV dial: the toothed cylinder + readout + fixed scale ---
+        evDial = new EvDialView(this);
+        evDial.setSkin(skin);
+        evDial.setOnEvChangeListener(ev -> setEv(ev));
+        mainCol.addView(evDial, new LinearLayout.LayoutParams(-1, dp(108)));
+
+        // --- bottom deck: roll window | physical shutter | film cartridge ---
+        final View divider = new View(this);
+        divider.setBackgroundColor(skin.groove);
+        mainCol.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        final LinearLayout deck = new LinearLayout(this);
+        deck.setOrientation(LinearLayout.HORIZONTAL);
+        deck.setGravity(Gravity.CENTER_VERTICAL);
+        deck.setBackgroundColor(skin.panel);
+        deck.setPadding(dp(16), dp(10), dp(16), dp(10));
+        deckView = deck;
+        rollStatusView = new RollStatusView(this);
+        rollStatusView.setSkin(skin);
+        rollStatusView.setOnClickListener(v -> onRollStatusClicked());
+        deck.addView(rollStatusView, new LinearLayout.LayoutParams(
+                dp(64), dp(64)));
+        shutterButton = new ShutterButtonView(this);
+        shutterButton.setSkin(skin);
+        shutterButton.setOnShutterListener(() -> takePicture());
         final LinearLayout.LayoutParams shutterLp =
-                new LinearLayout.LayoutParams(dp(160), dp(56));
-        shutterLp.topMargin = dp(12);
-        bottom.addView(shutterButton, shutterLp);
-        root.addView(bottom, bottomLp);
+                new LinearLayout.LayoutParams(0, dp(64), 1f);
+        shutterLp.setMargins(dp(12), 0, dp(12), 0);
+        // The shutter's own size depends on the chassis (capsule 120x64,
+        // toy circle 76x76); applySkin fixes the params, this is the
+        // default capsule size, centred in its weighted cell.
+        shutterButton.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(120), dp(64)));
+        final LinearLayout shutterCell = new LinearLayout(this);
+        shutterCell.setGravity(Gravity.CENTER);
+        shutterCell.addView(shutterButton);
+        deck.addView(shutterCell, shutterLp);
+        cartridgeView = new FilmCartridgeView(this);
+        cartridgeView.setSkin(skin);
+        cartridgeView.setOnFilmActionListener(
+                new FilmCartridgeView.OnFilmActionListener() {
+                    @Override
+                    public void onStepFilm(int direction) {
+                        stepFilm(direction);
+                    }
+
+                    @Override
+                    public void onOpenDrawer() {
+                        openFilmDrawer();
+                    }
+                });
+        deck.addView(cartridgeView, new LinearLayout.LayoutParams(
+                dp(96), dp(64)));
+        mainCol.addView(deck, new LinearLayout.LayoutParams(-1, dp(108)));
+
+        // --- settings panel: a card over the viewfinder, under the top bar.
+        // Its height is capped at 70% of the screen so the ScrollView can
+        // actually scroll when the content is long. ---
+        settingsPanel = new android.widget.ScrollView(this);
+        settingsPanel.setVisibility(View.GONE);
+        settingsContent = new LinearLayout(this);
+        settingsContent.setOrientation(LinearLayout.VERTICAL);
+        settingsPanel.addView(settingsContent,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+        final int screenH = getResources().getDisplayMetrics().heightPixels;
+        final FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                -1, (int) (screenH * 0.7f), Gravity.TOP);
+        panelLp.topMargin = dp(52);
+        root.addView(settingsPanel, panelLp);
+
+        // --- film drawer: a bottom sheet over everything ---
+        filmDrawer = new FilmDrawerView(this);
+        filmDrawer.setSkin(skin);
+        filmDrawer.setOnFilmPickListener(stock -> selectFilm(stock, true));
+        root.addView(filmDrawer, new FrameLayout.LayoutParams(-1, -1));
+
         setContentView(root);
+    }
+
+    /** A hardware-styled text button: rounded panel colour, groove border,
+     *  skin text. Used for the settings button and the settings-panel
+     *  chips. */
+    private android.widget.Button hardwareButton(String text) {
+        final android.widget.Button b = new android.widget.Button(this);
+        b.setText(text);
+        b.setTextSize(13);
+        b.setTextColor(skin.text);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(skin.panel);
+        bg.setCornerRadius(dp(skin.cardRadiusDp()));
+        bg.setStroke(dp(1), skin.groove);
+        b.setBackground(bg);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        return b;
     }
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
-    }
-
-    private LinearLayout.LayoutParams rowBtnLp() {
-        final LinearLayout.LayoutParams lp =
-                new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(dp(4), 0, dp(4), 0);
-        return lp;
-    }
-
-    /** Detail pass: one small control button for the scrollable row. */
-    private Button controlBtn(String text) {
-        final Button b = new Button(this);
-        b.setText(text);
-        b.setTextSize(12);
-        final LinearLayout.LayoutParams lp =
-                new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(dp(2), 0, dp(2), 0);
-        b.setLayoutParams(lp);
-        return b;
     }
 
     /** Detail pass: the film's display name for the active engine. The
@@ -448,13 +520,27 @@ public class CameraActivity extends Activity {
      *  entry in realistic mode does not silently pre-empt the size choice
      *  with a 36. With no roll in play the shutter is disabled and the
      *  status points at the roll page. */
+    // ------------------------------------------------------------------ Phase 2: roll UI
+
+    /** UI thread only. Keeps the cartridge window, the roll window, the
+     *  shutter and the status line in sync with the roll. A roll is NEVER
+     *  created here: loading a roll (and choosing its size) is the roll
+     *  page's job, so the first camera entry in realistic mode does not
+     *  silently pre-empt the size choice with a 36. With no roll in play
+     *  the shutter is disabled and the status points at the roll page. */
     private void refreshRollUi() {
-        if (filmButton == null || rollButton == null || cutButton == null) return;
+        if (cartridgeView == null || rollStatusView == null) return;
+        // The cartridge shows the film the next shot (or the next roll)
+        // starts on: the roll's film while shooting, the selected film
+        // otherwise.
+        final String film = realisticMode && currentRoll != null
+                ? currentRoll.filmStock : selectedFilm;
+        final FilmBoxArt.FilmInfo info = filmInfoFor(film);
+        if (info != null) cartridgeView.setFilm(info);
+        rollStatusView.setRealistic(realisticMode);
         if (!realisticMode) {
-            filmButton.setText(filmDisplayName(selectedFilm));
-            rollButton.setText("胶卷");
-            cutButton.setVisibility(View.GONE);
             if (!rendering) shutterButton.setEnabled(true);
+            loadLastThumbnail();
             return;
         }
         try {
@@ -466,62 +552,211 @@ public class CameraActivity extends Activity {
             currentRoll = null;
         }
         if (currentRoll == null) {
-            filmButton.setText(filmDisplayName(selectedFilm));
-            rollButton.setText("装卷");
-            cutButton.setVisibility(View.GONE);
+            rollStatusView.setRoll("无卷", "去装卷");
             shutterButton.setEnabled(false);
             if (!rendering) setStatus("没有胶卷，去胶卷页装一卷。");
             return;
         }
-        filmButton.setText(filmDisplayName(currentRoll.filmStock));
+        rollStatusView.setRoll(currentRoll.currentCount + "/" + currentRoll.size,
+                filmDisplayName(currentRoll.filmStock));
         if (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)) {
-            rollButton.setText("胶卷 " + currentRoll.currentCount + "/" + currentRoll.size);
-            cutButton.setVisibility(currentRoll.currentCount > 0 ? View.VISIBLE : View.GONE);
             if (!rendering) shutterButton.setEnabled(true);
             if (!rendering) {
                 setStatus("已拍第 " + currentRoll.currentCount + "/" + currentRoll.size + " 张");
             }
         } else if (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(currentRoll.status)) {
-            rollButton.setText("待冲洗");
-            cutButton.setVisibility(View.GONE);
             shutterButton.setEnabled(false);
             if (!rendering) setStatus("本卷已拍满，去胶卷页冲洗。");
         } else {
-            rollButton.setText("冲洗中");
-            cutButton.setVisibility(View.GONE);
             shutterButton.setEnabled(false);
             if (!rendering) setStatus("本卷正在冲洗，去胶卷页查看进度。");
         }
     }
 
-    /** Detail pass: cycle the film preset for the ACTIVE engine (the roll's
-     *  film until developing). Engine 1 cycles FilmPresets; engine 2 cycles
-     *  the Fotufilm catalog. The engine switch (switchEngine) is what
-     *  changes engines; this button never jumps engines on its own. */
-    private void cycleFilm() {
+    /** The roll window's tap: normal mode opens the last finished photo
+     *  in the viewer; realistic mode opens the roll page (load a roll or
+     *  cut early lives there). */
+    private void onRollStatusClicked() {
+        if (!realisticMode) {
+            final String uri = CameraSettings.getLastFinishedUri(this);
+            if (uri == null) {
+                Toast.makeText(getApplicationContext(), "还没有成片，先拍一张。",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            final Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(Uri.parse(uri), "image/jpeg");
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(view);
+            } catch (Throwable t) {
+                Toast.makeText(getApplicationContext(),
+                        "打不开这张照片：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        startActivity(new Intent(this, FilmRollActivity.class));
+    }
+
+    /** Load the last finished photo's thumbnail into the roll window, on a
+     *  worker thread. Skips when the Uri has not changed since the last
+     *  load; a stale load (a newer photo arrived first) never overwrites
+     *  the newer thumbnail. */
+    private void loadLastThumbnail() {
+        final String uri = CameraSettings.getLastFinishedUri(this);
+        if (uri == null || uri.equals(lastThumbUri)) return;
+        lastThumbUri = uri;
+        final Uri parsed;
         try {
-            if (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM) {
-                final String next = FilmRollStore.cycleFotuFilmPreset(
-                        this, fotuStocks, fotuFallback());
-                selectedFilm = next;
+            parsed = Uri.parse(uri);
+        } catch (Throwable t) {
+            return;
+        }
+        new Thread(() -> {
+            Bitmap bitmap = null;
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    bitmap = getContentResolver().loadThumbnail(
+                            parsed, new Size(256, 256), null);
+                } else {
+                    try (InputStream in = getContentResolver().openInputStream(parsed)) {
+                        final BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = 8;
+                        bitmap = BitmapFactory.decodeStream(in, null, opts);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final Bitmap done = bitmap;
+            final String doneUri = uri;
+            runOnUiThread(() -> {
+                if (rollStatusView == null || done == null) return;
+                if (!doneUri.equals(CameraSettings.getLastFinishedUri(
+                        CameraActivity.this))) return;
+                rollStatusView.setThumbnail(done);
+            });
+        }, "phase3-thumb").start();
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: film selection -- swipe the cartridge, or pick from the
+    // drawer. The engine switch (setEngine) is what changes engines;
+    // stepping never jumps engines on its own.
+    // ------------------------------------------------------------------
+
+    /** The active engine's films as boxes, in display order. */
+    private List<FilmBoxArt.FilmInfo> filmInfosForEngine() {
+        if (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM) {
+            return FilmBoxArt.stocksToInfos(
+                    fotuStocks == null ? new ArrayList<FotuFilm.Stock>()
+                            : fotuStocks);
+        }
+        return FilmBoxArt.presetsToInfos(FilmPresets.all());
+    }
+
+    /** The box for a stock id: the active engine's list first, then a
+     *  direct build (a roll's film can belong to the other engine when
+     *  the engine was switched after the roll was loaded). */
+    private FilmBoxArt.FilmInfo filmInfoFor(String stock) {
+        if (stock == null) return null;
+        FilmBoxArt.FilmInfo info = FilmBoxArt.find(filmInfos, stock);
+        if (info != null) return info;
+        if (FotuFilm.isFotu(stock)) {
+            final String id = FotuFilm.idOf(stock);
+            if (fotuStocks != null) {
+                for (FotuFilm.Stock s : fotuStocks) {
+                    if (s.id.equals(id)) return FilmBoxArt.fromStock(s);
+                }
+            }
+            return new FilmBoxArt.FilmInfo(stock, "", id, id,
+                    FilmBoxArt.SCHEME_GENERIC);
+        }
+        return FilmBoxArt.fromPreset(FilmPresets.byFilm(stock));
+    }
+
+    /** Apply a film choice: the next shot (or the next roll) starts on it,
+     *  the shooting roll's film follows until developing, and the choice
+     *  is persisted per engine. Called by the cartridge swipe, the drawer,
+     *  and the engine switch. */
+    private void selectFilm(String stock, boolean announce) {
+        if (stock == null) return;
+        try {
+            if (FotuFilm.isFotu(stock)) {
+                selectedFilm = stock;
                 // The Fotufilm render path ignores printStock (it uses the
                 // stock's default medium); the paper stays the default.
                 selectedPaper = FilmRenderService.DEFAULT_PAPER;
-                Toast.makeText(getApplicationContext(), "胶片：" + filmDisplayName(next),
-                        Toast.LENGTH_SHORT).show();
+                FilmRollStore.setFotuFilmPreset(this, stock);
             } else {
-                final FilmPresets.Preset next = FilmRollStore.cycleFilmPreset(this);
-                selectedFilm = next.filmStock;
-                selectedPaper = next.printStock;
-                Toast.makeText(getApplicationContext(), "胶片：" + next.displayName,
+                final FilmPresets.Preset preset = FilmPresets.byFilm(stock);
+                selectedFilm = preset.filmStock;
+                selectedPaper = preset.printStock;
+                FilmRollStore.setFilmPreset(this, stock);
+            }
+            // A shooting (or ready) roll takes the new film: the film is a
+            // render-time parameter, so it can change until developing.
+            if (currentRoll != null
+                    && (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)
+                    || FilmRollStore.STATUS_READY_TO_DEVELOP.equals(
+                            currentRoll.status))) {
+                FilmRollStore.setRollFilm(this, currentRoll.rollId,
+                        selectedFilm, selectedPaper);
+                currentRoll = FilmRollStore.getActiveRoll(this);
+            }
+            final FilmBoxArt.FilmInfo info = filmInfoFor(selectedFilm);
+            if (info != null && cartridgeView != null) cartridgeView.setFilm(info);
+            if (announce) {
+                Toast.makeText(getApplicationContext(),
+                        "胶片：" + filmDisplayName(selectedFilm),
                         Toast.LENGTH_SHORT).show();
             }
-            refreshControlButtons();
             refreshRollUi();
         } catch (Throwable t) {
             Toast.makeText(getApplicationContext(), "换片失败：" + t.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** Step one film in the active engine's list (+1 next, -1 previous),
+     *  with wraparound. Called by the cartridge swipe; the cartridge's
+     *  slide-in animation runs after the swap. */
+    private void stepFilm(int direction) {
+        final List<FilmBoxArt.FilmInfo> list = filmInfos;
+        if (list == null || list.isEmpty()) {
+            if (cartridgeView != null) cartridgeView.springBack();
+            return;
+        }
+        if (list.size() == 1) {
+            if (cartridgeView != null) cartridgeView.springBack();
+            return;
+        }
+        int at = -1;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).stockId.equals(selectedFilm)) {
+                at = i;
+                break;
+            }
+        }
+        if (at < 0) at = 0;
+        final int next = (at + direction + list.size()) % list.size();
+        selectFilm(list.get(next).stockId, true);
+        if (cartridgeView != null) cartridgeView.animateIn(direction);
+    }
+
+    /** The Fotufilm fallback: the catalog's first stock, or null when the
+     *  catalog is empty (no Fotufilm stocks shipped). */
+    private String fotuFallback() {
+        if (fotuStocks == null || fotuStocks.isEmpty()) return null;
+        return FotuFilm.PREFIX + fotuStocks.get(0).id;
+    }
+
+    /** Open the drawer for the active engine's films. */
+    private void openFilmDrawer() {
+        if (filmDrawer == null) return;
+        filmInfos = filmInfosForEngine();
+        filmDrawer.show(filmInfos, selectedFilm,
+                FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
+                        ? "Fotufilm" : "SpektraLab");
     }
 
     /** The Fotufilm fallback: the catalog's first stock, or null when the
@@ -542,139 +777,504 @@ public class CameraActivity extends Activity {
      *  exposure the AE-only controls (exposure compensation, flash,
      *  metering) stay visible but read "手动" and do nothing when tapped:
      *  hiding them would look like the row broke. */
-    private void refreshControlButtons() {
-        if (evButton == null) return;
+    // ------------------------------------------------------------------
+    // Phase 3: shooting controls. The dial, the switches and the chips
+    // call the setters below; syncAllControls brings every control's
+    // position and visibility in line with the stored settings and the
+    // device caps (readCaps). In manual exposure the AE-only controls
+    // (exposure compensation, flash, metering) stay visible but are
+    // dimmed and refuse with a toast: hiding them would look like the
+    // page broke.
+    // ------------------------------------------------------------------
+
+    /** Bring every control in line with the stored settings and the
+     *  device caps. Called on entry, after the camera opens, and after
+     *  any control changes. */
+    private void syncAllControls() {
+        if (flashSwitch == null) return;
         final boolean manual = CameraSettings.isManual(this);
-        evButton.setText("曝光 " + (manual ? "手动"
-                : CameraSettings.evLabel(CameraSettings.getEv(this))));
-        evButton.setVisibility(evRange == null ? View.GONE : View.VISIBLE);
-        flashButton.setText("闪光：" + (manual ? "手动"
-                : CameraSettings.flashLabel(CameraSettings.getFlash(this))));
-        flashButton.setVisibility(hasFlash ? View.VISIBLE : View.GONE);
-        wbButton.setText("白平衡：" + CameraSettings.wbLabel(CameraSettings.getWb(this)));
-        wbButton.setVisibility(awbModes == null || awbModes.length == 0
-                ? View.GONE : View.VISIBLE);
-        meteringButton.setText("测光：" + (manual ? "手动"
-                : CameraSettings.meteringLabel(CameraSettings.getMetering(this))));
-        meteringButton.setVisibility(canMeterRegions ? View.VISIBLE : View.GONE);
-        shutterSpeedButton.setText("快门："
-                + CameraSettings.shutterLabel(CameraSettings.getShutterNs(this)));
-        shutterSpeedButton.setVisibility(manualSensor ? View.VISIBLE : View.GONE);
-        isoButton.setText("ISO：" + (CameraSettings.getIso(this) == CameraSettings.ISO_AUTO
-                ? "自动" : String.valueOf(CameraSettings.getIso(this))));
-        isoButton.setVisibility(manualSensor ? View.VISIBLE : View.GONE);
-        lensButton.setText("镜头：" + CameraSettings.lensLabel(CameraSettings.getLens(this)));
-        engineButton.setText("引擎："
-                + (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
-                ? "Fotufilm" : "SpektraLab"));
-        engineButton.setVisibility(
-                fotuStocks == null || fotuStocks.isEmpty() ? View.GONE : View.VISIBLE);
-        if (realisticToggleButton != null) {
-            realisticToggleButton.setText("拟真模式：" + (realisticMode ? "开" : "关"));
+        flashSwitch.setPosition(CameraSettings.getFlash(this), false);
+        flashSwitch.setVisibility(hasFlash ? View.VISIBLE : View.GONE);
+        flashSwitch.setEnabled(!manual);
+        engineSwitch.setPosition(
+                FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
+                        ? 1 : 0, false);
+        engineSwitch.setVisibility(
+                fotuStocks == null || fotuStocks.isEmpty()
+                        ? View.GONE : View.VISIBLE);
+        evDial.setEv(CameraSettings.getEv(this));
+        evDial.setManual(manual);
+        lensStrip.setPosition(lensPosition(CameraSettings.getLens(this)), false);
+        if (overlayView != null) {
+            overlayView.setGridMode(CameraSettings.getGrid(this));
+            overlayView.setLevelEnabled(CameraSettings.getLevel(this));
+        }
+        if (shutterButton != null) {
+            shutterButton.setFastCapture(CameraSettings.getFastCapture(this));
+        }
+        if (cartridgeView != null) {
+            cartridgeView.setFast(CameraSettings.getFastCapture(this));
+        }
+        filmInfos = filmInfosForEngine();
+        updateLevelSensor();
+        syncSettingsPanel();
+    }
+
+    private int lensPosition(String lens) {
+        if (CameraSettings.LENS_WIDE.equals(lens)) return 0;
+        if (CameraSettings.LENS_TELE.equals(lens)) return 2;
+        return 1;
+    }
+
+    /** Apply a new skin everywhere: body, deck, every hardware view, the
+     *  settings panel, and the shutter's shape (capsule vs circle). */
+    private void applySkin(CameraSkin next) {
+        if (next == null) return;
+        skin = next;
+        skin.save(this);
+        if (rootView != null) rootView.setBackgroundColor(skin.body);
+        if (deckView != null) deckView.setBackgroundColor(skin.panel);
+        if (statusText != null) statusText.setTextColor(skin.textDim);
+        if (shutterButton != null) {
+            shutterButton.setSkin(skin);
+            shutterButton.setLayoutParams(new LinearLayout.LayoutParams(
+                    skin.shutterIsCircle() ? dp(76) : dp(120), dp(64)));
+        }
+        if (rollStatusView != null) rollStatusView.setSkin(skin);
+        if (cartridgeView != null) cartridgeView.setSkin(skin);
+        if (filmDrawer != null) filmDrawer.setSkin(skin);
+        if (evDial != null) evDial.setSkin(skin);
+        if (flashSwitch != null) flashSwitch.setSkin(skin);
+        if (engineSwitch != null) engineSwitch.setSkin(skin);
+        if (lensStrip != null) lensStrip.setSkin(skin);
+        if (overlayView != null) overlayView.setSkin(skin);
+        if (settingsButton != null) tintHardwareButton(settingsButton);
+        if (settingsBuilt) {
+            buildSettingsPanelContent();
+            syncSettingsPanel();
+        }
+        syncAllControls();
+        refreshRollUi();
+    }
+
+    /** Re-tint a hardware button to the current skin. */
+    private void tintHardwareButton(android.widget.Button b) {
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(skin.panel);
+        bg.setCornerRadius(dp(skin.cardRadiusDp()));
+        bg.setStroke(dp(1), skin.groove);
+        b.setBackground(bg);
+        b.setTextColor(skin.text);
+    }
+
+    /** Style one chip: selected is the accent block, the rest are panel. */
+    private void styleChip(android.widget.Button chip, boolean selected) {
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? skin.accent : skin.panel);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), selected ? skin.accentDark : skin.groove);
+        chip.setBackground(bg);
+        chip.setTextColor(selected ? skin.accentText : skin.text);
+    }
+
+    // ------------------------------------------------------------------
+    // Settings panel
+    // ------------------------------------------------------------------
+
+    private void toggleSettingsPanel() {
+        if (settingsPanel == null) return;
+        if (settingsPanel.getVisibility() == View.VISIBLE) {
+            settingsPanel.setVisibility(View.GONE);
+            return;
+        }
+        if (filmDrawer != null && filmDrawer.isShowing()) filmDrawer.hide();
+        if (!settingsBuilt) buildSettingsPanelContent();
+        syncSettingsPanel();
+        settingsPanel.setVisibility(View.VISIBLE);
+    }
+
+    /** Build the panel's content once (after the caps are read). Called
+     *  again on a skin change, so every colour follows the new skin. */
+    private void buildSettingsPanelContent() {
+        if (settingsContent == null) return;
+        settingsContent.removeAllViews();
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(skin.panel);
+        final float r = dp(skin.cardRadiusDp());
+        bg.setCornerRadii(new float[]{0, 0, 0, 0, r, r, r, r});
+        bg.setStroke(dp(1), skin.groove);
+        settingsContent.setBackground(bg);
+        settingsContent.setPadding(dp(16), dp(12), dp(16), dp(16));
+
+        settingsContent.addView(sectionLabel("取景"));
+        gridSwitch = new SlideSwitchView(this,
+                new String[]{"关", "九宫格", "黄金分割"}, false);
+        gridSwitch.setSkin(skin);
+        gridSwitch.setOnPositionChangeListener(pos -> {
+            CameraSettings.setGrid(CameraActivity.this, pos);
+            if (overlayView != null) overlayView.setGridMode(pos);
+        });
+        settingsContent.addView(gridSwitch,
+                new LinearLayout.LayoutParams(-1, dp(36)));
+        settingsContent.addView(sectionLabel("水平仪"));
+        levelSwitch = new SlideSwitchView(this,
+                new String[]{"关", "开"}, false);
+        levelSwitch.setSkin(skin);
+        levelSwitch.setOnPositionChangeListener(pos -> {
+            CameraSettings.setLevel(CameraActivity.this, pos == 1);
+            if (overlayView != null) overlayView.setLevelEnabled(pos == 1);
+            updateLevelSensor();
+        });
+        settingsContent.addView(levelSwitch,
+                new LinearLayout.LayoutParams(-1, dp(36)));
+
+        settingsContent.addView(sectionLabel("皮肤"));
+        themeButtonRow = new LinearLayout(this);
+        themeButtonRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (CameraSkin.Theme theme : CameraSkin.Theme.values()) {
+            final android.widget.Button b =
+                    hardwareButton(CameraSkin.themeLabel(theme));
+            b.setTag(theme);
+            b.setOnClickListener(v -> applySkin(CameraSkin.of(
+                    (CameraSkin.Theme) v.getTag(), skin.chassis)));
+            final LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(0, dp(36), 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            themeButtonRow.addView(b, lp);
+        }
+        settingsContent.addView(themeButtonRow,
+                new LinearLayout.LayoutParams(-1, -2));
+        settingsContent.addView(sectionLabel("机身"));
+        chassisButtonRow = new LinearLayout(this);
+        chassisButtonRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (CameraSkin.Chassis chassis : CameraSkin.Chassis.values()) {
+            final android.widget.Button b =
+                    hardwareButton(CameraSkin.chassisLabel(chassis));
+            b.setTag(chassis);
+            b.setOnClickListener(v -> applySkin(CameraSkin.of(
+                    skin.theme, (CameraSkin.Chassis) v.getTag())));
+            final LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(0, dp(36), 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            chassisButtonRow.addView(b, lp);
+        }
+        settingsContent.addView(chassisButtonRow,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        settingsContent.addView(sectionLabel("拟真胶卷"));
+        realisticSwitch = new SlideSwitchView(this,
+                new String[]{"关", "开"}, false);
+        realisticSwitch.setSkin(skin);
+        realisticSwitch.setOnPositionChangeListener(pos -> setRealistic(pos == 1));
+        settingsContent.addView(realisticSwitch,
+                new LinearLayout.LayoutParams(-1, dp(36)));
+        final TextView realisticNote = new TextView(this);
+        realisticNote.setText("开：快门只存原片，不弹预览，不进相册；满卷或剪片后去冲洗室冲洗。"
+                + "关：拍完即渲染出片。");
+        realisticNote.setTextSize(11);
+        realisticNote.setTextColor(skin.textDim);
+        realisticNote.setPadding(0, dp(4), 0, 0);
+        settingsContent.addView(realisticNote,
+                new LinearLayout.LayoutParams(-1, -2));
+        settingsContent.addView(sectionLabel("极速抓拍"));
+        fastCaptureSwitch = new SlideSwitchView(this,
+                new String[]{"关", "开"}, false);
+        fastCaptureSwitch.setSkin(skin);
+        fastCaptureSwitch.setOnPositionChangeListener(pos ->
+                setFastCapture(pos == 1));
+        settingsContent.addView(fastCaptureSwitch,
+                new LinearLayout.LayoutParams(-1, dp(36)));
+        final TextView fastNote = new TextView(this);
+        fastNote.setText("开：跳过快门下陷与切卷滑动画，抓拍更快。");
+        fastNote.setTextSize(11);
+        fastNote.setTextColor(skin.textDim);
+        fastNote.setPadding(0, dp(4), 0, 0);
+        settingsContent.addView(fastNote,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        settingsContent.addView(sectionLabel("专业控制"));
+        wbChipRow = chipSection("白平衡");
+        settingsContent.addView(sectionLabel("测光"));
+        meteringSwitch = new SlideSwitchView(this,
+                new String[]{"矩阵", "中央重点", "点"}, false);
+        meteringSwitch.setSkin(skin);
+        meteringSwitch.setOnPositionChangeListener(pos -> setMetering(pos));
+        settingsContent.addView(meteringSwitch,
+                new LinearLayout.LayoutParams(-1, dp(36)));
+        shutterChipRow = chipSection("快门");
+        isoChipRow = chipSection("ISO");
+
+        final android.widget.Button closePanel = hardwareButton("关闭面板");
+        closePanel.setOnClickListener(v -> {
+            if (settingsPanel != null) settingsPanel.setVisibility(View.GONE);
+        });
+        final LinearLayout.LayoutParams closeLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        closeLp.topMargin = dp(16);
+        settingsContent.addView(closePanel, closeLp);
+        final android.widget.Button closeCamera = hardwareButton("关闭相机");
+        closeCamera.setOnClickListener(v -> finish());
+        final LinearLayout.LayoutParams quitLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        quitLp.topMargin = dp(8);
+        settingsContent.addView(closeCamera, quitLp);
+
+        settingsBuilt = true;
+        rebuildSettingsChips();
+    }
+
+    private TextView sectionLabel(String text) {
+        final TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(12);
+        label.setTextColor(skin.textDim);
+        label.setPadding(0, dp(12), 0, dp(6));
+        return label;
+    }
+
+    /** A chip section: label + a horizontally scrolling row of chips.
+     *  Returns the row the chips go into. */
+    private LinearLayout chipSection(String label) {
+        settingsContent.addView(sectionLabel(label));
+        final HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        scroll.addView(row, new LinearLayout.LayoutParams(-2, -2));
+        settingsContent.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+        return row;
+    }
+
+    /** Sync the panel's switches and chips to the stored settings. A
+     *  no-op until the panel is built. */
+    private void syncSettingsPanel() {
+        if (!settingsBuilt) return;
+        if (gridSwitch != null) {
+            gridSwitch.setPosition(CameraSettings.getGrid(this), false);
+        }
+        if (levelSwitch != null) {
+            levelSwitch.setPosition(CameraSettings.getLevel(this) ? 1 : 0, false);
+        }
+        if (realisticSwitch != null) {
+            realisticSwitch.setPosition(realisticMode ? 1 : 0, false);
+        }
+        if (fastCaptureSwitch != null) {
+            fastCaptureSwitch.setPosition(
+                    CameraSettings.getFastCapture(this) ? 1 : 0, false);
+        }
+        if (meteringSwitch != null) {
+            meteringSwitch.setPosition(CameraSettings.getMetering(this), false);
+            meteringSwitch.setEnabled(!CameraSettings.isManual(this));
+        }
+        syncSkinButtons();
+        final String signature = chipCapsSignature();
+        if (!signature.equals(chipCapsSignature)) {
+            chipCapsSignature = signature;
+            rebuildSettingsChips();
+        }
+        if (wbChipRow != null) {
+            syncChipRow(wbChipRow, CameraSettings.getWb(this));
+        }
+        if (shutterChipRow != null) {
+            syncChipRow(shutterChipRow, CameraSettings.getShutterNs(this));
+        }
+        if (isoChipRow != null) {
+            syncChipRow(isoChipRow, CameraSettings.getIso(this));
         }
     }
 
-    private void cycleEv() {
-        if (evRange == null || evStep == null) return;
-        if (CameraSettings.isManual(this)) {
-            Toast.makeText(getApplicationContext(), "手动曝光下没有曝光补偿。",
-                    Toast.LENGTH_SHORT).show();
-            return;
-        }
-        final float cur = CameraSettings.getEv(this);
-        float next = CameraSettings.EV_OPTIONS[0];
-        for (int i = 0; i < CameraSettings.EV_OPTIONS.length; i++) {
-            if (CameraSettings.EV_OPTIONS[i] == cur) {
-                next = CameraSettings.EV_OPTIONS[(i + 1) % CameraSettings.EV_OPTIONS.length];
-                break;
+    private void syncSkinButtons() {
+        if (themeButtonRow != null) {
+            for (int i = 0; i < themeButtonRow.getChildCount(); i++) {
+                final View child = themeButtonRow.getChildAt(i);
+                if (!(child instanceof android.widget.Button)) continue;
+                final boolean selected =
+                        skin.theme.equals(child.getTag());
+                styleChip((android.widget.Button) child, selected);
             }
         }
-        // Clamp to the device range: a phone whose range is only +/-1 never
-        // offers +/-2, and a stored value past the range snaps back.
+        if (chassisButtonRow != null) {
+            for (int i = 0; i < chassisButtonRow.getChildCount(); i++) {
+                final View child = chassisButtonRow.getChildAt(i);
+                if (!(child instanceof android.widget.Button)) continue;
+                final boolean selected =
+                        skin.chassis.equals(child.getTag());
+                styleChip((android.widget.Button) child, selected);
+            }
+        }
+    }
+
+    /** The caps the chip rows depend on, as one string. When it changes
+     *  (a lens switch re-read the caps), the rows are rebuilt. */
+    private String chipCapsSignature() {
+        final StringBuilder sb = new StringBuilder();
+        sb.append(awbModes == null ? -1 : awbModes.length).append('|');
+        sb.append(exposureRange == null ? "null" : exposureRange.toString())
+                .append('|');
+        sb.append(isoRange == null ? "null" : isoRange.toString()).append('|');
+        sb.append(canMeterRegions).append('|').append(manualSensor);
+        return sb.toString();
+    }
+
+    /** Rebuild the WB / shutter / ISO chip rows from the current caps. */
+    private void rebuildSettingsChips() {
+        if (wbChipRow != null) {
+            wbChipRow.removeAllViews();
+            if (awbModes != null && awbModes.length > 0) {
+                for (int mode : CameraSettings.WB_OPTIONS) {
+                    if (!containsInt(awbModes, mode)) continue;
+                    addChip(wbChipRow, CameraSettings.wbLabel(mode), mode,
+                            v -> setWb((Integer) v));
+                }
+            }
+        }
+        if (shutterChipRow != null) {
+            shutterChipRow.removeAllViews();
+            if (manualSensor && exposureRange != null) {
+                addChip(shutterChipRow, "自动", CameraSettings.SHUTTER_AUTO,
+                        v -> setShutterNs((Long) v));
+                for (long ns : CameraSettings.SHUTTER_OPTIONS_NS) {
+                    if (!inRange(exposureRange, ns)) continue;
+                    addChip(shutterChipRow, CameraSettings.shutterLabel(ns), ns,
+                            v -> setShutterNs((Long) v));
+                }
+            }
+        }
+        if (isoChipRow != null) {
+            isoChipRow.removeAllViews();
+            if (manualSensor && isoRange != null) {
+                addChip(isoChipRow, "自动", CameraSettings.ISO_AUTO,
+                        v -> setIso((Integer) v));
+                for (int iso : CameraSettings.ISO_OPTIONS) {
+                    if (!inRangeInt(isoRange, iso)) continue;
+                    addChip(isoChipRow, String.valueOf(iso), iso,
+                            v -> setIso((Integer) v));
+                }
+            }
+        }
+        chipCapsSignature = chipCapsSignature();
+    }
+
+    private interface ChipCallback {
+        void onChip(Object value);
+    }
+
+    private void addChip(LinearLayout row, String label, Object value,
+                         ChipCallback cb) {
+        final android.widget.Button chip = hardwareButton(label);
+        chip.setTextSize(12);
+        chip.setTag(value);
+        chip.setOnClickListener(v -> cb.onChip(value));
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, dp(34));
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        row.addView(chip, lp);
+    }
+
+    private void syncChipRow(LinearLayout row, Object current) {
+        for (int i = 0; i < row.getChildCount(); i++) {
+            final View child = row.getChildAt(i);
+            if (!(child instanceof android.widget.Button)) continue;
+            final boolean selected = current != null
+                    && current.equals(child.getTag());
+            styleChip((android.widget.Button) child, selected);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The setters: one per control. The dial, the switches and the chips
+    // call these; each saves, re-applies to the live preview, and syncs
+    // the panel. A setter that refuses (manual mode, missing cap) puts
+    // the control back with syncAllControls and says why.
+    // ------------------------------------------------------------------
+
+    private void setEv(float ev) {
+        if (evRange == null || evStep == null) return;
+        if (CameraSettings.isManual(this)) return;
         final float step = evStep.floatValue();
         final float lo = evRange.getLower() * step;
         final float hi = evRange.getUpper() * step;
-        if (next < lo) next = lo;
-        if (next > hi) next = hi;
-        CameraSettings.setEv(this, next);
-        refreshControlButtons();
+        float v = ev;
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+        CameraSettings.setEv(this, v);
         refreshPreview();
     }
 
-    private void cycleFlash() {
+    private void setFlash(int flash) {
         if (!hasFlash) return;
         if (CameraSettings.isManual(this)) {
             Toast.makeText(getApplicationContext(), "手动曝光下闪光灯不可用。",
                     Toast.LENGTH_SHORT).show();
+            syncAllControls();
             return;
         }
-        CameraSettings.setFlash(this, (CameraSettings.getFlash(this) + 1) % 3);
-        refreshControlButtons();
+        CameraSettings.setFlash(this, flash);
         refreshPreview();
     }
 
-    private void cycleWb() {
+    private void setWb(int mode) {
         if (awbModes == null || awbModes.length == 0) return;
-        // Cycle only the modes this device actually offers.
-        final int cur = CameraSettings.getWb(this);
-        int at = -1;
-        for (int i = 0; i < CameraSettings.WB_OPTIONS.length; i++) {
-            if (CameraSettings.WB_OPTIONS[i] == cur) {
-                at = i;
-                break;
-            }
-        }
-        int next = CameraSettings.WB_OPTIONS[0];
-        for (int tries = 0; tries < CameraSettings.WB_OPTIONS.length; tries++) {
-            final int cand = CameraSettings.WB_OPTIONS[
-                    (at + 1 + tries) % CameraSettings.WB_OPTIONS.length];
-            if (containsInt(awbModes, cand)) {
-                next = cand;
-                break;
-            }
-        }
-        CameraSettings.setWb(this, next);
-        refreshControlButtons();
+        if (!containsInt(awbModes, mode)) return;
+        CameraSettings.setWb(this, mode);
         refreshPreview();
+        syncSettingsPanel();
     }
 
-    private void cycleMetering() {
+    private void setMetering(int metering) {
         if (!canMeterRegions) return;
         if (CameraSettings.isManual(this)) {
             Toast.makeText(getApplicationContext(), "手动曝光下测光模式不可用。",
                     Toast.LENGTH_SHORT).show();
+            syncAllControls();
             return;
         }
-        CameraSettings.setMetering(this, (CameraSettings.getMetering(this) + 1) % 3);
-        refreshControlButtons();
+        CameraSettings.setMetering(this, metering);
         refreshPreview();
     }
 
-    private void cycleShutter() {
+    private void setShutterNs(long ns) {
         if (!manualSensor || exposureRange == null) return;
-        final long cur = CameraSettings.getShutterNs(this);
-        long next;
-        if (cur == CameraSettings.SHUTTER_AUTO) {
-            // First manual speed: the available speed nearest 1/60 s, not
-            // the fastest -- 1/8000 at ISO 100 would open on a black preview.
-            next = nearestAvailableShutter(CameraSettings.DEFAULT_MANUAL_EXPOSURE_NS);
-        } else {
-            next = CameraSettings.SHUTTER_AUTO;
-            boolean past = false;
-            for (long option : CameraSettings.SHUTTER_OPTIONS_NS) {
-                if (!past) {
-                    if (option == cur) past = true;
-                    continue;
-                }
-                if (inRange(exposureRange, option)) {
-                    next = option;
-                    break;
-                }
-            }
-        }
-        CameraSettings.setShutterNs(this, next);
-        refreshControlButtons();
+        if (ns != CameraSettings.SHUTTER_AUTO && !inRange(exposureRange, ns)) return;
+        CameraSettings.setShutterNs(this, ns);
         refreshPreview();
+        syncAllControls();
+        syncSettingsPanel();
+    }
+
+    private void setIso(int iso) {
+        if (!manualSensor || isoRange == null) return;
+        if (iso != CameraSettings.ISO_AUTO && !inRangeInt(isoRange, iso)) return;
+        CameraSettings.setIso(this, iso);
+        refreshPreview();
+        syncAllControls();
+        syncSettingsPanel();
+    }
+
+    /** Switch to a lens bucket. Same physical camera (a single-lens phone,
+     *  or wide == main): only the zoom crop can change (tele on the main
+     *  camera). Otherwise the camera reopens on the new id. */
+    private void setLens(String lens) {
+        final String nextId = cameraIdForLens(lens);
+        final String curId = chosenCameraId();
+        CameraSettings.setLens(this, lens);
+        if (nextId != null && nextId.equals(curId)) {
+            zoomFactor = chosenZoom();
+            syncAllControls();
+            if (zoomFactor > 1.01f) refreshPreview();
+            return;
+        }
+        if (nextId == null) {
+            Toast.makeText(getApplicationContext(), "这台设备没有摄像头。",
+                    Toast.LENGTH_LONG).show();
+            syncAllControls();
+            return;
+        }
+        closeCamera();
+        resolveLensesAndCaps();
+        zoomFactor = chosenZoom();
+        syncAllControls();
+        startCamera();
     }
 
     private long nearestAvailableShutter(long targetNs) {
@@ -691,31 +1291,6 @@ public class CameraActivity extends Activity {
         return best;
     }
 
-    private void cycleIso() {
-        if (!manualSensor || isoRange == null) return;
-        final int cur = CameraSettings.getIso(this);
-        int next = CameraSettings.ISO_AUTO;
-        if (cur == CameraSettings.ISO_AUTO) {
-            next = inRangeInt(isoRange, CameraSettings.DEFAULT_MANUAL_ISO)
-                    ? CameraSettings.DEFAULT_MANUAL_ISO : firstAvailableIso();
-        } else {
-            boolean past = false;
-            for (int option : CameraSettings.ISO_OPTIONS) {
-                if (!past) {
-                    if (option == cur) past = true;
-                    continue;
-                }
-                if (inRangeInt(isoRange, option)) {
-                    next = option;
-                    break;
-                }
-            }
-        }
-        CameraSettings.setIso(this, next);
-        refreshControlButtons();
-        refreshPreview();
-    }
-
     private int firstAvailableIso() {
         for (int option : CameraSettings.ISO_OPTIONS) {
             if (inRangeInt(isoRange, option)) return option;
@@ -723,54 +1298,77 @@ public class CameraActivity extends Activity {
         return CameraSettings.ISO_AUTO;
     }
 
-    private void cycleLens() {
-        final String cur = CameraSettings.getLens(this);
-        final String next = CameraSettings.LENS_WIDE.equals(cur) ? CameraSettings.LENS_MAIN
-                : CameraSettings.LENS_MAIN.equals(cur) ? CameraSettings.LENS_TELE
-                : CameraSettings.LENS_WIDE;
-        final String nextId = cameraIdForLens(next);
-        final String curId = chosenCameraId();
-        CameraSettings.setLens(this, next);
-        if (nextId != null && nextId.equals(curId)) {
-            // Same physical camera (a single-lens phone, or wide == main):
-            // only the zoom crop can change (tele on the main camera).
-            zoomFactor = chosenZoom();
-            refreshControlButtons();
-            if (zoomFactor > 1.01f) refreshPreview();
-            return;
-        }
-        if (nextId == null) {
-            Toast.makeText(getApplicationContext(), "这台设备没有摄像头。",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        closeCamera();
-        resolveLensesAndCaps();
-        zoomFactor = chosenZoom();
-        refreshControlButtons();
-        startCamera();
-    }
-
     /** Switch the render engine. The film follows: each engine keeps its
      *  own last film, so switching back restores the other engine's film
      *  instead of resetting it to the default. */
-    private void switchEngine() {
-        if (fotuStocks == null || fotuStocks.isEmpty()) {
+    private void setEngine(int engine) {
+        if (engine == FilmRollStore.ENGINE_FOTUFILM
+                && (fotuStocks == null || fotuStocks.isEmpty())) {
             Toast.makeText(getApplicationContext(), "这台设备没有 Fotufilm 胶片。",
                     Toast.LENGTH_SHORT).show();
+            syncAllControls();
             return;
         }
-        final int cur = FilmRollStore.getEngine(this);
-        final int next = cur == FilmRollStore.ENGINE_FOTUFILM
-                ? FilmRollStore.ENGINE_SPEKTRALAB : FilmRollStore.ENGINE_FOTUFILM;
-        FilmRollStore.setEngine(this, next);
+        FilmRollStore.setEngine(this, engine);
+        filmInfos = filmInfosForEngine();
         selectedFilm = FilmRollStore.getActiveFilmPreset(this, fotuFallback());
         selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
         Toast.makeText(getApplicationContext(), "引擎："
-                + (next == FilmRollStore.ENGINE_FOTUFILM ? "Fotufilm" : "SpektraLab"),
+                + (engine == FilmRollStore.ENGINE_FOTUFILM ? "Fotufilm" : "SpektraLab"),
                 Toast.LENGTH_SHORT).show();
-        refreshControlButtons();
+        syncAllControls();
         refreshRollUi();
+    }
+
+    /** The realistic-mode switch (settings panel). The home pill is gone;
+     *  this is the only switch now. */
+    private void setRealistic(boolean on) {
+        FilmRollStore.setRealisticMode(this, on);
+        realisticMode = on;
+        Toast.makeText(getApplicationContext(), on
+                ? "拟真模式已开：拍完不直接出片，按胶卷走。"
+                : "拟真模式已关：拍完即出片。", Toast.LENGTH_SHORT).show();
+        syncAllControls();
+        refreshRollUi();
+    }
+
+    /** Fast capture: skip the shutter sink and the cartridge slide, so the
+     *  capture path starts at once. */
+    private void setFastCapture(boolean on) {
+        CameraSettings.setFastCapture(this, on);
+        if (shutterButton != null) shutterButton.setFastCapture(on);
+        if (cartridgeView != null) cartridgeView.setFast(on);
+        syncSettingsPanel();
+    }
+
+    /** Register the level sensor while the page is resumed and the level
+     *  is enabled; otherwise unregister it. */
+    private void updateLevelSensor() {
+        if (sensorManager == null || accelerometer == null) return;
+        final boolean want = resumed && CameraSettings.getLevel(this);
+        try {
+            if (want) {
+                sensorManager.registerListener(levelListener, accelerometer,
+                        SensorManager.SENSOR_DELAY_UI);
+            } else {
+                sensorManager.unregisterListener(levelListener);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (filmDrawer != null && filmDrawer.isShowing()) {
+            filmDrawer.hide();
+            return;
+        }
+        if (settingsPanel != null
+                && settingsPanel.getVisibility() == View.VISIBLE) {
+            settingsPanel.setVisibility(View.GONE);
+            return;
+        }
+        super.onBackPressed();
     }
 
     // ------------------------------------------------------------------
@@ -887,7 +1485,7 @@ public class CameraActivity extends Activity {
     }
 
     /** Read the chosen camera's capability caps. Anything unknown stays
-     *  null / false, and refreshControlButtons hides the control that
+     *  null / false, and syncAllControls hides the control that
      *  needs it -- a phone that cannot do something never offers it. */
     private void readCaps(CameraManager manager, String cameraId) {
         evRange = null;
@@ -1162,7 +1760,7 @@ public class CameraActivity extends Activity {
 
     private void startCamera() {
         if (cameraDevice != null || cameraOpening || !permissionGranted) return;
-        refreshControlButtons();
+        syncAllControls();
         startCameraThread();
         try {
             final CameraManager manager =
@@ -1572,6 +2170,10 @@ public class CameraActivity extends Activity {
                         CameraActivity.this, capture.getAbsolutePath(),
                         selectedFilm, selectedPaper);
                 capture.delete();
+                // Phase 3: remember the finished photo, so the bottom
+                // deck's thumbnail window can show it.
+                CameraSettings.setLastFinishedUri(
+                        CameraActivity.this, finished.toString());
                 runOnUiThread(() -> {
                     Toast.makeText(getApplicationContext(),
                             "成片已保存到相册", Toast.LENGTH_LONG).show();

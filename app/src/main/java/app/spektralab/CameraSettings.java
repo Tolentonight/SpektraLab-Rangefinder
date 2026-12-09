@@ -31,6 +31,18 @@ public final class CameraSettings {
     private static final String KEY_SHUTTER_NS = "shutter_ns";
     private static final String KEY_ISO = "iso";
     private static final String KEY_LENS = "lens";
+    /** Phase 3: viewfinder aids and capture feel. */
+    private static final String KEY_GRID = "grid";
+    private static final String KEY_LEVEL = "level";
+    private static final String KEY_FAST_CAPTURE = "fast_capture";
+    /** Phase 3: the last finished photo's album Uri, for the bottom deck's
+     *  thumbnail window. Null until the first normal-mode shot. */
+    private static final String KEY_LAST_FINISHED_URI = "last_finished_uri";
+
+    /** Grid modes (CameraOverlayView mirrors these constants). */
+    public static final int GRID_OFF = 0;
+    public static final int GRID_THIRDS = 1;
+    public static final int GRID_GOLDEN = 2;
 
     /** Flash modes. */
     public static final int FLASH_OFF = 0;
@@ -154,6 +166,43 @@ public final class CameraSettings {
 
     public static void setLens(Context context, String lens) {
         prefs(context).edit().putString(KEY_LENS, lens).apply();
+    }
+
+    /** Phase 3: viewfinder grid mode (0 off, 1 thirds, 2 golden ratio). */
+    public static int getGrid(Context context) {
+        return prefs(context).getInt(KEY_GRID, GRID_OFF);
+    }
+
+    public static void setGrid(Context context, int grid) {
+        prefs(context).edit().putInt(KEY_GRID, grid).apply();
+    }
+
+    /** Phase 3: the level indicator on the viewfinder. */
+    public static boolean getLevel(Context context) {
+        return prefs(context).getBoolean(KEY_LEVEL, false);
+    }
+
+    public static void setLevel(Context context, boolean level) {
+        prefs(context).edit().putBoolean(KEY_LEVEL, level).apply();
+    }
+
+    /** Phase 3: fast capture -- skip the shutter press animation and the
+     *  film-switch slide, so the capture path starts at once. */
+    public static boolean getFastCapture(Context context) {
+        return prefs(context).getBoolean(KEY_FAST_CAPTURE, false);
+    }
+
+    public static void setFastCapture(Context context, boolean fast) {
+        prefs(context).edit().putBoolean(KEY_FAST_CAPTURE, fast).apply();
+    }
+
+    /** Phase 3: the last finished photo's album Uri (string), or null. */
+    public static String getLastFinishedUri(Context context) {
+        return prefs(context).getString(KEY_LAST_FINISHED_URI, null);
+    }
+
+    public static void setLastFinishedUri(Context context, String uri) {
+        prefs(context).edit().putString(KEY_LAST_FINISHED_URI, uri).apply();
     }
 
     /** True when either half of manual exposure is set: both are then sent
