@@ -29,12 +29,18 @@
 #
 #   app/build/fotu-apk/lib/arm64-v8a/libfotufilmhost.so
 #   app/build/fotu-apk/lib/arm64-v8a/libfotufilmcodecs.so
+#   app/build/fetch-cache/extracted/lib/arm64-v8a/*.so  (all shipped libs,
+#       including libraw / libraw_r / liblcms2 / libjpeg_8 / libz_1)
 #       Staged from the same APK, into the exact directory build-fotu.sh
 #       reads when FOTU_FROM_SOURCE is unset (its FOTU_LIBS default is
 #       $HOME/spk-debug/fotu-apk/lib/arm64-v8a; set FOTU_LIBS to the path
 #       above in CI). The Halide AOT kernel archives and libfotufilmcodecs.so
 #       are third-party artefacts, not redistributed in git; the host itself
 #       is built from app/src/main/cpp/fotufilm/ when FOTU_ART is set.
+#       The vendor libraries are extracted in full because
+#       scripts/build-debug-ci.sh stages them into the Termux PREFIX shim
+#       for build-libs.sh; extracting only the two Fotufilm libraries
+#       leaves that step with nothing to stage.
 #
 #   app/build/native/libraw.so / libraw_r.so, libjpeg / libz / lcms2
 #       NOT fetched by this script. LibRaw 0.22.2 is built from its tarball
@@ -86,7 +92,9 @@ assets_complete() {
     && [ -d "$ASSETS/fotufilm/cfg" ] \
     && [ -f "$ASSETS/fonts/Inter-Regular.ttf" ] \
     && [ -f "$ROOT/app/build/fotu-apk/lib/arm64-v8a/libfotufilmhost.so" ] \
-    && [ -f "$ROOT/app/build/fotu-apk/lib/arm64-v8a/libfotufilmcodecs.so" ]
+    && [ -f "$ROOT/app/build/fotu-apk/lib/arm64-v8a/libfotufilmcodecs.so" ] \
+    && [ -f "$CACHE/extracted/lib/arm64-v8a/libraw.so" ] \
+    && [ -f "$CACHE/extracted/lib/arm64-v8a/liblcms2.so" ]
 }
 
 report() {
@@ -136,7 +144,7 @@ log "verified: official $OFFICIAL_APK_VERSION APK, $(stat -c%s "$APK") bytes"
 rm -rf "$EXTRACT"
 mkdir -p "$EXTRACT"
 log "extracting assets/ and fotufilm libraries from the APK"
-unzip -q -o "$APK" 'assets/*' 'lib/arm64-v8a/libfotufilmhost.so' 'lib/arm64-v8a/libfotufilmcodecs.so' -d "$EXTRACT"
+unzip -q -o "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$EXTRACT"
 cp -a "$EXTRACT/assets/." "$ASSETS/"
 cp -a "$EXTRACT/lib/arm64-v8a/libfotufilmhost.so" "$EXTRACT/lib/arm64-v8a/libfotufilmcodecs.so" "$ROOT/app/build/fotu-apk/lib/arm64-v8a/"
 cp -a "$EXTRACT/lib/arm64-v8a/libfotufilmhost.so" "$EXTRACT/lib/arm64-v8a/libfotufilmcodecs.so" "$ROOT/app/build/native/fotufilm/"
