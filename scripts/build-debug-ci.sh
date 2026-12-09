@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# build-debug-ci.sh — CI driver for the Termux build scripts on ubuntu-22.04.
+#
+# The upstream build is NOT Gradle. It is six Termux shell scripts that
+# assume a phone: $HOME/SpektraLab-apk, $HOME/Android/Sdk,
+# $HOME/SpektraLab-android-adreno/engine and /data/data/com.termux/files/usr.
+# This driver does not rewrite those scripts. It recreates the layout they
+# expect, with symlinks, so the original scripts run unmodified:
+#
+#   $HOME/SpektraLab-apk            -> this repository root
+#   $HOME/Android/Sdk               -> $ANDROID_SDK_ROOT
+#   $HOME/SpektraLab-android-adreno -> upstream engine checkout (445e314 + patch)
+#   $HOME/spk-debug/fotu-apk        -> app/build/fotu-apk (fetch_assets.sh output)
+#   /data/data/com.termux/files/usr -> app/build/ci-prefix (vendor .so, see below)
+#
+# Vendor libraries (libraw, libjpeg, libz, lcms2) for the baseline build are
+# taken from the official 1.7.4t release APK, exactly as build-fotu.sh takes
+# its Fotufilm libraries from a previously built APK. A from-source LibRaw
+# build (app/build/build-libs-raw.sh, LibRaw 0.22.2 + HE sniff patch) is the
+# follow-up port; it is not attempted here because that script also assumes
+# a Termux clang and Termux $PREFIX.
+#
+# The one step that cannot run verbatim is the packaging in build-apk.sh:
+# it calls `aapt` (removed from build-tools 36; only aapt2 ships) and copies
+# the finished APK to /sdcard/Download. The packaging below is therefore a
+# CI port of build-apk.sh with the same steps — aapt2 link, drop the DI
+# tables, add classes.dex and lib/arm64-v8a, sign with the debug keystore,
+# run check-libs.py — and is labelled as such in the log.
+#
+# Usage: bash scripts/build-debug-ci.sh java | native | full
+#   java   : javac + d8 only (no assets, no native code)
+#   native : engine TU + JNI bridge, linked against the staged vendor libs
+#   full   : java + native + fotufilm staging + libs staging + aapt2 package
+# All output is tee'd to app/build/ci-build.log.
+set -euo pipefail
+
+MODE="${1:-java}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LOG="$ROOT/app/build/ci-build.log"
+mkdir -p "$ROOT/app/build"
+exec > >(tee -a "$LOG") 2>&1
+
+log() { echo "build-debug-ci: $*"; }
+fail() { echo "build-debug-ci: ERROR: $*" >&2; exit 1; }
+
+SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
+[ -d "$SDK/platforms/android-36" ] || fail "Android SDK 36 not found under $SDK"
+[ -d "$NDK" ] || fail "NDK 28.2.13676358 not found under $SDK/ndk"
+export ANDROID_SDK="$SDK" ANDROID_SDK_ROOT="$SDK" ANDROID_NDK="$NDK" ANDROID_NDK_HOME="$NDK"
+export PATH="$SDK/build-tools/36.0.0:$SDK/platform-tools:$PATH"
+
+setup_compat() {
+  log "compat layout: ROOT=$ROOT SDK=$SDK NDK=$NDK"
+  mkdir -p "$HOME/Android" "$HOME/spk-debug"
+  [ -e "$HOME/SpektraLab-apk" ] || ln -s "$ROOT" "$HOME/SpektraLab-apk"
+  [ -e "$HOME/Android/Sdk" ] || ln -s "$SDK" "$HOME/Android/Sdk"
+  [ -e "$HOME/spk-debug/fotu-apk" ] || ln -s "$ROOT/app/build/fotu-apk" "$HOME/spk-debug/fotu-apk"
+  # Upstream engine, pinned exactly as README's build section says.
+  local eng_parent="$ROOT/.."
+  local eng_dir="$eng_parent/SpektraLab-android-adreno"
+  if [ ! -d "$eng_dir/engine" ]; then
+    log "cloning upstream engine JamesQiu2005/SpektraLab at 445e314"
+    git clone --quiet https://github.com/JamesQiu2005/SpektraLab.git "$eng_dir"
+    (cd "$eng_dir" && git checkout --quiet 445e314)
+  fi
+  if ! (cd "$eng_dir" && git log --oneline -1 | grep -q "engine-android"); then
+    if (cd "$eng_dir" && git apply --check "$ROOT/patches/engine-android.patch" 2>/dev/null); then
+      (cd "$eng_dir" && git apply "$ROOT/patches/engine-android.patch")
+      (cd "$eng_dir" && git add -A && git -c user.name=ci -c user.email=ci@localhost commit --quiet -m "apply patches/engine-android.patch (CI)" || true)
+      log "engine-android.patch applied"
+    else
+      log "engine-android.patch already applied or does not apply cleanly — continuing; build-engine.sh will fail loudly if the patch is missing"
+    fi
+  fi
+  [ -e "$HOME/SpektraLab-android-adreno" ] || ln -s "$eng_dir" "$HOME/SpektraLab-android-adreno"
+}
+
+setup_vendor_prefix() {
+  # Vendor .so taken from the official release APK (see header). The APK
+  # already carries them under their shipped names; restore the names
+  # build-libs.sh expects in $PREFIX/lib.
+  local prefix="$ROOT/app/build/ci-prefix"
+  mkdir -p "$prefix/lib" "$prefix/include"
+  local apk_lib="$ROOT/app/build/fetch-cache/extracted/lib/arm64-v8a"
+  [ -d "$apk_lib" ] || fail "APK libraries not extracted — run bash scripts/fetch_assets.sh first"
+  cp -a "$apk_lib/libraw.so" "$apk_lib/libraw_r.so" "$apk_lib/liblcms2.so" "$prefix/lib/" 2>/dev/null || fail "vendor libraries missing from the extracted APK"
+  cp -a "$apk_lib/libjpeg_8.so" "$prefix/lib/libjpeg.so.8"
+  cp -a "$apk_lib/libz_1.so" "$prefix/lib/libz.so.1"
+  if [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; then
+    sudo mkdir -p /data/data/com.termux/files
+    sudo ln -sfn "$prefix" /data/data/com.termux/files/usr
+    log "Termux PREFIX shim: /data/data/com.termux/files/usr -> $prefix"
+  else
+    fail "cannot create /data/data/com.termux/files/usr without sudo — the Termux scripts hardcode that path"
+  fi
+}
+
+run_java() {
+  log "java: javac + d8 (app/build/build-dex.sh)"
+  bash "$ROOT/app/build/build-dex.sh"
+}
+
+run_native() {
+  log "native: build-engine.sh + build-native.sh"
+  bash "$ROOT/app/build/build-engine.sh"
+  bash "$ROOT/app/build/build-native.sh"
+}
+
+run_fotu_and_libs() {
+  log "fotufilm: build-fotu.sh (FOTU_LIBS=$ROOT/app/build/fotu-apk/lib/arm64-v8a)"
+  FOTU_LIBS="$ROOT/app/build/fotu-apk/lib/arm64-v8a" bash "$ROOT/app/build/build-fotu.sh"
+  log "libs: build-libs.sh (staging + SONAME rename)"
+  bash "$ROOT/app/build/build-libs.sh"
+}
+
+package_ci() {
+  log "package: CI port of build-apk.sh (aapt2 link, DI tables dropped, sign, check-libs)"
+  local stage="$ROOT/app/build/apk" out="$ROOT/app/build/SpektraLab-debug.apk" tmp="$ROOT/app/build/SpektraLab-complete.apk"
+  cp "$ROOT/app/src/main/AndroidManifest.xml" "$stage/AndroidManifest.xml"
+  mkdir -p "$ROOT/app/src/main/assets/i18n"
+  cp "$ROOT/tools/i18n/en.tsv" "$ROOT/tools/i18n/phrases.tsv" "$ROOT/app/src/main/assets/i18n/" 2>/dev/null || true
+  cp -a "$ROOT/app/src/main/res/." "$stage/res/"
+  cp -a "$ROOT/app/src/main/assets/." "$stage/assets/"
+  rm -rf "$stage/compiled-res" && mkdir -p "$stage/compiled-res"
+  aapt2 compile --dir "$stage/res" -o "$stage/compiled-res/compiled.zip"
+  aapt2 link -o "$out" -I "$SDK/platforms/android-36/android.jar" --manifest "$stage/AndroidManifest.xml" "$stage/compiled-res/compiled.zip" -A "$stage/assets" --auto-add-overlay
+  python3 - "$ROOT" "$out" "$tmp" <<'PY'
+import sys, zipfile
+from pathlib import Path
+root, src, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+lib = root / 'app/build/apk/lib/arm64-v8a'
+with zipfile.ZipFile(src) as a, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+    skipped = 0
+    for i in a.infolist():
+        if i.filename == 'classes.dex':
+            continue
+        if i.filename.startswith('assets/resources/DI/'):
+            skipped += 1
+            continue
+        z.writestr(i, a.read(i.filename))
+    print('skip DI tables:', skipped)
+    z.write(root / 'app/build/dex/classes.dex', 'classes.dex')
+    for f in sorted(lib.iterdir()):
+        if f.is_file():
+            print('pack', f.name, f.stat().st_size)
+            z.write(f, 'lib/arm64-v8a/' + f.name)
+PY
+  if [ ! -f "$ROOT/debug.keystore" ]; then
+    log "generating debug.keystore (alias androiddebugkey, password android)"
+    keytool -genkeypair -keystore "$ROOT/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+  fi
+  apksigner sign --ks "$ROOT/debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --v1-signing-enabled true "$tmp"
+  cp "$tmp" "$out"
+  python3 "$ROOT/app/build/check-libs.py" "$stage/lib/arm64-v8a"
+  log "APK written: $out ($(stat -c%s "$out") bytes)"
+}
+
+case "$MODE" in
+  java)
+    run_java
+    ;;
+  native)
+    setup_compat
+    bash "$ROOT/scripts/fetch_assets.sh"
+    setup_vendor_prefix
+    run_native
+    ;;
+  full)
+    setup_compat
+    bash "$ROOT/scripts/fetch_assets.sh"
+    setup_vendor_prefix
+    run_native
+    run_fotu_and_libs
+    run_java
+    package_ci
+    ;;
+  *)
+    fail "unknown mode: $MODE (java | native | full)"
+    ;;
+esac
+log "build-debug-ci: $MODE done"
