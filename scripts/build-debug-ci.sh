@@ -157,19 +157,20 @@ setup_vendor_headers() {
   # spelling AND keeps the misspelled one as an alias, so 0.22.2 headers
   # satisfy the engine either way.
   cp -a "$raw_dir/libraw/"*.h "$prefix/include/libraw/"
-  if [ ! -f "$prefix/include/libraw/libraw_config.h" ]; then
-    # The tarball ships no pre-generated libraw_config.h. Take ONLY that
-    # one file from apt's libraw-dev (0.20.2): it is mostly feature
-    # macros, and mixing a single config header is far safer than
-    # downgrading the whole API surface to 0.20.
-    log "tarball lacks libraw_config.h — taking only that file from apt libraw-dev"
-    sudo apt-get update -qq >/dev/null 2>&1 || true
-    sudo apt-get install -y -qq libraw-dev >/dev/null 2>&1 || fail "apt install libraw-dev failed"
-    [ -f /usr/include/libraw/libraw_config.h ] || fail "apt libraw-dev has no libraw_config.h either"
-    cp -a /usr/include/libraw/libraw_config.h "$prefix/include/libraw/"
-  fi
-  [ -f "$prefix/include/libraw/libraw.h" ] && [ -f "$prefix/include/libraw/libraw_config.h" ] || fail "LibRaw headers incomplete after staging"
-  log "LibRaw 0.22.2 headers staged (libraw_config.h from apt only if tarball lacked it)"
+  # NOTE (build #10 lesson): do NOT chase libraw_config.h — it does not
+  # exist anywhere for LibRaw 0.22.2: not in the tarball, not in the
+  # LibRaw repo (tag 0.22.2 or master), not in apt's libraw-dev
+  # (verified against Ubuntu's published file list), and configure.ac
+  # never generates it. Nothing needs it either: grep over all seven
+  # 0.22.2 public headers finds zero references, and the only two
+  # includers (engine raw_decoder.cpp:4, spektralab_raw_jni.cpp:24)
+  # include <libraw/libraw.h> only; the other four JNI sources do not
+  # reference libraw at all. The file was a phantom requirement this
+  # script invented in #10. Copilot's "./configure generates it" advice
+  # is wrong for the same reason — there is no template to generate
+  # from. Stage the tarball headers and stop here.
+  [ -f "$prefix/include/libraw/libraw.h" ] && [ -f "$prefix/include/libraw/libraw_const.h" ] || fail "LibRaw headers incomplete after staging"
+  log "LibRaw 0.22.2 headers staged (libraw_config.h not required — nothing references it)"
   # libjpeg headers are REQUIRED, not optional: spektralab_jni.cpp and
   # ultrahdr.cpp both #include <jpeglib.h> (verified by grepping the four
   # JNI sources just before this commit). jpeglib.h in turn includes
