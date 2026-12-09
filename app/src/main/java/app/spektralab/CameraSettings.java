@@ -38,6 +38,8 @@ public final class CameraSettings {
     /** Phase 3: the last finished photo's album Uri, for the bottom deck's
      *  thumbnail window. Null until the first normal-mode shot. */
     private static final String KEY_LAST_FINISHED_URI = "last_finished_uri";
+    /** Phase 3 (polish): finished shots, for the roll window's count badge. */
+    private static final String KEY_SHOT_COUNT = "shot_count";
 
     /** Grid modes (CameraOverlayView mirrors these constants). */
     public static final int GRID_OFF = 0;

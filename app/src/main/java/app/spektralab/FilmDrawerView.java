@@ -98,7 +98,7 @@ public class FilmDrawerView extends FrameLayout {
         titleView = new TextView(getContext());
         titleView.setText("胶片暗盒库（Film Stock）");
         titleView.setTextSize(16);
-        titleView.setFakeBoldText(true);
+        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
         titleCol.addView(titleView);
         subView = new TextView(getContext());
         subView.setText("点击包装盒装入相机，或在底部胶片窗左右滑动切卷");
@@ -109,7 +109,7 @@ public class FilmDrawerView extends FrameLayout {
         closeButton.setSkin(skin);
         closeButton.setText("关闭");
         closeButton.setTextSize(12);
-        closeButton.setFakeBoldText(true);
+        closeButton.setTypeface(null, android.graphics.Typeface.BOLD);
         closeButton.setTextColor(skin.text);
         closeButton.setPadding((int) dp(12), (int) dp(6), (int) dp(12),
                 (int) dp(6));
@@ -257,7 +257,7 @@ public class FilmDrawerView extends FrameLayout {
         final TextView name = new TextView(getContext());
         name.setText(info.name + (current ? " · 已装入" : ""));
         name.setTextSize(12);
-        name.setFakeBoldText(true);
+        name.setTypeface(null, android.graphics.Typeface.BOLD);
         name.setMaxLines(1);
         name.setTextColor(current ? skin.accentSecondary : skin.text);
         name.setPadding(0, (int) dp(8), 0, 0);

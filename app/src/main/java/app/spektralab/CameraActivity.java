@@ -356,7 +356,7 @@ public class CameraActivity extends Activity {
         flashButton = new TactilePillButton(this);
         flashButton.setSkin(skin);
         flashButton.setTextSize(12);
-        flashButton.setFakeBoldText(true);
+        flashButton.setTypeface(null, android.graphics.Typeface.BOLD);
         flashButton.setTextColor(skin.text);
         flashButton.setGravity(Gravity.CENTER);
         flashButton.setPadding((int) dp(12), 0, (int) dp(12), 0);
@@ -376,7 +376,7 @@ public class CameraActivity extends Activity {
         settingsButton.setSkin(skin);
         settingsButton.setText("设置");
         settingsButton.setTextSize(12);
-        settingsButton.setFakeBoldText(true);
+        settingsButton.setTypeface(null, android.graphics.Typeface.BOLD);
         settingsButton.setTextColor(skin.text);
         settingsButton.setGravity(Gravity.CENTER);
         settingsButton.setOnClickListener(v -> toggleSettingsPanel());
@@ -475,7 +475,7 @@ public class CameraActivity extends Activity {
         final TextView evLabel = new TextView(this);
         evLabel.setText("曝光补偿 EV");
         evLabel.setTextSize(11);
-        evLabel.setFakeBoldText(true);
+        evLabel.setTypeface(null, android.graphics.Typeface.BOLD);
         evLabel.setTextColor(skin.textDim);
         evLabel.setLayoutParams(new LinearLayout.LayoutParams(
                 0, LayoutParams.WRAP_CONTENT, 1f));
@@ -483,8 +483,8 @@ public class CameraActivity extends Activity {
         evReadout = new TextView(this);
         evReadout.setText("±0.0 EV");
         evReadout.setTextSize(12);
-        evReadout.setFakeBoldText(true);
-        evReadout.setTypeface(android.graphics.Typeface.MONOSPACE);
+        evReadout.setTypeface(android.graphics.Typeface.MONOSPACE,
+                android.graphics.Typeface.BOLD);
         evReadout.setTextColor(skin.accentSecondary);
         evReadout.setGravity(Gravity.CENTER);
         evReadout.setPadding((int) dp(8), (int) dp(2), (int) dp(8),
@@ -594,7 +594,7 @@ public class CameraActivity extends Activity {
         final TextView pill = new TextView(this);
         pill.setText(text);
         pill.setTextSize(10);
-        pill.setFakeBoldText(true);
+        pill.setTypeface(null, android.graphics.Typeface.BOLD);
         pill.setTextColor(fg);
         pill.setPadding((int) dp(8), (int) dp(2), (int) dp(8), (int) dp(2));
         final GradientDrawable pillBg = new GradientDrawable();
@@ -859,6 +859,7 @@ public class CameraActivity extends Activity {
                 }
             }
             return new FilmBoxArt.FilmInfo(stock, "", id, id,
+                    FilmBoxArt.isoLine(id, false),
                     FilmBoxArt.SCHEME_GENERIC);
         }
         return FilmBoxArt.fromPreset(FilmPresets.byFilm(stock));
@@ -1132,7 +1133,7 @@ public class CameraActivity extends Activity {
         final TextView title = new TextView(this);
         title.setText("相机硬件设置");
         title.setTextSize(16);
-        title.setFakeBoldText(true);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
         title.setTextColor(skin.text);
         titleCol.addView(title);
         final TextView sub = new TextView(this);
@@ -1145,7 +1146,7 @@ public class CameraActivity extends Activity {
         done.setSkin(skin);
         done.setText("完成");
         done.setTextSize(12);
-        done.setFakeBoldText(true);
+        done.setTypeface(null, android.graphics.Typeface.BOLD);
         done.setTextColor(skin.text);
         done.setPadding((int) dp(12), (int) dp(6), (int) dp(12), (int) dp(6));
         done.setOnClickListener(v -> toggleSettingsPanel());
@@ -1216,7 +1217,7 @@ public class CameraActivity extends Activity {
         closePanel.setSkin(skin);
         closePanel.setText("关闭面板");
         closePanel.setTextSize(13);
-        closePanel.setFakeBoldText(true);
+        closePanel.setTypeface(null, android.graphics.Typeface.BOLD);
         closePanel.setTextColor(skin.text);
         closePanel.setGravity(Gravity.CENTER);
         closePanel.setPadding(0, (int) dp(10), 0, (int) dp(10));
@@ -1229,7 +1230,7 @@ public class CameraActivity extends Activity {
         closeCamera.setSkin(skin);
         closeCamera.setText("关闭相机");
         closeCamera.setTextSize(13);
-        closeCamera.setFakeBoldText(true);
+        closeCamera.setTypeface(null, android.graphics.Typeface.BOLD);
         closeCamera.setTextColor(skin.text);
         closeCamera.setGravity(Gravity.CENTER);
         closeCamera.setPadding(0, (int) dp(10), 0, (int) dp(10));
@@ -1261,7 +1262,7 @@ public class CameraActivity extends Activity {
         final TextView titleView = new TextView(this);
         titleView.setText(title);
         titleView.setTextSize(12);
-        titleView.setFakeBoldText(true);
+        titleView.setTypeface(null, android.graphics.Typeface.BOLD);
         titleView.setTextColor(skin.text);
         textCol.addView(titleView);
         final TextView descView = new TextView(this);
@@ -1283,7 +1284,7 @@ public class CameraActivity extends Activity {
         final TextView label = new TextView(this);
         label.setText(text);
         label.setTextSize(12);
-        label.setFakeBoldText(true);
+        label.setTypeface(null, android.graphics.Typeface.BOLD);
         label.setTextColor(skin.text);
         label.setAlpha(0.85f);
         final LinearLayout.LayoutParams lp =
@@ -1319,7 +1320,7 @@ public class CameraActivity extends Activity {
         final TextView name = new TextView(this);
         name.setText(CameraSkin.themeLabel(theme));
         name.setTextSize(12);
-        name.setFakeBoldText(true);
+        name.setTypeface(null, android.graphics.Typeface.BOLD);
         name.setTextColor(skin.text);
         textCol.addView(name);
         final TextView desc = new TextView(this);
@@ -1346,7 +1347,7 @@ public class CameraActivity extends Activity {
         final TextView name = new TextView(this);
         name.setText(CameraSkin.chassisLabel(chassis) + "机身");
         name.setTextSize(12);
-        name.setFakeBoldText(true);
+        name.setTypeface(null, android.graphics.Typeface.BOLD);
         name.setTextColor(skin.text);
         chip.addView(name);
         final TextView desc = new TextView(this);
