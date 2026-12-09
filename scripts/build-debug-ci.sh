@@ -61,9 +61,12 @@ SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
 # ITERATIONS redefined; the "Clang 19" claimed by the 604cb0b message
 # was actually 27's Clang 18.0.4). Pin to 28.2 so compiler and headers
 # come from the same NDK.
+# The existence check lives in setup_toolchain(), not here: the java job
+# never installs an NDK (its workflow step only installs platform +
+# build-tools), so a top-level check breaks the java job — exactly what
+# happened in build #8.
 NDK="$SDK/ndk/28.2.13676358"
 [ -d "$SDK/platforms/android-36" ] || fail "Android SDK 36 not found under $SDK"
-[ -d "$NDK" ] || fail "NDK 28.2.13676358 not found under $SDK/ndk"
 export ANDROID_SDK="$SDK" ANDROID_SDK_ROOT="$SDK" ANDROID_NDK="$NDK" ANDROID_NDK_HOME="$NDK"
 export PATH="$SDK/build-tools/36.0.0:$SDK/platform-tools:$PATH"
 
@@ -103,6 +106,7 @@ setup_toolchain() {
   # Upstream scripts call bare `clang++` (see header). Make it resolve to
   # the NDK's own clang, and fail loudly if it is still too old — a silent
   # fallback to the runner's clang 14 is exactly what broke build #5.
+  [ -d "$NDK" ] || fail "NDK 28.2.13676358 not found under $SDK/ndk (workflow must install ndk;28.2.13676358)"
   local ndk_bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
   [ -x "$ndk_bin/clang++" ] || fail "NDK clang++ not found at $ndk_bin/clang++"
   export PATH="$ndk_bin:$PATH"
@@ -159,13 +163,33 @@ setup_vendor_headers() {
     cp -a /usr/include/libraw/*.h "$prefix/include/libraw/"
     log "LibRaw headers staged from apt libraw-dev (0.20.2 fallback)"
   fi
+  # libjpeg headers are REQUIRED, not optional: spektralab_jni.cpp and
+  # ultrahdr.cpp both #include <jpeglib.h> (verified by grepping the four
+  # JNI sources just before this commit). jpeglib.h in turn includes
+  # "jconfig.h", so all four headers go into $PREFIX/include together.
+  # Build #8 failed here because the check assumed /usr/include/jconfig.h;
+  # apt had installed libjpeg-turbo8-dev yet that exact path was missing
+  # (multiarch layout). Locate each header with find instead of assuming
+  # its path; a required header found nowhere fails loudly.
   sudo apt-get update -qq >/dev/null 2>&1 || true
-  sudo apt-get install -y -qq liblcms2-dev libjpeg-turbo8-dev zlib1g-dev >/dev/null 2>&1 || fail "apt install of lcms2/jpeg/zlib -dev packages failed"
-  for h in lcms2.h jpeglib.h jconfig.h jmorecfg.h jerror.h zlib.h zconf.h; do
-    [ -f "/usr/include/$h" ] || fail "apt header missing: /usr/include/$h"
+  sudo apt-get install -y -qq libjpeg-turbo8-dev >/dev/null 2>&1 || fail "apt install libjpeg-turbo8-dev failed"
+  for h in jpeglib.h jconfig.h jmorecfg.h jerror.h; do
+    local src
+    src="$(find /usr/include -name "$h" -print -quit 2>/dev/null)"
+    [ -n "$src" ] || fail "libjpeg header not found anywhere under /usr/include: $h"
+    cp -a "$src" "$prefix/include/"
+    log "jpeg header staged: $h (from $src)"
   done
-  cp -a /usr/include/lcms2.h /usr/include/jpeglib.h /usr/include/jconfig.h /usr/include/jmorecfg.h /usr/include/jerror.h /usr/include/zlib.h /usr/include/zconf.h "$prefix/include/"
-  log "lcms2/jpeg/zlib headers staged"
+  # lcms2 / zlib headers are best-effort: nothing compiled so far has
+  # asked for them (build #6's engine TUs built without any vendor
+  # headers except libraw.h). Stage them if present, warn if not — never
+  # fail the job over a header nothing included.
+  sudo apt-get install -y -qq liblcms2-dev zlib1g-dev >/dev/null 2>&1 || log "WARNING: apt install liblcms2-dev/zlib1g-dev failed — continuing without those headers"
+  for h in lcms2.h zlib.h zconf.h; do
+    local src
+    src="$(find /usr/include -name "$h" -print -quit 2>/dev/null)"
+    if [ -n "$src" ]; then cp -a "$src" "$prefix/include/"; log "header staged: $h (from $src)"; else log "WARNING: header not found, not staged: $h"; fi
+  done
 }
 
 setup_vendor_prefix() {
