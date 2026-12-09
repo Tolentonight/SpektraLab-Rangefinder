@@ -759,24 +759,8 @@ public class CameraActivity extends Activity {
                         ? "Fotufilm" : "SpektraLab");
     }
 
-    /** The Fotufilm fallback: the catalog's first stock, or null when the
-     *  catalog is empty (no Fotufilm stocks shipped). */
-    private String fotuFallback() {
-        if (fotuStocks == null || fotuStocks.isEmpty()) return null;
-        return FotuFilm.PREFIX + fotuStocks.get(0).id;
-    }
-
     // ------------------------------------------------------------------
-    // Detail pass: shooting controls (exposure, flash, white balance,
-    // metering, shutter, ISO, lens, engine) and the settings panel.
-    // ------------------------------------------------------------------
-
-    /** Bring every control button's text and visibility in line with the
-     *  stored settings and the device caps (readCaps). Called on entry,
-     *  after the camera opens, and after any control changes. In manual
-     *  exposure the AE-only controls (exposure compensation, flash,
-     *  metering) stay visible but read "手动" and do nothing when tapped:
-     *  hiding them would look like the row broke. */
+    // Phase 3: shooting controls. The dial, the switches and the chips
     // ------------------------------------------------------------------
     // Phase 3: shooting controls. The dial, the switches and the chips
     // call the setters below; syncAllControls brings every control's
