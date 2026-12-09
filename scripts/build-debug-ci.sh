@@ -148,21 +148,28 @@ setup_vendor_headers() {
   fi
   [ -f "$raw_dir/libraw/libraw.h" ] || fail "LibRaw tarball has no libraw/libraw.h"
   mkdir -p "$prefix/include/libraw"
-  if [ -f "$raw_dir/libraw/libraw_config.h" ]; then
-    cp -a "$raw_dir/libraw/"*.h "$prefix/include/libraw/"
-    log "LibRaw 0.22.2 headers staged from tarball"
-  else
-    # Fallback: apt's libraw-dev (0.20.2 on ubuntu-22.04) carries a
-    # generated libraw_config.h. Its API is older than the staged 0.22.2
-    # .so; if the engine uses a newer LibRaw call the compiler will say
-    # so loudly instead of silently linking the wrong thing.
-    log "tarball lacks libraw_config.h — falling back to apt libraw-dev headers"
+  # Always stage the 0.22.2 headers from the tarball. The engine code is
+  # written against 0.22: raw_decoder.cpp uses LIBRAW_OPTIONS_NO_DATAERR_-
+  # CALLBACK (correct spelling). Build #9 proved apt's 0.20.2 headers
+  # cannot substitute — 0.20.2 only declares the misspelled
+  # LIBRAW_OPIONS_NO_DATAERR_CALLBACK. Verified against upstream source
+  # (LibRaw/LibRaw libraw/libraw_const.h): 0.22.2 declares the correct
+  # spelling AND keeps the misspelled one as an alias, so 0.22.2 headers
+  # satisfy the engine either way.
+  cp -a "$raw_dir/libraw/"*.h "$prefix/include/libraw/"
+  if [ ! -f "$prefix/include/libraw/libraw_config.h" ]; then
+    # The tarball ships no pre-generated libraw_config.h. Take ONLY that
+    # one file from apt's libraw-dev (0.20.2): it is mostly feature
+    # macros, and mixing a single config header is far safer than
+    # downgrading the whole API surface to 0.20.
+    log "tarball lacks libraw_config.h — taking only that file from apt libraw-dev"
     sudo apt-get update -qq >/dev/null 2>&1 || true
     sudo apt-get install -y -qq libraw-dev >/dev/null 2>&1 || fail "apt install libraw-dev failed"
-    [ -f /usr/include/libraw/libraw.h ] || fail "apt libraw-dev has no libraw.h"
-    cp -a /usr/include/libraw/*.h "$prefix/include/libraw/"
-    log "LibRaw headers staged from apt libraw-dev (0.20.2 fallback)"
+    [ -f /usr/include/libraw/libraw_config.h ] || fail "apt libraw-dev has no libraw_config.h either"
+    cp -a /usr/include/libraw/libraw_config.h "$prefix/include/libraw/"
   fi
+  [ -f "$prefix/include/libraw/libraw.h" ] && [ -f "$prefix/include/libraw/libraw_config.h" ] || fail "LibRaw headers incomplete after staging"
+  log "LibRaw 0.22.2 headers staged (libraw_config.h from apt only if tarball lacked it)"
   # libjpeg headers are REQUIRED, not optional: spektralab_jni.cpp and
   # ultrahdr.cpp both #include <jpeglib.h> (verified by grepping the four
   # JNI sources just before this commit). jpeglib.h in turn includes
