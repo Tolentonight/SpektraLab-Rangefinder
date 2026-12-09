@@ -55,6 +55,9 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - name: Set up Android SDK 36
         uses: android-actions/setup-android@v3
+        with:
+          api-level: 36
+          build-tools: 36.0.0
       - name: Install SDK packages
         run: |
           sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
@@ -78,6 +81,10 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - name: Set up Android SDK 36 + NDK
         uses: android-actions/setup-android@v3
+        with:
+          api-level: 36
+          build-tools: 36.0.0
+          ndk: 28.2.13676358
       - name: Install SDK packages and NDK
         run: |
           sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "ndk;${{ env.NDK_VERSION }}"
@@ -103,6 +110,10 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
       - name: Set up Android SDK 36 + NDK
         uses: android-actions/setup-android@v3
+        with:
+          api-level: 36
+          build-tools: 36.0.0
+          ndk: 28.2.13676358
       - name: Install SDK packages and NDK
         run: |
           sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "ndk;${{ env.NDK_VERSION }}"
