@@ -1,11 +1,9 @@
 package app.spektralab;
 
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
-import android.graphics.Shader;
 
 import app.spektralab.engine.FotuFilm;
 
@@ -35,8 +33,8 @@ import java.util.List;
  * stripe). The box itself has no outline -- the slot or the drawer
  * card provides the frame.
  *
- * <p>Used by the cartridge window (FilmCartridgeView) and the drawer
- * cells (FilmDrawerView). All drawing is plain Canvas.
+ * <p>Used by the deck film chip (M3FilmChip) and the film sheet cards.
+ * All drawing is plain Canvas.
  */
 public final class FilmBoxArt {
 
@@ -254,18 +252,9 @@ public final class FilmBoxArt {
                 nameY + 11f * density, paint);
         paint.setAlpha(255);
 
-        // --- top highlight + bottom shade (the box's 2.5D light) ---
-        final LinearGradient hi = new LinearGradient(0, rect.top, 0,
-                rect.top + rect.height() * 0.3f,
-                new int[]{0x2EFFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
-        paint.setShader(hi);
-        canvas.drawRect(rect, paint);
-        final LinearGradient lo = new LinearGradient(0,
-                rect.bottom - rect.height() * 0.3f, 0, rect.bottom,
-                new int[]{0x00000000, 0x33000000}, null, Shader.TileMode.CLAMP);
-        paint.setShader(lo);
-        canvas.drawRect(rect, paint);
-        paint.setShader(null);
+        // Material You: the box is flat -- no top highlight, no bottom
+        // shade, no gradient light. The brand colours themselves carry
+        // the identity (Kodak yellow, Fuji green, HP5 silver, dark).
         canvas.restore();
     }
 

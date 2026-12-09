@@ -5,15 +5,22 @@ import android.content.SharedPreferences;
 import android.hardware.camera2.CameraMetadata;
 
 /**
- * Phase 2 detail pass: the camera page's shooting controls, persisted.
+ * The camera page's shooting controls, persisted.
  *
  * <p>One small SharedPreferences file ("film_camera") holds everything the
  * camera page lets the user set: exposure compensation, flash, white
- * balance, metering mode, shutter speed, ISO, and which of the three rear
- * lenses (wide / main / tele) is in use. The film and the engine live in
- * FilmRollStore's film preset (the stock id carries the engine: a "fotu:"
- * prefix is Fotufilm, anything else is SpektraLab), so this class does not
- * duplicate them.
+ * balance, metering mode, shutter speed, ISO, and the zoom ratio. The
+ * film and the engine live in FilmRollStore's film preset (the stock id
+ * carries the engine: a "fotu:" prefix is Fotufilm, anything else is
+ * SpektraLab), so this class does not duplicate them.
+ *
+ * <p>Zoom (Material You, Google Camera style): there are no wide/main/
+ * tele buckets any more. The page always opens the one logical rear
+ * camera (CDD primary, lowest numeric rear id) and zooms it with
+ * SCALER_CROP_REGION; the HAL switches physical lenses when the crop
+ * matches a lens's field of view. The stored zoom is the ratio to the
+ * main lens (1.0 = 1x); the available ratios come from the logical
+ * camera's focal lengths.
  *
  * <p>Values are plain and safe to read on any thread: every getter takes a
  * Context and returns a default when nothing was stored. "Auto" is -1 for
@@ -30,7 +37,9 @@ public final class CameraSettings {
     private static final String KEY_METERING = "metering";
     private static final String KEY_SHUTTER_NS = "shutter_ns";
     private static final String KEY_ISO = "iso";
-    private static final String KEY_LENS = "lens";
+    /** Zoom ratio to the main lens (1.0 = 1x). Google Camera style: the
+     *  page always uses the logical rear camera and zooms it. */
+    private static final String KEY_ZOOM_RATIO = "zoom_ratio";
     /** Phase 3: viewfinder aids and capture feel. */
     private static final String KEY_GRID = "grid";
     private static final String KEY_LEVEL = "level";
@@ -59,11 +68,6 @@ public final class CameraSettings {
     public static final int METERING_CENTER = 1;
     public static final int METERING_SPOT = 2;
 
-    /** Lens buckets. */
-    public static final String LENS_WIDE = "wide";
-    public static final String LENS_MAIN = "main";
-    public static final String LENS_TELE = "tele";
-
     /** "Auto" sentinels. */
     public static final long SHUTTER_AUTO = -1L;
     public static final int ISO_AUTO = -1;
@@ -89,6 +93,14 @@ public final class CameraSettings {
     /** ISO values the button cycles through. CameraActivity filters these
      *  against SENSOR_INFO_SENSITIVITY_RANGE. */
     public static final int[] ISO_OPTIONS = {50, 100, 200, 400, 800, 1600, 3200, 6400};
+
+    /** Exposure-compensation steps the slider snaps to (EV). The
+     *  asymmetric steps are the prototype's: finer near zero, coarser
+     *  at the ends. */
+    public static final float[] EV_STEPS = {
+            -2.0f, -1.7f, -1.5f, -1.2f, -0.9f, -0.6f, -0.3f, 0.0f,
+            0.3f, 0.6f, 0.9f, 1.2f, 1.5f, 1.8f, 2.0f,
+    };
 
     /** Exposure-compensation steps the button cycles through (EV). */
     public static final float[] EV_OPTIONS = {
@@ -162,12 +174,13 @@ public final class CameraSettings {
         prefs(context).edit().putInt(KEY_ISO, iso).apply();
     }
 
-    public static String getLens(Context context) {
-        return prefs(context).getString(KEY_LENS, LENS_MAIN);
+    /** Zoom ratio to the main lens (1.0 = 1x). */
+    public static float getZoomRatio(Context context) {
+        return prefs(context).getFloat(KEY_ZOOM_RATIO, 1f);
     }
 
-    public static void setLens(Context context, String lens) {
-        prefs(context).edit().putString(KEY_LENS, lens).apply();
+    public static void setZoomRatio(Context context, float ratio) {
+        prefs(context).edit().putFloat(KEY_ZOOM_RATIO, ratio).apply();
     }
 
     /** Phase 3: viewfinder grid mode (0 off, 1 thirds, 2 golden ratio). */
@@ -266,10 +279,12 @@ public final class CameraSettings {
         }
     }
 
-    public static String lensLabel(String lens) {
-        if (LENS_WIDE.equals(lens)) return "广";
-        if (LENS_TELE.equals(lens)) return "长";
-        return "主";
+    /** Zoom ratio label, Google Camera style: "0.6×", "1×", "5×". */
+    public static String zoomLabel(float ratio) {
+        if (ratio <= 0f) return "1×";
+        final float rounded = Math.round(ratio * 10f) / 10f;
+        if (rounded == (int) rounded) return ((int) rounded) + "×";
+        return String.format(java.util.Locale.US, "%.1f×", rounded);
     }
 
     /** "1/125", "1s", "2s". */

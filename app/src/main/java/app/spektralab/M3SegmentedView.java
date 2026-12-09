@@ -1,0 +1,254 @@
+package app.spektralab;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+
+/**
+ * Material 3 segmented button (M3 spec: container + selected segment).
+ *
+ * <p>Used for the engine switch (2 segments), flash (3: 关/自动/开),
+ * metering (3) and the zoom ratios (N: 0.6x/1x/5x). Flat Material 3:
+ * a capsule container in surfaceContainer with a 1dp outlineVariant
+ * stroke, the selected segment filled primaryContainer with bold
+ * onPrimaryContainer text, unselected segments transparent with
+ * onSurfaceVariant text. Dividers between segments are 1dp outlineVariant
+ * lines, omitted adjacent to the selected segment (M3 rule).
+ *
+ * <p>No shadow layer, no gradients. All colours come from {@link M3Theme}.
+ */
+public class M3SegmentedView extends View {
+
+    /** Fired only from user taps, never from {@link #setSelected}. */
+    public interface OnSelectedListener {
+        void onSelected(int index);
+    }
+
+    private static final float HEIGHT_DP = 40f;
+    private static final float TEXT_SP = 13f;
+    private static final float STROKE_DP = 1f;
+    private static final float TEXT_PAD_DP = 8f;
+    private static final float TAP_SLOP_DP = 8f;
+
+    private M3Theme theme;
+    private String[] labels = new String[0];
+    private int selected = -1;
+    private OnSelectedListener listener;
+
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+
+    private float downX;
+    private float downY;
+    private boolean moved;
+
+    public M3SegmentedView(Context context) {
+        super(context);
+        theme = M3Theme.load(context);
+        setClickable(true);
+        fillPaint.setStyle(Paint.Style.FILL);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeWidth(dp(STROKE_DP));
+        dividerPaint.setStyle(Paint.Style.STROKE);
+        dividerPaint.setStrokeWidth(dp(STROKE_DP));
+        textPaint.setTextSize(sp(TEXT_SP));
+        textPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    public void setTheme(M3Theme t) {
+        if (t == null) return;
+        theme = t;
+        invalidate();
+    }
+
+    /** Copy the labels, rebuild the segments, keep the selection clamped. */
+    public void setLabels(String[] labels) {
+        if (labels == null) labels = new String[0];
+        this.labels = new String[labels.length];
+        System.arraycopy(labels, 0, this.labels, 0, labels.length);
+        if (this.labels.length == 0) {
+            selected = -1;
+        } else if (selected < 0) {
+            selected = 0;
+        } else if (selected >= this.labels.length) {
+            selected = this.labels.length - 1;
+        }
+        requestLayout();
+        invalidate();
+    }
+
+    /** Select without firing the listener. */
+    public void setSelected(int index) {
+        if (labels.length == 0) {
+            selected = -1;
+            invalidate();
+            return;
+        }
+        final int clamped = Math.max(0, Math.min(index, labels.length - 1));
+        if (selected != clamped) {
+            selected = clamped;
+            invalidate();
+        }
+    }
+
+    /** -1 when there are no labels. */
+    public int getSelected() {
+        return selected;
+    }
+
+    public void setOnSelectedListener(OnSelectedListener l) {
+        listener = l;
+    }
+
+    @Override
+    public void setEnabled(boolean enabled) {
+        super.setEnabled(enabled);
+        setAlpha(enabled ? 1f : 0.38f);
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final int w = MeasureSpec.getSize(widthMeasureSpec);
+        setMeasuredDimension(w, (int) dp(HEIGHT_DP));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        final M3Theme t = theme;
+        final int w = getWidth();
+        final int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        final float stroke = dp(STROKE_DP);
+        final float radius = h / 2f;
+
+        // Container: surfaceContainer capsule.
+        final RectF outer = new RectF(0f, 0f, w, h);
+        fillPaint.setColor(t.surfaceContainer);
+        canvas.drawRoundRect(outer, radius, radius, fillPaint);
+
+        // Selected segment: primaryContainer, rounded only on its outer
+        // corners, inset by the stroke so the outline stays visible.
+        if (selected >= 0 && selected < labels.length) {
+            final float segW = (float) w / labels.length;
+            final float left = selected * segW;
+            final float right = left + segW;
+            final float innerRadius = Math.max(0f, radius - stroke);
+            final float[] radii = new float[8];
+            if (selected == 0) {
+                radii[0] = innerRadius;
+                radii[1] = innerRadius;
+                radii[6] = innerRadius;
+                radii[7] = innerRadius;
+            }
+            if (selected == labels.length - 1) {
+                radii[2] = innerRadius;
+                radii[3] = innerRadius;
+                radii[4] = innerRadius;
+                radii[5] = innerRadius;
+            }
+            final Path p = new Path();
+            p.addRoundRect(new RectF(
+                    left + (selected == 0 ? stroke : 0f), stroke,
+                    right - (selected == labels.length - 1 ? stroke : 0f),
+                    h - stroke), radii, Path.Direction.CW);
+            fillPaint.setColor(t.primaryContainer);
+            canvas.drawPath(p, fillPaint);
+        }
+
+        // Dividers: 1dp outlineVariant between segments, skipped next to
+        // the selected segment (M3 rule).
+        if (labels.length > 1) {
+            dividerPaint.setColor(t.outlineVariant);
+            final float segW = (float) w / labels.length;
+            for (int i = 1; i < labels.length; i++) {
+                if (i == selected || i == selected + 1) continue;
+                final float x = i * segW;
+                canvas.drawLine(x, stroke, x, h - stroke, dividerPaint);
+            }
+        }
+
+        // Outline stroke on top so divider ends stay clean.
+        strokePaint.setColor(t.outlineVariant);
+        canvas.drawRoundRect(outer, radius, radius, strokePaint);
+
+        // Labels: 13sp, centred, single line, ellipsized to the segment.
+        if (labels.length > 0) {
+            final float segW = (float) w / labels.length;
+            final float pad = dp(TEXT_PAD_DP);
+            final float baseline =
+                    h / 2f - (textPaint.ascent() + textPaint.descent()) / 2f;
+            for (int i = 0; i < labels.length; i++) {
+                final boolean isSel = i == selected;
+                textPaint.setFakeBoldText(isSel);
+                textPaint.setColor(isSel ? t.onPrimaryContainer
+                        : t.onSurfaceVariant);
+                final String label = labels[i] == null ? "" : labels[i];
+                final CharSequence shown = TextUtils.ellipsize(label,
+                        textPaint, Math.max(0f, segW - 2f * pad),
+                        TextUtils.TruncateAt.END);
+                canvas.drawText(shown, 0, shown.length(),
+                        i * segW + segW / 2f, baseline, textPaint);
+            }
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (!isEnabled() || labels.length == 0) return false;
+        final float slop = dp(TAP_SLOP_DP);
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = event.getX();
+                downY = event.getY();
+                moved = false;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (Math.abs(event.getX() - downX) > slop
+                        || Math.abs(event.getY() - downY) > slop) {
+                    moved = true;
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (!moved) {
+                    final int index = (int) (event.getX() / getWidth()
+                            * labels.length);
+                    final int clamped = Math.max(0,
+                            Math.min(index, labels.length - 1));
+                    if (clamped != selected) {
+                        selected = clamped;
+                        invalidate();
+                    }
+                    performHapticFeedback(
+                            HapticFeedbackConstants.VIRTUAL_KEY);
+                    if (listener != null) listener.onSelected(clamped);
+                    performClick();
+                }
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                moved = false;
+                return true;
+            default:
+                return super.onTouchEvent(event);
+        }
+    }
+
+    private float dp(float v) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                getResources().getDisplayMetrics());
+    }
+
+    private float sp(float v) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v,
+                getResources().getDisplayMetrics());
+    }
+}
