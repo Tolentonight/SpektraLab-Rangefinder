@@ -30,7 +30,6 @@ import android.os.HandlerThread;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.util.Size;
-import android.util.SizeF;
 import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.Surface;
@@ -440,35 +439,41 @@ public class CameraActivity extends Activity {
                     (CameraManager) getSystemService(Context.CAMERA_SERVICE);
             final String[] ids = manager.getCameraIdList();
             String firstId = null;
-            String firstBackId = null;
             String mainId = null;
-            float mainSensorArea = -1f;
+            int mainNum = Integer.MAX_VALUE;
             for (String id : ids) {
                 if (firstId == null) firstId = id;
                 final CameraCharacteristics c = manager.getCameraCharacteristics(id);
                 final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
                 if (facing == null
                         || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
-                if (firstBackId == null) firstBackId = id;
-                // The main camera is the back camera with the largest sensor:
-                // that is what "main" means on every phone (biggest sensor,
-                // best light), and it does not depend on the order the
-                // service happens to list cameras in. On a Xiaomi 15 all
-                // three rear cameras are 50 MP, so resolution alone cannot
-                // tell them apart; sensor size can (main 1/1.31", the
-                // others smaller). A camera that reports no sensor size
-                // loses the ranking and the list-order fallback applies.
-                final SizeF sensor = c.get(
-                        CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-                final float area = sensor == null ? -1f
-                        : sensor.getWidth() * sensor.getHeight();
-                if (area > mainSensorArea) {
-                    mainSensorArea = area;
+                // Primary rear camera, by the platform's own definition
+                // (Android CDD 2.2.7.2 [7.5/H-1-1], Android 11/12/13):
+                // "The primary rear-facing camera is the rear-facing
+                // camera with the lowest camera ID." Lowest ID wins, not
+                // largest sensor and not list luck. Sensor size is the
+                // wrong key: a telephoto can out-size the main on some
+                // phones, and a logical multi-camera (which the CDD
+                // requires for the primary rear when there is more than
+                // one rear RGB camera, [7.5/H-1-13]) may report no sensor
+                // size at all -- ranking by size would skip it and open a
+                // physical sub-camera directly. Open the logical camera
+                // as-is; the system exposes its wide (main) physical
+                // camera by default. Camera IDs are normally numeric
+                // ("0", "1", ...); a non-numeric id keeps list order
+                // (first rear found wins).
+                final int num;
+                try {
+                    num = Integer.parseInt(id);
+                } catch (NumberFormatException e) {
+                    num = Integer.MAX_VALUE;
+                }
+                if (mainId == null || num < mainNum) {
                     mainId = id;
+                    mainNum = num;
                 }
             }
-            final String cameraId = mainId != null ? mainId
-                    : firstBackId != null ? firstBackId : firstId;
+            final String cameraId = mainId != null ? mainId : firstId;
             if (cameraId == null) {
                 showErrorAndFinish("这台设备没有摄像头。");
                 return;
