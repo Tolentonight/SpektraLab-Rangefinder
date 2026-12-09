@@ -78,6 +78,8 @@ public final class FilmRenderService {
     private static final int PREVIEW_LONG_EDGE = 2048;
     /** MainActivity.printExposure default (L344). */
     private static final float PRINT_EXPOSURE = 1.00f;
+    /** The tier a finished file is exported at (EXPORT_SIZES). */
+    private static final String EXPORT_TIER = "full";
     /** MainActivity.FOTU_JPEG_Q (L31703). */
     private static final float FOTU_JPEG_Q = 0.98f;
     /** MainActivity.fotuTableCache's cap: the table cache keeps at most
