@@ -53,7 +53,15 @@ log() { echo "build-debug-ci: $*"; }
 fail() { echo "build-debug-ci: ERROR: $*" >&2; exit 1; }
 
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-NDK="${ANDROID_NDK_HOME:-$SDK/ndk/28.2.13676358}"
+# Pin the NDK explicitly. The runner image sets ANDROID_NDK_HOME to its
+# preinstalled NDK 27.3, but the workflow installs 28.2 and the upstream
+# scripts hardcode 28.2.13676358 for their -I/-L paths. Taking NDK from
+# the environment mixed two sysroots in build #6: the compiler was 27's
+# Clang 18.0.4 while the headers came from 28.2 (PTHREAD_DESTRUCTOR_-
+# ITERATIONS redefined; the "Clang 19" claimed by the 604cb0b message
+# was actually 27's Clang 18.0.4). Pin to 28.2 so compiler and headers
+# come from the same NDK.
+NDK="$SDK/ndk/28.2.13676358"
 [ -d "$SDK/platforms/android-36" ] || fail "Android SDK 36 not found under $SDK"
 [ -d "$NDK" ] || fail "NDK 28.2.13676358 not found under $SDK/ndk"
 export ANDROID_SDK="$SDK" ANDROID_SDK_ROOT="$SDK" ANDROID_NDK="$NDK" ANDROID_NDK_HOME="$NDK"
