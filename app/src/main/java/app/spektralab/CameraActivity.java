@@ -431,6 +431,18 @@ public class CameraActivity extends Activity {
         cameraHandler = null;
     }
 
+    // Camera IDs are normally numeric ("0", "1", ...). A non-numeric id
+    // sorts last, so list order decides among such cameras. A blank final
+    // cannot be assigned in both a try and its catch (javac: "variable
+    // might already have been assigned"), hence the helper.
+    private static int parseCameraId(String id) {
+        try {
+            return Integer.parseInt(id);
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE;
+        }
+    }
+
     private void startCamera() {
         if (cameraDevice != null || cameraOpening || !permissionGranted) return;
         startCameraThread();
@@ -462,12 +474,7 @@ public class CameraActivity extends Activity {
                 // camera by default. Camera IDs are normally numeric
                 // ("0", "1", ...); a non-numeric id keeps list order
                 // (first rear found wins).
-                final int num;
-                try {
-                    num = Integer.parseInt(id);
-                } catch (NumberFormatException e) {
-                    num = Integer.MAX_VALUE;
-                }
+                final int num = parseCameraId(id);
                 if (mainId == null || num < mainNum) {
                     mainId = id;
                     mainNum = num;
