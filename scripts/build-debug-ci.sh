@@ -100,6 +100,47 @@ setup_engine() {
     fi
   fi
   [ -e "$HOME/SpektraLab-android-adreno" ] || ln -s "$eng_dir" "$HOME/SpektraLab-android-adreno"
+  setup_imprint_fonts "$eng_dir"
+}
+
+setup_imprint_fonts() {
+  # build-engine.sh adds $HOME/SpektraLab-android-adreno/build/adreno/engine/generated
+  # to the include path, and pipeline/imprint_raster.cpp includes
+  # "spk_imprint_fonts.hpp" from there. That header is not in any repo: the
+  # engine's CMake step (engine/cmake/ImprintFonts.cmake, included by
+  # engine/CMakeLists.txt:69) generates it by embedding three pinned font
+  # blobs as byte arrays. On the author's Termux machine it exists because
+  # CMake ran there once; in CI it must be generated. Replicate the CMake
+  # step exactly — same inputs, same pinned SHA-256, same output format —
+  # with python3 (no full CMake configure: that would pull in the whole
+  # engine configure, Vulkan SDK included).
+  local eng_dir="$1"
+  local font_dir="$eng_dir/engine/resources_product/fonts"
+  local out_dir="$eng_dir/build/adreno/engine/generated"
+  local out="$out_dir/spk_imprint_fonts.hpp"
+  mkdir -p "$out_dir"
+  python3 - "$font_dir" "$out" <<'PYEOF' || fail "failed to generate spk_imprint_fonts.hpp"
+import hashlib, sys
+font_dir, out = sys.argv[1], sys.argv[2]
+pins = {
+  "LiberationSans-Regular.ttf": "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8",
+  "LiberationSans-Bold.ttf": "788abee4c806d660e8aee46689dd8540cd4bb98da03dcc9d171ce3efd99a9173",
+  "DejaVuSansMono-Bold.ttf": "bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769",
+}
+order = [("LiberationSans-Regular.ttf", "regular"), ("LiberationSans-Bold.ttf", "bold"), ("DejaVuSansMono-Bold.ttf", "mono_bold")]
+lines = ["#pragma once", "namespace spk::imprint::font_data {"]
+for fname, var in order:
+    data = open(f"{font_dir}/{fname}", "rb").read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != pins[fname]:
+        sys.exit(f"pinned font blob differs: {fname} sha256={digest}")
+    body = "".join(f"0x{b:02X}," for b in data)
+    lines.append(f"const unsigned char {var}[] = {{{body}}};")
+lines.append("}")
+open(out, "w").write("\n".join(lines) + "\n")
+PYEOF
+  [ -s "$out" ] || fail "spk_imprint_fonts.hpp not generated"
+  log "imprint fonts header generated: $out"
 }
 
 setup_toolchain() {
