@@ -26,6 +26,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Size;
+import android.util.SizeF;
 import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.Surface;
@@ -257,19 +258,36 @@ public class CameraActivity extends Activity {
             final CameraManager manager =
                     (CameraManager) getSystemService(Context.CAMERA_SERVICE);
             final String[] ids = manager.getCameraIdList();
-            String backId = null;
             String firstId = null;
+            String firstBackId = null;
+            String mainId = null;
+            float mainSensorArea = -1f;
             for (String id : ids) {
                 if (firstId == null) firstId = id;
                 final CameraCharacteristics c = manager.getCameraCharacteristics(id);
                 final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                if (facing != null
-                        && facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    backId = id;
-                    break;
+                if (facing == null
+                        || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                if (firstBackId == null) firstBackId = id;
+                // The main camera is the back camera with the largest sensor:
+                // that is what "main" means on every phone (biggest sensor,
+                // best light), and it does not depend on the order the
+                // service happens to list cameras in. On a Xiaomi 15 all
+                // three rear cameras are 50 MP, so resolution alone cannot
+                // tell them apart; sensor size can (main 1/1.31", the
+                // others smaller). A camera that reports no sensor size
+                // loses the ranking and the list-order fallback applies.
+                final SizeF sensor = c.get(
+                        CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                final float area = sensor == null ? -1f
+                        : sensor.getWidth() * sensor.getHeight();
+                if (area > mainSensorArea) {
+                    mainSensorArea = area;
+                    mainId = id;
                 }
             }
-            final String cameraId = backId != null ? backId : firstId;
+            final String cameraId = mainId != null ? mainId
+                    : firstBackId != null ? firstBackId : firstId;
             if (cameraId == null) {
                 showErrorAndFinish("这台设备没有摄像头。");
                 return;
