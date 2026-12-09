@@ -21,7 +21,7 @@
          on ROMs that keep "touch vibration" off. -->
     <uses-permission android:name="android.permission.VIBRATE"/>
     <!-- Phase 2: the develop/scan foreground service (dataSync type).
-         Both are install-time normal permissions -- never asked at runtime,
+         Both are install-time normal permissions, never asked at runtime,
          so there is no refusal path; if the system ever refuses the service
          start, the roll page says so loudly and the roll stays DEVELOPING
          (resumable). No new runtime permission is added by this phase:
@@ -77,7 +77,7 @@
         </activity>
         <!-- Phase 1: minimal camera capture. Launched internally only; same
              configChanges / singleTop as MainActivity. Phase 2: portrait is
-             locked -- the preview is sized to the buffer's aspect ratio, and
+             locked — the preview is sized to the buffer's aspect ratio, and
              a rotation would need the buffer re-oriented; the rangefinder
              phase can revisit this. -->
         <activity android:name=".CameraActivity"
