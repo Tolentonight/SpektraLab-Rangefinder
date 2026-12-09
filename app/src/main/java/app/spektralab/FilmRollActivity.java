@@ -3,9 +3,10 @@ package app.spektralab;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.View;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -17,25 +18,51 @@ import java.util.List;
 import app.spektralab.engine.FotuFilm;
 
 /**
- * Detail pass: the film-roll page, now only a roll manager.
+ * Material You: the film-roll page as a darkroom.
  *
- * <p>The develop experience used to live here; it now has its own page,
- * DarkroomActivity ("冲洗室"). This page loads a roll (film + size),
- * shows the roll in play, offers the early cut, and hands off to the
- * darkroom when a roll is ready to develop, developing, or developed.
- * The film button cycles the active engine's film, and the engine button
- * switches engines (SpektraLab / Fotufilm) -- the next roll takes the
- * active engine's film.
+ * <p>The page always uses {@link M3Theme#darkroom()}: dark surfaces,
+ * a safelight-red primary and a tungsten-amber tertiary, whatever the
+ * system light/dark mode is. MD3 shapes throughout -- 16dp cards,
+ * 20dp filled buttons, a segmented engine switch, a linear progress
+ * track on the roll in play -- with the film's box art on the status
+ * card and the load card.
+ *
+ * <p>Logic is unchanged from the detail pass: the develop experience
+ * lives on its own page, DarkroomActivity ("冲洗室"). This page loads
+ * a roll (film + size), shows the roll in play, offers the early cut,
+ * and hands off to the darkroom when a roll is ready to develop,
+ * developing, or developed. The film card cycles the active engine's
+ * film, and the engine switch changes engines -- the next roll takes
+ * the active engine's film.
  */
 public class FilmRollActivity extends Activity {
 
+    /** Material You darkroom theme: dark surfaces, safelight-red
+     *  primary, tungsten-amber tertiary. The page always uses it,
+     *  whatever the system light/dark mode is -- a darkroom keeps
+     *  its own light. */
+    private M3Theme theme;
+
     private LinearLayout content;
-    private TextView rollInfo;
+    private LinearLayout statusCard;
+    private M3BoxArtView statusBoxArt;
+    private TextView statusTitle;
+    private TextView statusDetail;
+    private LinearLayout progressTrack;
+    private View progressFill;
+    private View progressRest;
     private LinearLayout loadSection;
-    private Button filmButton;
-    private Button engineButton;
-    private Button cutButton;
-    private Button darkroomButton;
+    private LinearLayout filmCard;
+    private M3BoxArtView filmBoxArt;
+    private TextView filmName;
+    private TextView filmSub;
+    private M3SegmentedView engineSwitch;
+    private TextView cutButton;
+    private TextView darkroomButton;
+
+    /** Box art for the active engine's films (engine 1 presets or
+     *  Fotufilm stocks), rebuilt on every refresh. */
+    private List<FilmBoxArt.FilmInfo> filmInfos;
 
     /** The Fotufilm catalog, read once per page. */
     private List<FotuFilm.Stock> fotuStocks;
@@ -65,7 +92,16 @@ public class FilmRollActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void buildUi() {
+        theme = M3Theme.darkroom();
+        // Dark status bar with light icons: the app theme is light,
+        // so without this the bar would stay light-on-dark.
+        getWindow().setStatusBarColor(theme.surface);
+        final View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+
         final ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(theme.surface);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         final int pad = dp(16);
@@ -73,22 +109,81 @@ public class FilmRollActivity extends Activity {
         scroll.addView(content, new LinearLayout.LayoutParams(-1, -2));
         setContentView(scroll);
 
-        final TextView back = new TextView(this);
-        back.setText("← 返回");
-        back.setTextSize(14);
-        back.setPadding(0, 0, 0, dp(8));
+        // ---- header: back, title, safelight strip ----
+        final TextView back = tonalPill("← 返回");
         back.setOnClickListener(v -> finish());
         content.addView(back, new LinearLayout.LayoutParams(-2, -2));
 
         final TextView title = new TextView(this);
         title.setText("胶卷");
-        title.setTextSize(20);
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(theme.onSurface);
+        title.setPadding(0, dp(12), 0, 0);
         content.addView(title, new LinearLayout.LayoutParams(-2, -2));
 
-        rollInfo = new TextView(this);
-        rollInfo.setTextSize(14);
-        rollInfo.setPadding(0, dp(8), 0, dp(4));
-        content.addView(rollInfo, new LinearLayout.LayoutParams(-1, -2));
+        final TextView subtitle = new TextView(this);
+        subtitle.setText("暗房 · 装卷");
+        subtitle.setTextSize(13);
+        subtitle.setTextColor(theme.onSurfaceVariant);
+        subtitle.setPadding(0, dp(2), 0, 0);
+        content.addView(subtitle, new LinearLayout.LayoutParams(-2, -2));
+
+        final View strip = new View(this);
+        final GradientDrawable stripBg = new GradientDrawable();
+        stripBg.setColor(theme.primary);
+        stripBg.setCornerRadius(dp(2));
+        strip.setBackground(stripBg);
+        final LinearLayout.LayoutParams stripLp =
+                new LinearLayout.LayoutParams(-1, dp(4));
+        stripLp.setMargins(0, dp(12), 0, dp(16));
+        content.addView(strip, stripLp);
+
+        // ---- status card: the roll in play (or its absence) ----
+        statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackground(cardBg(theme.surfaceContainer, dp(16)));
+        statusCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        final LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusBoxArt = new M3BoxArtView(this);
+        statusRow.addView(statusBoxArt,
+                new LinearLayout.LayoutParams(dp(56), dp(72)));
+        final LinearLayout statusCol = new LinearLayout(this);
+        statusCol.setOrientation(LinearLayout.VERTICAL);
+        statusTitle = new TextView(this);
+        statusTitle.setTextSize(16);
+        statusTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        statusTitle.setTextColor(theme.onSurface);
+        statusCol.addView(statusTitle,
+                new LinearLayout.LayoutParams(-1, -2));
+        statusDetail = new TextView(this);
+        statusDetail.setTextSize(13);
+        statusDetail.setTextColor(theme.onSurfaceVariant);
+        statusDetail.setPadding(0, dp(4), 0, 0);
+        statusCol.addView(statusDetail,
+                new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams statusColLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        statusColLp.setMargins(dp(12), 0, 0, 0);
+        statusRow.addView(statusCol, statusColLp);
+        statusCard.addView(statusRow,
+                new LinearLayout.LayoutParams(-1, -2));
+        progressTrack = new LinearLayout(this);
+        progressTrack.setOrientation(LinearLayout.HORIZONTAL);
+        progressTrack.setBackground(cardBg(theme.surfaceContainerHighest, dp(2)));
+        progressFill = new View(this);
+        progressFill.setBackground(cardBg(theme.primary, dp(2)));
+        progressRest = new View(this);
+        progressTrack.addView(progressFill,
+                new LinearLayout.LayoutParams(0, dp(4), 0f));
+        progressTrack.addView(progressRest,
+                new LinearLayout.LayoutParams(0, dp(4), 1f));
+        final LinearLayout.LayoutParams trackLp =
+                new LinearLayout.LayoutParams(-1, dp(4));
+        trackLp.setMargins(0, dp(12), 0, 0);
+        statusCard.addView(progressTrack, trackLp);
+        content.addView(statusCard, new LinearLayout.LayoutParams(-1, -2));
 
         // ---- load a roll ----
         loadSection = new LinearLayout(this);
@@ -96,18 +191,58 @@ public class FilmRollActivity extends Activity {
         final TextView loadLabel = new TextView(this);
         loadLabel.setText("装卷");
         loadLabel.setTextSize(16);
+        loadLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        loadLabel.setTextColor(theme.onSurface);
+        loadLabel.setPadding(0, dp(20), 0, dp(8));
         loadSection.addView(loadLabel, new LinearLayout.LayoutParams(-2, -2));
-        filmButton = new Button(this);
-        filmButton.setTextSize(14);
-        filmButton.setOnClickListener(v -> cycleFilm());
-        loadSection.addView(filmButton, new LinearLayout.LayoutParams(-1, -2));
-        engineButton = new Button(this);
-        engineButton.setTextSize(14);
-        engineButton.setOnClickListener(v -> switchEngine());
-        loadSection.addView(engineButton, new LinearLayout.LayoutParams(-1, -2));
+
+        filmCard = new LinearLayout(this);
+        filmCard.setOrientation(LinearLayout.HORIZONTAL);
+        filmCard.setBackground(cardBg(theme.surfaceContainerHigh, dp(16)));
+        filmCard.setPadding(dp(12), dp(12), dp(12), dp(12));
+        filmCard.setOnClickListener(v -> cycleFilm());
+        filmBoxArt = new M3BoxArtView(this);
+        filmCard.addView(filmBoxArt,
+                new LinearLayout.LayoutParams(dp(56), dp(72)));
+        final LinearLayout filmCol = new LinearLayout(this);
+        filmCol.setOrientation(LinearLayout.VERTICAL);
+        filmName = new TextView(this);
+        filmName.setTextSize(15);
+        filmName.setTypeface(Typeface.DEFAULT_BOLD);
+        filmName.setTextColor(theme.onSurface);
+        filmCol.addView(filmName, new LinearLayout.LayoutParams(-1, -2));
+        filmSub = new TextView(this);
+        filmSub.setTextSize(12);
+        filmSub.setTextColor(theme.onSurfaceVariant);
+        filmSub.setPadding(0, dp(4), 0, 0);
+        filmCol.addView(filmSub, new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams filmColLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        filmColLp.setMargins(dp(12), 0, 0, 0);
+        filmCard.addView(filmCol, filmColLp);
+        loadSection.addView(filmCard, new LinearLayout.LayoutParams(-1, -2));
+
+        engineSwitch = new M3SegmentedView(this);
+        engineSwitch.setTheme(theme);
+        engineSwitch.setLabels(new String[]{"SpektraLab", "Fotufilm"});
+        engineSwitch.setOnSelectedListener(i -> {
+            // The segmented control reports the tapped segment; only
+            // switch when it is not already the active engine.
+            final int current = FilmRollStore.getEngine(FilmRollActivity.this);
+            final int wanted = i == 1
+                    ? FilmRollStore.ENGINE_FOTUFILM
+                    : FilmRollStore.ENGINE_SPEKTRALAB;
+            if (current != wanted) switchEngine();
+            else refresh();
+        });
+        final LinearLayout.LayoutParams engLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        engLp.setMargins(0, dp(12), 0, 0);
+        loadSection.addView(engineSwitch, engLp);
+
         final LinearLayout sizeRow = new LinearLayout(this);
         sizeRow.setOrientation(LinearLayout.HORIZONTAL);
-        sizeRow.setPadding(0, dp(8), 0, 0);
+        sizeRow.setPadding(0, dp(12), 0, 0);
         sizeRow.addView(sizeButton("24 张", 24), rowLp(1));
         sizeRow.addView(sizeButton("36 张", 36), rowLp(1));
         sizeRow.addView(sizeButton("3 张 · 测试", FilmRollStore.SIZE_TEST), rowLp(1));
@@ -115,23 +250,69 @@ public class FilmRollActivity extends Activity {
         final TextView loadNote = new TextView(this);
         loadNote.setText("胶卷在冲洗前都可以换片，冲洗开始后锁定。3 张是测试规格，跑全流程用。");
         loadNote.setTextSize(12);
+        loadNote.setTextColor(theme.onSurfaceVariant);
         loadNote.setPadding(0, dp(8), 0, 0);
         loadSection.addView(loadNote, new LinearLayout.LayoutParams(-1, -2));
         content.addView(loadSection, new LinearLayout.LayoutParams(-1, -2));
 
         // ---- actions ----
-        cutButton = new Button(this);
-        cutButton.setText("提前剪片");
-        cutButton.setTextSize(14);
+        cutButton = actionButton("提前剪片",
+                theme.errorContainer, theme.onErrorContainer);
         cutButton.setOnClickListener(v -> confirmCut());
-        content.addView(cutButton, new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams cutLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        cutLp.setMargins(0, dp(20), 0, 0);
+        content.addView(cutButton, cutLp);
 
-        darkroomButton = new Button(this);
-        darkroomButton.setText("进冲洗室");
-        darkroomButton.setTextSize(14);
+        darkroomButton = actionButton("进冲洗室",
+                theme.primary, theme.onPrimary);
         darkroomButton.setOnClickListener(v ->
                 startActivity(new Intent(this, DarkroomActivity.class)));
-        content.addView(darkroomButton, new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams darkLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        darkLp.setMargins(0, dp(12), 0, 0);
+        content.addView(darkroomButton, darkLp);
+    }
+
+    /** A rounded-corner solid fill, the MD3 card/surface shape used
+     *  across this page. */
+    private static GradientDrawable cardBg(int color, int radius) {
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(radius);
+        return bg;
+    }
+
+    /** A tonal pill (back button): surfaceContainer fill, 1dp
+     *  outlineVariant stroke, full capsule radius, onSurface text. */
+    private TextView tonalPill(String text) {
+        final TextView pill = new TextView(this);
+        pill.setText(text);
+        pill.setTextSize(13);
+        pill.setGravity(android.view.Gravity.CENTER);
+        pill.setPadding(dp(14), dp(10), dp(14), dp(10));
+        pill.setTextColor(theme.onSurface);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), theme.outlineVariant);
+        pill.setBackground(bg);
+        return pill;
+    }
+
+    /** A full-width MD3 filled button: solid fill, 20dp radius,
+     *  centred text. */
+    private TextView actionButton(String text, int bg, int fg) {
+        final TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(android.view.Gravity.CENTER);
+        b.setPadding(0, dp(14), 0, dp(14));
+        b.setTextColor(fg);
+        b.setBackground(cardBg(bg, dp(20)));
+        b.setClickable(true);
+        return b;
     }
 
     private LinearLayout.LayoutParams rowLp(int weight) {
@@ -141,10 +322,9 @@ public class FilmRollActivity extends Activity {
         return lp;
     }
 
-    private Button sizeButton(String label, final int size) {
-        final Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(13);
+    private TextView sizeButton(String label, final int size) {
+        final TextView b = actionButton(label,
+                theme.surfaceContainerHigh, theme.onSurface);
         b.setOnClickListener(v -> {
             try {
                 // The next roll takes the active engine's film. The paper
@@ -250,25 +430,49 @@ public class FilmRollActivity extends Activity {
                 }
             }
         } catch (IOException e) {
-            rollInfo.setText("胶卷记录读不出来：" + e.getMessage());
+            statusBoxArt.setVisibility(View.GONE);
+            progressTrack.setVisibility(View.GONE);
+            statusTitle.setText("胶卷记录读不出来");
+            statusDetail.setText(String.valueOf(e.getMessage()));
             return;
         }
 
         loadSection.setVisibility(active == null ? View.VISIBLE : View.GONE);
+
+        // Box art follows the active engine, like the camera page.
+        filmInfos = FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
+                ? FilmBoxArt.stocksToInfos(fotuStocks)
+                : FilmBoxArt.presetsToInfos(FilmPresets.all());
+
         if (active == null && viewed == null) {
-            rollInfo.setText("没有进行中的胶卷。装一卷开始拍。");
+            statusBoxArt.setVisibility(View.GONE);
+            progressTrack.setVisibility(View.GONE);
+            statusTitle.setText("没有进行中的胶卷");
+            statusDetail.setText("装一卷开始拍。");
         } else if (viewed != null) {
-            rollInfo.setText(viewed.name + "\n胶片：" + filmDisplayName(viewed.filmStock)
+            statusBoxArt.setVisibility(View.VISIBLE);
+            statusBoxArt.setInfo(filmInfoFor(viewed.filmStock));
+            progressTrack.setVisibility(View.VISIBLE);
+            statusTitle.setText(viewed.name);
+            statusDetail.setText("胶片：" + filmDisplayName(viewed.filmStock)
                     + " · 已拍 " + viewed.currentCount + "/" + viewed.size
                     + " · " + statusText(viewed.status));
+            final int shot = Math.max(0, viewed.currentCount);
+            final int left = Math.max(0, viewed.size - shot);
+            progressFill.setLayoutParams(
+                    new LinearLayout.LayoutParams(0, dp(4), shot));
+            progressRest.setLayoutParams(
+                    new LinearLayout.LayoutParams(0, dp(4), left));
         }
         final String activeFilm = active != null ? active.filmStock
                 : FilmRollStore.getActiveFilmPreset(this, fotuFallback());
-        filmButton.setText("胶片：" + filmDisplayName(activeFilm));
-        engineButton.setText("引擎："
-                + (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
-                ? "Fotufilm" : "SpektraLab"));
-        engineButton.setVisibility(
+        filmName.setText(filmDisplayName(activeFilm));
+        filmSub.setText((FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
+                ? "Fotufilm" : "SpektraLab") + " · 点按换片");
+        filmBoxArt.setInfo(filmInfoFor(activeFilm));
+        engineSwitch.setSelected(
+                FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM ? 1 : 0);
+        engineSwitch.setVisibility(
                 fotuStocks == null || fotuStocks.isEmpty() ? View.GONE : View.VISIBLE);
 
         final boolean shooting = active != null
@@ -294,6 +498,28 @@ public class FilmRollActivity extends Activity {
             return id;
         }
         return FilmPresets.byFilm(stock).displayName;
+    }
+
+    /** Box art for a film stock id, for either engine -- the same
+     *  lookup the camera page uses (list first, Fotufilm stock next,
+     *  engine-1 preset last). */
+    private FilmBoxArt.FilmInfo filmInfoFor(String stock) {
+        if (filmInfos != null) {
+            final FilmBoxArt.FilmInfo info = FilmBoxArt.find(filmInfos, stock);
+            if (info != null) return info;
+        }
+        if (stock != null && FotuFilm.isFotu(stock)) {
+            final String id = FotuFilm.idOf(stock);
+            if (fotuStocks != null) {
+                for (FotuFilm.Stock s : fotuStocks) {
+                    if (s.id.equals(id)) return FilmBoxArt.fromStock(s);
+                }
+            }
+            return new FilmBoxArt.FilmInfo(stock, "", id, id,
+                    FilmBoxArt.isoLine(id, false),
+                    FilmBoxArt.SCHEME_GENERIC);
+        }
+        return FilmBoxArt.fromPreset(FilmPresets.byFilm(stock));
     }
 
     /** The Fotufilm fallback: the catalog's first stock, or null when the

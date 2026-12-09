@@ -176,14 +176,22 @@ public class CameraActivity extends Activity {
     private Range<Integer> isoRange;
     private float maxZoom = 1f;
     private long minFrameDurationNs = 33_333_333L;
+    /** CONTROL_ZOOM_RATIO range (API 30+), null when the device does
+     *  not offer it. With it, ratios below 1x actually zoom out: the
+     *  HAL switches to the ultra-wide physical lens. Without it only
+     *  the crop-region path exists, which cannot go below 1x. */
+    private Range<Float> zoomRatioRange;
     /** Material You: zoom ratios on the one logical rear camera (Google
      *  Camera style). mainId is the CDD primary rear camera (lowest
      *  numeric rear id); zoomRatios are the physical lenses behind it
      *  as ratios to the main lens (e.g. {0.6, 1, 5}), with matching
      *  zoomLabels ("0.6×", "1×", "5×"). No camera switching any more:
-     *  the zoom is a SCALER_CROP_REGION on the logical camera and the
-     *  HAL switches physical lenses when the crop matches a lens's
-     *  field of view. zoomFactor is the ratio actually applied. */
+     *  the zoom is CONTROL_ZOOM_RATIO when the device offers it,
+     *  otherwise a SCALER_CROP_REGION on the logical camera. The
+     *  ratios come from every rear physical lens, not just the logical
+     *  camera's focal list -- several OEMs report a single focal for
+     *  the logical camera, which left build #37 with a lone "1×".
+     *  zoomFactor is the ratio actually applied. */
     private String mainId;
     private float[] zoomRatios = {1f};
     private String[] zoomLabels = {"1×"};
@@ -1127,9 +1135,10 @@ public class CameraActivity extends Activity {
     }
 
     /** Switch the zoom ratio (Google Camera style). The page never
-     *  changes camera: the ratio is a crop on the one logical rear
-     *  camera, and the HAL switches physical lenses when the crop
-     *  matches a lens's field of view. */
+     *  changes camera: the ratio goes to the one logical rear camera
+     *  as CONTROL_ZOOM_RATIO when offered (the HAL switches physical
+     *  lenses, including ultra-wide below 1x), otherwise as a centre
+     *  crop for ratios above 1x. */
     private void setZoomRatio(float ratio) {
         final float clamped = clampZoom(ratio);
         CameraSettings.setZoomRatio(this, clamped);
@@ -1138,8 +1147,9 @@ public class CameraActivity extends Activity {
         refreshPreview();
     }
 
-    /** Clamp a zoom ratio to the available lenses and the device's max
-     *  digital zoom. */
+    /** Clamp a zoom ratio to the available lenses and the device's
+     *  zoom limits (the CONTROL_ZOOM_RATIO range when offered,
+     *  otherwise the max digital zoom). */
     private float clampZoom(float ratio) {
         float min = 1f;
         float max = maxZoom;
@@ -1147,7 +1157,13 @@ public class CameraActivity extends Activity {
             min = zoomRatios[0];
             max = Math.max(zoomRatios[zoomRatios.length - 1], min);
         }
-        if (maxZoom > 1f) max = Math.min(max, maxZoom);
+        if (zoomRatioRange != null) {
+            min = Math.max(min, zoomRatioRange.getLower());
+            max = Math.min(max, zoomRatioRange.getUpper());
+        } else if (maxZoom > 1f) {
+            max = Math.min(max, maxZoom);
+        }
+        if (max < min) max = min;
         return Math.max(min, Math.min(max, ratio));
     }
 
@@ -1696,30 +1712,61 @@ public class CameraActivity extends Activity {
             }
             mainId = main != null ? main : firstId;
             if (mainId != null) {
-                final CameraCharacteristics c =
-                        manager.getCameraCharacteristics(mainId);
-                final float[] focals = c.get(
-                        CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-                final android.util.SizeF sensor = c.get(
-                        CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
-                if (focals != null && focals.length > 0 && sensor != null
-                        && sensor.getWidth() > 0 && sensor.getHeight() > 0) {
-                    final float crop = 43.27f / (float) Math.hypot(
-                            sensor.getWidth(), sensor.getHeight());
+                // Every rear physical lens contributes its 35 mm
+                // equivalent focal: the logical camera's own list first,
+                // then each of its physical cameras, then any other
+                // standalone rear camera. Several OEMs (Xiaomi included)
+                // report a single focal for the logical camera, so
+                // reading only that list left build #37 with a lone 1×.
+                final java.util.ArrayList<Float> equivs =
+                        new java.util.ArrayList<>();
+                final java.util.HashSet<String> seen =
+                        new java.util.HashSet<>();
+                collectEquivFocals(manager, mainId, equivs, seen);
+                if (android.os.Build.VERSION.SDK_INT
+                        >= android.os.Build.VERSION_CODES.P) {
+                    try {
+                        final CameraCharacteristics mainChars =
+                                manager.getCameraCharacteristics(mainId);
+                        final java.util.Set<String> physical =
+                                mainChars.getPhysicalCameraIds();
+                        if (physical != null) {
+                            for (String pid : physical) {
+                                collectEquivFocals(manager, pid, equivs, seen);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                for (String id : ids) {
+                    try {
+                        final CameraCharacteristics c =
+                                manager.getCameraCharacteristics(id);
+                        final Integer facing =
+                                c.get(CameraCharacteristics.LENS_FACING);
+                        if (facing == null
+                                || facing != CameraCharacteristics.LENS_FACING_BACK) {
+                            continue;
+                        }
+                        collectEquivFocals(manager, id, equivs, seen);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (!equivs.isEmpty()) {
                     // Reference (1x): the equivalent focal closest to 24 mm.
-                    float ref = focals[0];
+                    float ref = equivs.get(0);
                     float refDiff = Float.MAX_VALUE;
-                    for (float f : focals) {
-                        final float diff = Math.abs(f * crop - 24f);
+                    for (float e : equivs) {
+                        final float diff = Math.abs(e - 24f);
                         if (diff < refDiff) {
                             refDiff = diff;
-                            ref = f;
+                            ref = e;
                         }
                     }
                     final java.util.TreeSet<Float> ratios =
                             new java.util.TreeSet<>();
-                    for (float f : focals) {
-                        final float r = f / ref;
+                    for (float e : equivs) {
+                        final float r = e / ref;
                         if (r > 0.05f) ratios.add(r);
                     }
                     if (!ratios.isEmpty()) {
@@ -1749,6 +1796,31 @@ public class CameraActivity extends Activity {
         }
     }
 
+    /** Add one camera's 35 mm equivalent focal lengths to {@code out}.
+     *  Each camera is read in its own try and counted once ({@code seen}),
+     *  so a bad characteristic or a repeated id cannot hide the rest. */
+    private void collectEquivFocals(CameraManager manager, String cameraId,
+            java.util.ArrayList<Float> out, java.util.HashSet<String> seen) {
+        if (manager == null || cameraId == null || seen.contains(cameraId)) return;
+        seen.add(cameraId);
+        try {
+            final CameraCharacteristics c =
+                    manager.getCameraCharacteristics(cameraId);
+            final float[] focals = c.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            final android.util.SizeF sensor = c.get(
+                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (focals == null || focals.length == 0 || sensor == null
+                    || sensor.getWidth() <= 0 || sensor.getHeight() <= 0) return;
+            final float crop = 43.27f / (float) Math.hypot(
+                    sensor.getWidth(), sensor.getHeight());
+            for (float f : focals) {
+                if (f > 0f) out.add(f * crop);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Read the chosen camera's capability caps. Anything unknown stays
      *  null / false, and syncAllControls hides the control that
      *  needs it -- a phone that cannot do something never offers it. */
@@ -1763,6 +1835,7 @@ public class CameraActivity extends Activity {
         exposureRange = null;
         isoRange = null;
         maxZoom = 1f;
+        zoomRatioRange = null;
         if (manager == null || cameraId == null) return;
         try {
             final CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
@@ -1786,6 +1859,11 @@ public class CameraActivity extends Activity {
             isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
             final Float zoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
             if (zoom != null && zoom > 1f) maxZoom = zoom;
+            // API 30+: the zoom-ratio range for CONTROL_ZOOM_RATIO. The
+            // constant is inlined at compile time and get() returns null
+            // on devices that do not offer it, so this is safe on all
+            // API levels this app supports.
+            zoomRatioRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
         } catch (Throwable ignored) {
             // Caps stay null/false; the buttons hide themselves.
         }
@@ -1829,7 +1907,14 @@ public class CameraActivity extends Activity {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         final int af = continuousPictureAfMode();
         if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
-        if (zoomFactor > 1.01f && activeArray != null) {
+        if (zoomRatioRange != null) {
+            // API 30+: let the HAL do the zoom, including below 1x --
+            // it switches to the ultra-wide physical lens itself. A crop
+            // region can only zoom in, never out, so it is not set here.
+            final float z = Math.max(zoomRatioRange.getLower(),
+                    Math.min(zoomRatioRange.getUpper(), zoomFactor));
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z);
+        } else if (zoomFactor > 1.01f && activeArray != null) {
             b.set(CaptureRequest.SCALER_CROP_REGION, cropRect(zoomFactor));
         }
         final long shutterNs = CameraSettings.getShutterNs(this);

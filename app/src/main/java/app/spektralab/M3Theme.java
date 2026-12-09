@@ -153,6 +153,23 @@ public final class M3Theme {
         return loadBaseline(dark);
     }
 
+    /** Darkroom theme for the roll page: the dark baseline palette with
+     *  a safelight-red primary and a warm tungsten tertiary. Dynamic
+     *  colour is deliberately off here -- a darkroom keeps its own
+     *  light. */
+    public static M3Theme darkroom() {
+        return new M3Theme(
+                0xFFFF8A80, 0xFF5F1410, 0xFF7A2E28, 0xFFFFDAD6,
+                0xFFCCC2DC, 0xFF4A4458, 0xFFE8DEF8,
+                0xFFF2C57C, 0xFF5A3D1E, 0xFFFFE9C4,
+                0xFF141218, 0xFF141218, 0xFF3B383E,
+                0xFF0F0D13, 0xFF1D1B20, 0xFF211F26, 0xFF2B2930, 0xFF36343B,
+                0xFFE6E0E9, 0xFFCAC4D0, 0xFF938F99, 0xFF49454F,
+                0xFFF2B8B5, 0xFF8C1D18, 0xFFF9DEDC,
+                0xFF000000,
+                0xFFE6E0E9, 0xFF322F35, 0xFFFF8A80, true, false);
+    }
+
     /** Apply an alpha (0..1) to an ARGB colour, keeping its RGB. */
     public static int alpha(int color, float f) {
         final int a = Math.round(255f * Math.max(0f, Math.min(1f, f)));

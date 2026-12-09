@@ -70,8 +70,15 @@ public class M3ShutterView extends View {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        // Honour the spec: the deck gives this view weight 1, so it must
+        // actually fill the middle column. The old code always measured
+        // 72dp, which collapsed the whole deck to the left of the screen
+        // (build #37 screenshot: shutter off-centre, dead space right).
+        // The circle is drawn centred in the measured bounds, so a wider
+        // measure still puts it dead centre.
         final int size = (int) dp(SIZE_DP);
-        setMeasuredDimension(size, size);
+        setMeasuredDimension(resolveSize(size, widthMeasureSpec),
+                resolveSize(size, heightMeasureSpec));
     }
 
     @Override
