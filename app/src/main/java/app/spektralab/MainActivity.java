@@ -15236,6 +15236,27 @@ public class MainActivity extends Activity {
         return new int[]{0xC9 << 24 | rgb, 0x66 << 24 | rgb, 0x00 << 24 | rgb};
     }
 
+    /**
+     * Phase 1: open the camera page. The engine is ensured first, on a worker
+     * thread -- creating it builds the Vulkan device and uploads every LUT --
+     * and handed to FilmRenderService, so the camera page renders with the
+     * same engine the canvas uses instead of building a second device.
+     */
+    private void openCamera() {
+        new Thread(() -> {
+            final SpektraLabEngine engine;
+            try {
+                engine = ensureEngine();
+            } catch (Throwable t) {
+                runOnUiThread(() -> showInAppToast(
+                        "相机打不开：渲染引擎没起来（" + t.getMessage() + "）"));
+                return;
+            }
+            FilmRenderService.bind(engine, maxImportPixels(), IMPORT_LONG_EDGE);
+            runOnUiThread(() -> startActivity(new Intent(this, CameraActivity.class)));
+        }, "phase1-open-camera").start();
+    }
+
     /** Brand and export are painted over the photograph, not stacked above it. */
     private void addCanvasChrome(android.widget.FrameLayout stage) {
         LinearLayout top = new LinearLayout(this);
@@ -15341,6 +15362,16 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(-2, dp(32));
         shareLp.rightMargin = dp(6);
         top.addView(sharePill, shareLp);
+
+        // Phase 1: the camera entry. Same 26 dp glyph as the export button.
+        final android.widget.ImageView camera = new android.widget.ImageView(this);
+        camera.setImageResource(getResources().getIdentifier(
+                "ic_camera_white", "drawable", getPackageName()));
+        camera.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        camera.setOnClickListener(v -> openCamera());
+        LinearLayout.LayoutParams cameraLp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        cameraLp.rightMargin = dp(6);
+        top.addView(camera, cameraLp);
 
         // Material "file upload", for the same reason as the undo glyph: the
         // tray-and-arrow I drew by hand had a thin stroke and a lopsided arrow.

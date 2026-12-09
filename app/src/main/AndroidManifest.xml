@@ -11,6 +11,12 @@
          hands back only the files the current install wrote. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Phase 1: the camera page captures the original (DNG preferred, JPEG
+         fallback). Asked when the camera page opens; refused, the page says so
+         and goes back. The feature is not required: the app still installs on
+         a device without a camera, and the camera page reports that instead. -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <!-- One 8 ms tick per detent; without this the view haptics are a no-op
          on ROMs that keep "touch vibration" off. -->
     <uses-permission android:name="android.permission.VIBRATE"/>
@@ -60,5 +66,11 @@
                 <data android:mimeType="image/*"/>
             </intent-filter>
         </activity>
+        <!-- Phase 1: minimal camera capture. Launched internally only; same
+             configChanges / singleTop as MainActivity. -->
+        <activity android:name=".CameraActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:launchMode="singleTop"/>
     </application>
 </manifest>
