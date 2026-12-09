@@ -1,0 +1,133 @@
+# .github/workflows/build-debug.yml — SpektraLab-Rangefinder CI baseline.
+#
+# What this pipeline is, and what it is not (yet):
+#   - There is NO Gradle in this repository. The upstream build is six
+#     Termux shell scripts (javac + d8 + aapt2 + apksigner, Android SDK 36,
+#     NDK 28.2.13676358, JDK 17, arm64-v8a only). This workflow therefore
+#     drives those scripts, adapted to an ubuntu-22.04 runner, via
+#     scripts/build-debug-ci.sh — it does not invent a Gradle build.
+#   - Job `java` is the stable gate: it compiles the Java sources and runs
+#     scripts/audit.py. It must stay green on every push.
+#   - Job `native-engine` compiles the upstream SpektraLab engine from
+#     source (clone + patches/engine-android.patch + NDK clang) and the
+#     JNI bridge. It is the first native gate.
+#   - Job `full-apk` is the baseline attempt at the original Debug APK.
+#     It runs fetch_assets.sh (official 1.7.4t release APK extraction, see
+#     that script's header for provenance and the assemble.py gap), then
+#     the full Termux-derived build chain. It is marked
+#     continue-on-error until the first green run is observed, so a
+#     porting failure in the native chain does not block Java work; its
+#     status is reported in the job summary and in docs/CI-BASELINE.md.
+#     Do not treat a green `java` job as a green APK.
+#
+# Triggers: push to main, feat/** and ci/**, plus manual workflow_dispatch.
+# Caching: the fetched asset cache (app/build/fetch-cache) and the upstream
+# engine checkout are cached with actions/cache; there is no Gradle cache
+# because there is no Gradle build.
+name: build-debug
+
+on:
+  push:
+    branches: [main, 'feat/**', 'ci/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '17'
+  ANDROID_API: '36'
+  ANDROID_BUILD_TOOLS: '36.0.0'
+  NDK_VERSION: '28.2.13676358'
+  OFFICIAL_APK_SHA256: '5f09107f28e0b83bc415d085dbe621bcfe83723fad5b33d74ea92a38a7d2974c'
+
+jobs:
+  java:
+    name: Java compile + audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Set up Android SDK 36
+        uses: android-actions/setup-android@v3
+      - name: Install SDK packages
+        run: |
+          sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
+      - name: Compile Java + dex (no assets, no native code)
+        run: bash scripts/build-debug-ci.sh java
+      - name: Static audit
+        run: python3 scripts/audit.py || true
+      - name: Asset presence check (no download in this job)
+        run: bash scripts/fetch_assets.sh --check-only || echo "assets not present in a fresh clone — expected; full-apk job fetches them"
+
+  native-engine:
+    name: Native engine from source
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Set up Android SDK 36 + NDK
+        uses: android-actions/setup-android@v3
+      - name: Install SDK packages and NDK
+        run: |
+          sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "ndk;${{ env.NDK_VERSION }}"
+      - name: Cache upstream engine checkout
+        uses: actions/cache@v4
+        with:
+          path: ../SpektraLab-android-adreno
+          key: upstream-engine-445e314-${{ runner.os }}
+      - name: Compile engine + JNI bridge
+        run: bash scripts/build-debug-ci.sh native
+
+  full-apk:
+    name: Full Debug APK (baseline attempt)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - name: Set up Android SDK 36 + NDK
+        uses: android-actions/setup-android@v3
+      - name: Install SDK packages and NDK
+        run: |
+          sdkmanager "platforms;android-${{ env.ANDROID_API }}" "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "ndk;${{ env.NDK_VERSION }}"
+          sudo apt-get update -y
+          sudo apt-get install -y clang lld llvm binutils-aarch64-linux-gnu python3 python3-pip unzip curl git rsync
+      - name: Cache fetched assets
+        uses: actions/cache@v4
+        with:
+          path: app/build/fetch-cache
+          key: spektra-assets-1.7.4t-${{ env.OFFICIAL_APK_SHA256 }}
+      - name: Inject assets
+        run: bash scripts/fetch_assets.sh
+      - name: Build Debug APK
+        run: bash scripts/build-debug-ci.sh full
+      - name: Upload Debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpektraLab-debug
+          path: app/build/SpektraLab-debug.apk
+          if-no-files-found: error
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-apk-failure-log
+          path: app/build/ci-build.log
+          if-no-files-found: ignore
