@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
+import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -90,6 +92,17 @@ public class CameraActivity extends Activity {
     private Image pendingRawImage;
 
     private volatile boolean rendering = false;
+
+    /** True while manager.openCamera has been called and its callback has
+     *  not arrived yet. startCamera is reachable from four main-thread
+     *  entry points (onCreate, the permission result, onResume, and the
+     *  surface listener); without this flag the first tap opened the camera
+     *  twice -- once from the permission result, once from onResume -- and
+     *  the two opens fought over one device (CAMERA_ERROR (3),
+     *  createStreamLocked). The guard is checked and set on the main thread
+     *  only; the callbacks clear it from the camera handler thread, hence
+     *  volatile. */
+    private volatile boolean cameraOpening = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -196,6 +209,7 @@ public class CameraActivity extends Activity {
                 @Override
                 public void onSurfaceTextureSizeChanged(SurfaceTexture surface,
                                                         int width, int height) {
+                    configureTransform(width, height);
                 }
 
                 @Override
@@ -237,7 +251,7 @@ public class CameraActivity extends Activity {
     }
 
     private void startCamera() {
-        if (cameraDevice != null || !permissionGranted) return;
+        if (cameraDevice != null || cameraOpening || !permissionGranted) return;
         startCameraThread();
         try {
             final CameraManager manager =
@@ -283,10 +297,13 @@ public class CameraActivity extends Activity {
             captureReader = ImageReader.newInstance(
                     captureSize.getWidth(), captureSize.getHeight(), format, 2);
             captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
+            cameraOpening = true;
             manager.openCamera(cameraId, deviceCallback, cameraHandler);
         } catch (CameraAccessException e) {
+            cameraOpening = false;
             showErrorAndFinish("相机打不开：" + e.getMessage());
         } catch (Throwable t) {
+            cameraOpening = false;
             showErrorAndFinish("相机出错：" + t.getMessage());
         }
     }
@@ -335,18 +352,21 @@ public class CameraActivity extends Activity {
             new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    cameraOpening = false;
                     cameraDevice = camera;
                     createSession();
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
+                    cameraOpening = false;
                     closeCamera();
                     showErrorAndFinish("相机已断开。");
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
+                    cameraOpening = false;
                     closeCamera();
                     showErrorAndFinish("相机出错（" + error + "）。");
                 }
@@ -359,6 +379,8 @@ public class CameraActivity extends Activity {
             if (previewSize != null) {
                 texture.setDefaultBufferSize(
                         previewSize.getWidth(), previewSize.getHeight());
+                configureTransform(previewView.getWidth(),
+                        previewView.getHeight());
             }
             final Surface previewSurface = new Surface(texture);
             final List<Surface> targets = new ArrayList<>();
@@ -380,6 +402,37 @@ public class CameraActivity extends Activity {
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机打不开：" + e.getMessage());
         }
+    }
+
+    /** Keep the preview undistorted: the sensor buffer is landscape while
+     *  this view is portrait, and a bare TextureView stretches the buffer
+     *  to fill it. This is the standard Camera2 transform -- rotate and
+     *  centre-crop so the preview covers the view at the sensor's aspect
+     *  ratio instead of squashing it. Called once the preview size is known
+     *  and whenever the view size changes. */
+    private void configureTransform(int viewWidth, int viewHeight) {
+        if (previewView == null || previewSize == null
+                || viewWidth == 0 || viewHeight == 0) return;
+        final int rotation = getWindowManager().getDefaultDisplay().getRotation();
+        final Matrix matrix = new Matrix();
+        final RectF viewRect = new RectF(0, 0, viewWidth, viewHeight);
+        final RectF bufferRect = new RectF(0, 0,
+                previewSize.getHeight(), previewSize.getWidth());
+        final float centerX = viewRect.centerX();
+        final float centerY = viewRect.centerY();
+        if (Surface.ROTATION_90 == rotation || Surface.ROTATION_270 == rotation) {
+            bufferRect.offset(centerX - bufferRect.centerX(),
+                    centerY - bufferRect.centerY());
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
+            final float scale = Math.max(
+                    (float) viewHeight / previewSize.getHeight(),
+                    (float) viewWidth / previewSize.getWidth());
+            matrix.postScale(scale, scale, centerX, centerY);
+            matrix.postRotate(90 * (rotation - 2), centerX, centerY);
+        } else if (Surface.ROTATION_180 == rotation) {
+            matrix.postRotate(180, centerX, centerY);
+        }
+        previewView.setTransform(matrix);
     }
 
     private void startPreview(Surface previewSurface) {
@@ -411,6 +464,7 @@ public class CameraActivity extends Activity {
     }
 
     private void closeCamera() {
+        cameraOpening = false;
         if (captureSession != null) {
             try {
                 captureSession.close();
