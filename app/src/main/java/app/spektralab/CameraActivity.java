@@ -120,6 +120,11 @@ public class CameraActivity extends Activity {
     /** The viewfinder housing (well, 22dp radius) -- a field, not a
      *  local, so applySkin can re-tint it when the skin changes. */
     private FrameLayout finderHousing;
+    /** The flexible container the housing is centred in (weight 1): it
+     *  takes the leftover height between the top bar and the EV section,
+     *  so the housing -- sized to the preview aspect, not stretched --
+     *  sits centred instead of filling the whole middle with grey. */
+    private FrameLayout housingContainer;
     private TactilePillButton settingsButton;
     private TextView vfEnginePill;
     private TextView vfFilmPill;
@@ -344,6 +349,21 @@ public class CameraActivity extends Activity {
         mainCol.setPadding((int) dp(16), 0, (int) dp(16), (int) dp(18));
         root.addView(mainCol, new FrameLayout.LayoutParams(-1, -1));
 
+        // targetSdk 36 enforces edge-to-edge (Android 15+): the window
+        // draws behind the status and navigation bars, so the page must
+        // pad itself by the system insets. Without this the top bar sits
+        // UNDER the status bar -- its buttons overlap the clock/signal/
+        // battery icons and cannot be tapped at all (build #36 bug).
+        // The listener fires on attach and on every inset change; in the
+        // (non-edge-to-edge) case the system reports 0 and nothing moves.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            final int top = insets.getSystemWindowInsetTop();
+            final int bottom = insets.getSystemWindowInsetBottom();
+            mainCol.setPadding((int) dp(16), top, (int) dp(16),
+                    (int) dp(18) + bottom);
+            return insets;
+        });
+
         // --- top bar: flash pill | engine toggle | settings pill ---
         // (The system status bar is drawn by the OS above this bar; the
         // activity is not fullscreen, so nothing overlaps it. The bar
@@ -386,6 +406,16 @@ public class CameraActivity extends Activity {
                 (int) dp(52)));
 
         // --- viewfinder: housing (well, 22dp) + rounded screen (17dp) ---
+        // The housing is sized to the PREVIEW's aspect (layoutHousing),
+        // not stretched to fill the middle: a weight-1 housing on a tall
+        // phone is ~2x too tall and the preview letterboxes inside it
+        // with huge grey bands top and bottom (build #36 bug). The
+        // housing lives centred in a weight-1 container, so the leftover
+        // height is body-coloured space around the frame, not grey
+        // inside it.
+        housingContainer = new FrameLayout(this);
+        mainCol.addView(housingContainer, new LinearLayout.LayoutParams(
+                -1, 0, 1f));
         finderHousing = new FrameLayout(this);
         final GradientDrawable housingBg = new GradientDrawable();
         housingBg.setColor(skin.well);
@@ -394,6 +424,16 @@ public class CameraActivity extends Activity {
         finderHousing.setBackground(housingBg);
         finderHousing.setPadding((int) dp(5), (int) dp(5), (int) dp(5),
                 (int) dp(5));
+        // Initial height from the display width, default 4:3 preview;
+        // layoutHousing() refines it from the measured width and the
+        // real preview aspect once the camera opens.
+        final float housingW0 = getResources().getDisplayMetrics()
+                .widthPixels - dp(32);
+        final int initHousingH = (int) ((housingW0 - dp(10)) * 3f / 4f
+                + dp(10));
+        housingContainer.addView(finderHousing,
+                new FrameLayout.LayoutParams(-1, initHousingH,
+                        Gravity.CENTER));
         final FrameLayout screen = new FrameLayout(this);
         screen.setClipToOutline(true);
         screen.setOutlineProvider(new android.view.ViewOutlineProvider() {
@@ -455,7 +495,10 @@ public class CameraActivity extends Activity {
                 Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         lensLp.rightMargin = (int) dp(8);
         finderHousing.addView(lensStrip, lensLp);
-        mainCol.addView(finderHousing, new LinearLayout.LayoutParams(-1, 0, 1f));
+        // Default preview aspect until the camera opens and reports the
+        // real one (createSession calls layoutHousing then).
+        previewView.setAspectRatio(4, 3);
+        finderHousing.post(() -> layoutHousing());
 
         // --- status strip (thin, under the viewfinder) ---
         statusText = new TextView(this);
@@ -585,7 +628,33 @@ public class CameraActivity extends Activity {
 
         applySystemBars();
         applySkinLayout();
+        root.requestApplyInsets();
         setContentView(root);
+    }
+
+    /** Size the viewfinder housing to the preview's aspect, so the frame
+     *  hugs the preview with no empty bands inside it. The aspect is the
+     *  real preview size once the camera opens (4:3 default before
+     *  that). No-op until the housing has been measured. */
+    private void layoutHousing() {
+        if (finderHousing == null) return;
+        final int w = finderHousing.getWidth();
+        if (w <= 0) return;
+        final float pad = dp(5) * 2f;
+        float aw = 4f;
+        float ah = 3f;
+        if (previewSize != null && previewSize.getWidth() > 0
+                && previewSize.getHeight() > 0) {
+            aw = previewSize.getWidth();
+            ah = previewSize.getHeight();
+        }
+        final int h = (int) ((w - pad) * ah / aw + pad);
+        final FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) finderHousing.getLayoutParams();
+        if (lp.height != h) {
+            lp.height = h;
+            finderHousing.setLayoutParams(lp);
+        }
     }
 
     /** A small state pill on the viewfinder (prototype: dark pill, 10sp
@@ -606,8 +675,10 @@ public class CameraActivity extends Activity {
 
     /** Tint the system bars to the body colour so the OS status bar reads
      *  as the prototype's safe-status-bar row (same colour as the body,
-     *  light icons, no overlap with the top bar -- the activity is not
-     *  fullscreen, so the content already starts below the status bar). */
+     *  light icons). The bars are only TINTED here -- the actual
+     *  clearance comes from the insets listener in buildUi: targetSdk 36
+     *  enforces edge-to-edge, so without that padding the top bar would
+     *  sit under the status bar. */
     private void applySystemBars() {
         try {
             getWindow().setStatusBarColor(skin.body);
@@ -2192,6 +2263,9 @@ public class CameraActivity extends Activity {
                 // (no fullscreen stretch, no transform matrix).
                 previewView.setAspectRatio(
                         previewSize.getWidth(), previewSize.getHeight());
+                // Polish: the housing follows the real preview aspect,
+                // so the frame hugs the preview with no empty bands.
+                finderHousing.post(() -> layoutHousing());
             }
             previewSurface = new Surface(texture);
             final List<Surface> targets = new ArrayList<>();
