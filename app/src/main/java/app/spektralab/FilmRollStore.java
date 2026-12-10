@@ -527,7 +527,7 @@ public final class FilmRollStore {
      *  (latent originals). The finished photos already live in the
      *  album, so nothing the user can see is lost -- but the roll can
      *  no longer be re-developed. Callers hold LOCK. */
-    private static void dropRollLocked(Context ctx, FilmRoll roll) {
+    private static void dropRollLocked(Context ctx, FilmRoll roll) throws IOException {
         rolls.remove(roll);
         deleteDir(rollDir(ctx, roll.rollId));
         saveLocked(ctx);
