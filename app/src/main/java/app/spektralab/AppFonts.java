@@ -75,9 +75,13 @@ public final class AppFonts {
             final android.graphics.fonts.Font han =
                     new android.graphics.fonts.Font.Builder(
                             ctx.getAssets(), HAN_PATH).build();
-            return new Typeface.CustomFallbackBuilder(latin)
+            // CustomFallbackBuilder takes a FontFamily, not a Font:
+            // each side is wrapped in its own one-font family.
+            return new Typeface.CustomFallbackBuilder(
+                            new android.graphics.fonts.FontFamily.Builder(latin).build())
                     .setStyle(weight, italic)
-                    .addCustomFallback(han)
+                    .addCustomFallback(
+                            new android.graphics.fonts.FontFamily.Builder(han).build())
                     .build();
         } catch (Exception e) {
             return null;
