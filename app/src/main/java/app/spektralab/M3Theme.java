@@ -30,8 +30,12 @@ import android.content.res.Resources;
  * <p>Usage: {@code M3Theme theme = M3Theme.load(context);} then pass it to
  * every M3 view's {@code setTheme}. Re-load on configuration change (the
  * activity does this in {@code applySkinLayout}'s successor).
+ *
+ * <p>Phase 4: {@link TactileTheme} extends this class (the constructor is
+ * protected and the class is no longer final) so the tactile camera page
+ * can map its three skins onto these roles and add its own.
  */
-public final class M3Theme {
+public class M3Theme {
 
     // Colour roles (all ARGB ints).
     public final int primary;
@@ -76,7 +80,7 @@ public final class M3Theme {
     private static final String PREFS = "m3_theme";
     private static final String KEY_DYNAMIC = "dynamic_color";
 
-    private M3Theme(int primary, int onPrimary, int primaryContainer,
+    protected M3Theme(int primary, int onPrimary, int primaryContainer,
                     int onPrimaryContainer, int secondary,
                     int secondaryContainer, int onSecondaryContainer,
                     int tertiary, int tertiaryContainer,

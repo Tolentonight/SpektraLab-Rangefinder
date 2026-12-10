@@ -51,7 +51,6 @@ import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup.LayoutParams;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -103,27 +102,33 @@ public class CameraActivity extends Activity {
     }
 
     private AutoFitTextureView previewView;
-    private TextView statusText;
+    /** Transient capture states ("拍摄中…", "渲染中…", failures) as a
+     *  small dark pill overlaid at the bottom of the viewfinder. The
+     *  prototype has no status line under the viewfinder, so the idle
+     *  "取景中" text is gone; the roll states live in the preview
+     *  window now. */
+    private TextView statusPill;
 
-    /** Material You camera page. Top bar: flash pill | engine segmented
-     *  | settings pill. Viewfinder: housing + rounded screen + state
-     *  pills + level/grid overlay. EV: label + slider + value chip.
-     *  Zoom: segmented ratios below the EV row (Google Camera style).
-     *  Bottom deck: roll window | shutter | film chip. Sheets: settings
-     *  + film, both M3SheetView. */
-    private M3Theme theme;
-    private M3ShutterView shutterView;
-    private M3RollView rollView;
-    private M3FilmChip filmChip;
-    private M3SliderView evSlider;
+    /** Phase 4 tactile camera page. Top bar: flash slider | engine
+     *  switch | gear button. Viewfinder: housing + rounded screen +
+     *  one film badge + level/grid overlay + flash feedback. EV:
+     *  stylized label + value + tick dial. Zoom: 30dp segmented
+     *  ratios + a shutter-speed button that cycles the speeds.
+     *  Bottom deck: preview window | physical shutter | film window.
+     *  Sheets: settings + film drawer, both M3SheetView. */
+    private TactileTheme theme;
+    private TactileShutterView shutterView;
+    private TactilePreviewView previewWindow;
+    private TactileFilmWindowView filmWindow;
+    private EvDialView evDial;
     private TextView evReadout;
-    private TextView flashButton;
-    private M3SegmentedView engineSwitch;
+    private TactileFlashSliderView flashSlider;
+    private TactileEngineSwitchView engineSwitch;
     private M3SegmentedView zoomSwitch;
-    private TextView settingsButton;
+    private TactileGearButton settingsButton;
     private CameraOverlayView overlayView;
-    /** The viewfinder housing (Material card, 24dp radius) -- a field,
-     *  not a local, so applyTheme can re-tint it when the theme
+    /** The viewfinder housing (tactile card, 22dp radius) -- a field,
+     *  not a local, so applyTheme can re-tint it when the skin
      *  changes. */
     private FrameLayout finderHousing;
     /** The flexible container the housing is centred in (weight 1): it
@@ -131,9 +136,9 @@ public class CameraActivity extends Activity {
      *  so the housing -- sized to the preview aspect, not stretched --
      *  sits centred instead of filling the whole middle with grey. */
     private FrameLayout housingContainer;
-    private TextView vfEnginePill;
-    private TextView vfFilmPill;
-    private TextView vfBlindPill;
+    /** The viewfinder's single compact badge ("SPEKTRALAB · PORTRA
+     *  400", 10sp), top-left, per the prototype. */
+    private TextView vfBadge;
     private View flashView;
     private M3SheetView settingsSheet;
     private M3SheetView filmSheet;
@@ -146,7 +151,7 @@ public class CameraActivity extends Activity {
     private M3SwitchView levelSwitch;
     private M3SwitchView realisticSwitch;
     private M3SwitchView fastCaptureSwitch;
-    private M3SwitchView dynamicColorSwitch;
+    private M3SwitchView soundSwitch;
     private M3SegmentedView meteringSegmented;
     private LinearLayout wbChipRow;
     private LinearLayout shutterChipRow;
@@ -240,13 +245,21 @@ public class CameraActivity extends Activity {
     /** True when this shot's still is a DNG: only at 1x with RAW
      *  support. Set per shot in takePicture, read in doStillCapture. */
     private boolean captureStillRaw = true;
-    /** The shutter-speed pill next to the zoom control, and the
-     *  second-level shutter-speed strip it toggles. */
-    private TextView shutterPill;
-    private LinearLayout shutterStrip;
-    private android.widget.HorizontalScrollView shutterScroll;
-    /** The style-preset segmented control in the settings sheet. */
-    private M3SegmentedView styleSegmented;
+    /** The shutter-speed button next to the zoom strip: it cycles the
+     *  prototype's speeds (AUTO, 1/2000, 1/500, 1/125, 1/30, 1/8) on
+     *  tap. */
+    private TextView shutterSpeedButton;
+    /** The skin segmented control in the settings sheet. */
+    private M3SegmentedView skinSegmented;
+    /** The shutter-sound timbre segmented control in the settings
+     *  sheet. */
+    private M3SegmentedView timbreSegmented;
+    /** The mechanical shutter sounds (SoundPool, media stream): the
+     *  three CC0 files, loaded by name -- this build does not generate
+     *  R.java, so there is no R.raw to reference. A missing file (id
+     *  0) falls back to the synthesized click. */
+    private android.media.SoundPool soundPool;
+    private int[] shutterSoundIds;
     private CameraCharacteristics characteristics;
     private boolean captureRaw = false;
     private Size previewSize;
@@ -272,9 +285,10 @@ public class CameraActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Material You: the theme loads in buildUi, so every view is
-        // born in the right palette.
+        // Phase 4: the tactile theme loads in buildUi, so every view is
+        // born in the right skin.
         buildUi();
+        initSoundPool();
         // Phase 3: the level indicator's sensor, if the device has one.
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
@@ -297,10 +311,6 @@ public class CameraActivity extends Activity {
         // camera's caps before anything opens, so the control buttons are
         // correct from the first frame.
         resolveZoomLenses();
-        // The shutter-speed strip was built inside buildUi, before the
-        // caps existed, so it only ever showed "自动". Rebuild it now
-        // that exposureRange is known.
-        rebuildShutterStrip();
         syncAllControls();
         if (checkSelfPermission(Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED) {
@@ -332,6 +342,18 @@ public class CameraActivity extends Activity {
     }
 
     @Override
+    protected void onDestroy() {
+        if (soundPool != null) {
+            try {
+                soundPool.release();
+            } catch (Throwable ignored) {
+            }
+            soundPool = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
         if (requestCode != REQUEST_CAMERA_PERMISSION) return;
@@ -350,19 +372,20 @@ public class CameraActivity extends Activity {
 
     // ------------------------------------------------------------------ UI
 
-    /** Phase 3: the tactile camera page -- top bar, viewfinder, EV dial,
-     *  three-segment bottom deck. The old click-to-cycle rows are gone:
-     *  flash and engine are slide switches, exposure is a dial, the film
-     *  is a cartridge window, the shutter is a physical key. */
+    /** Phase 4: the tactile camera page -- top bar, viewfinder, EV dial,
+     *  zoom + shutter-speed row, three-segment bottom deck. All sizes
+     *  follow the user's HTML prototype (UIdesign_4_d2ki.html) at the
+     *  ~390dp portrait baseline: 14dp side margins, 36dp top bar, 22dp
+     *  viewfinder radius, 38dp EV row, 30dp zoom row, 68dp deck. */
     private void buildUi() {
-        theme = M3Theme.loadForCamera(this);
+        theme = TactileTheme.load(this);
         final FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(theme.surface);
         rootView = root;
 
         final LinearLayout mainCol = new LinearLayout(this);
         mainCol.setOrientation(LinearLayout.VERTICAL);
-        mainCol.setPadding(dp(16), 0, dp(16), dp(18));
+        mainCol.setPadding(dp(14), 0, dp(14), dp(18));
         root.addView(mainCol, new FrameLayout.LayoutParams(-1, -1));
 
         // Edge-to-edge (targetSdk 36): the window draws behind the
@@ -372,48 +395,44 @@ public class CameraActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             final int top = insets.getSystemWindowInsetTop();
             final int bottom = insets.getSystemWindowInsetBottom();
-            mainCol.setPadding(dp(16), top, dp(16), dp(18) + bottom);
+            mainCol.setPadding(dp(14), top, dp(14), dp(18) + bottom);
             return insets;
         });
 
-        // --- top bar: flash pill | engine segmented | settings pill ---
+        // --- top bar: flash slider | engine switch | gear button ---
         final LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         final LinearLayout.LayoutParams topLp =
-                new LinearLayout.LayoutParams(-1, dp(48));
-        topLp.bottomMargin = dp(12);
+                new LinearLayout.LayoutParams(-1, dp(36));
+        topLp.bottomMargin = dp(10);
         mainCol.addView(topBar, topLp);
 
-        flashButton = tonalPill(flashLabel());
-        flashButton.setOnClickListener(v -> {
-            v.performHapticFeedback(
-                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-            cycleFlash();
-        });
-        topBar.addView(flashButton,
-                new LinearLayout.LayoutParams(-2, dp(40)));
+        flashSlider = new TactileFlashSliderView(this);
+        flashSlider.setTheme(theme);
+        flashSlider.setState(CameraSettings.getFlash(this));
+        flashSlider.setOnFlashChangeListener(mode -> setFlash(mode));
+        topBar.addView(flashSlider,
+                new LinearLayout.LayoutParams(dp(78), dp(36)));
 
-        engineSwitch = new M3SegmentedView(this);
+        engineSwitch = new TactileEngineSwitchView(this);
         engineSwitch.setTheme(theme);
-        engineSwitch.setLabels(new String[]{"SpektraLab", "Fotufilm"});
-        engineSwitch.setOnSelectedListener(i -> setEngine(
-                i == 1 ? FilmRollStore.ENGINE_FOTUFILM
-                        : FilmRollStore.ENGINE_SPEKTRALAB));
+        engineSwitch.setOnEngineChangeListener(mode -> setEngine(mode));
         final LinearLayout.LayoutParams engLp =
-                new LinearLayout.LayoutParams(0, dp(40), 1f);
+                new LinearLayout.LayoutParams(0, dp(36), 1f);
         engLp.leftMargin = dp(8);
         engLp.rightMargin = dp(8);
         topBar.addView(engineSwitch, engLp);
 
-        settingsButton = tonalPill("设置");
+        settingsButton = new TactileGearButton(this);
+        settingsButton.setTheme(theme);
         settingsButton.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
             showSettingsSheet();
         });
         topBar.addView(settingsButton,
-                new LinearLayout.LayoutParams(-2, dp(40)));
+                new LinearLayout.LayoutParams(dp(36), dp(36)));
 
         // --- viewfinder: flexible container + housing sized to the
         // preview's displayed aspect (layoutHousing), centred ---
@@ -423,7 +442,7 @@ public class CameraActivity extends Activity {
         finderHousing = new FrameLayout(this);
         final GradientDrawable housingBg = new GradientDrawable();
         housingBg.setColor(theme.surfaceContainer);
-        housingBg.setCornerRadius(dp(24));
+        housingBg.setCornerRadius(dp(22));
         finderHousing.setBackground(housingBg);
         finderHousing.setPadding(dp(5), dp(5), dp(5), dp(5));
         final float housingW0 =
@@ -458,32 +477,29 @@ public class CameraActivity extends Activity {
         overlayView.setTheme(theme);
         screen.addView(overlayView, new FrameLayout.LayoutParams(-1, -1));
 
-        // State pills (top-left, stacked): engine, film, blind-shooting.
-        final LinearLayout pillCol = new LinearLayout(this);
-        pillCol.setOrientation(LinearLayout.VERTICAL);
-        final FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
-                -2, -2, Gravity.TOP | Gravity.LEFT);
-        pillLp.leftMargin = dp(10);
-        pillLp.topMargin = dp(10);
-        screen.addView(pillCol, pillLp);
-        vfEnginePill = pillText("SpektraLab",
-                M3Theme.alpha(theme.inverseSurface, 0.72f),
-                theme.inverseOnSurface);
-        pillCol.addView(vfEnginePill);
-        vfFilmPill = pillText(filmDisplayName(selectedFilm),
-                M3Theme.alpha(theme.inverseSurface, 0.72f),
-                theme.inverseOnSurface);
-        final LinearLayout.LayoutParams filmPillLp =
-                new LinearLayout.LayoutParams(-2, -2);
-        filmPillLp.topMargin = dp(4);
-        pillCol.addView(vfFilmPill, filmPillLp);
-        vfBlindPill = pillText("盲拍",
-                M3Theme.alpha(theme.primary, 0.9f), theme.onPrimary);
-        final LinearLayout.LayoutParams blindPillLp =
-                new LinearLayout.LayoutParams(-2, -2);
-        blindPillLp.topMargin = dp(4);
-        pillCol.addView(vfBlindPill, blindPillLp);
-        vfBlindPill.setVisibility(View.GONE);
+        // One compact badge (top-left): engine + film, 10sp, dark
+        // translucent pill, per the prototype. No "取景中" text anywhere
+        // on this page.
+        vfBadge = pillText("SPEKTRALAB",
+                0x9418181C, 0xFFF4F4F6);
+        vfBadge.setLetterSpacing(0.06f);
+        final FrameLayout.LayoutParams badgeLp =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT);
+        badgeLp.leftMargin = dp(12);
+        badgeLp.topMargin = dp(12);
+        screen.addView(vfBadge, badgeLp);
+
+        // Transient capture states ("拍摄中…", "渲染中…", failures) as
+        // a pill overlaid at the bottom of the viewfinder; hidden while
+        // idle (refreshRollUi hides it when not rendering).
+        statusPill = pillText("", 0x9418181C, 0xFFF4F4F6);
+        statusPill.setTextSize(11);
+        statusPill.setVisibility(View.GONE);
+        final FrameLayout.LayoutParams statusLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        statusLp.bottomMargin = dp(12);
+        screen.addView(statusPill, statusLp);
 
         // Flash feedback: a full-screen white flash on capture.
         flashView = new View(this);
@@ -493,122 +509,128 @@ public class CameraActivity extends Activity {
 
         finderHousing.post(() -> layoutHousing());
 
-        // --- status strip ---
-        statusText = new TextView(this);
-        statusText.setText("取景中");
-        statusText.setTextSize(13);
-        statusText.setTextColor(theme.onSurfaceVariant);
-        statusText.setGravity(Gravity.CENTER);
-        final LinearLayout.LayoutParams stLp =
-                new LinearLayout.LayoutParams(-1, -2);
-        stLp.topMargin = dp(8);
-        stLp.bottomMargin = dp(4);
-        mainCol.addView(statusText, stLp);
-
-        // --- EV row: label + slider + value chip ---
+        // --- EV row: stylized EV badge + tick dial (prototype) ---
         final LinearLayout evRow = new LinearLayout(this);
         evRow.setOrientation(LinearLayout.HORIZONTAL);
         evRow.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout.LayoutParams evRowLp =
+                new LinearLayout.LayoutParams(-1, dp(38));
+        evRowLp.topMargin = dp(10);
+        final LinearLayout evBadge = new LinearLayout(this);
+        evBadge.setOrientation(LinearLayout.HORIZONTAL);
+        evBadge.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout.LayoutParams evBadgeLp =
+                new LinearLayout.LayoutParams(dp(78), -2);
         final TextView evLabel = new TextView(this);
-        evLabel.setText("曝光补偿");
-        evLabel.setTextSize(13);
+        evLabel.setText("EV");
+        evLabel.setTextSize(19);
+        evLabel.setTypeface(android.graphics.Typeface.create(
+                android.graphics.Typeface.SERIF,
+                android.graphics.Typeface.BOLD_ITALIC));
         evLabel.setTextColor(theme.onSurface);
-        evRow.addView(evLabel, new LinearLayout.LayoutParams(-2, -2));
-        evSlider = new M3SliderView(this);
-        evSlider.setTheme(theme);
-        evSlider.setSteps(CameraSettings.EV_STEPS);
-        evSlider.setOnValueChangeListener(v -> setEv(v));
-        final LinearLayout.LayoutParams evSliderLp =
-                new LinearLayout.LayoutParams(0, dp(48), 1f);
-        evSliderLp.leftMargin = dp(8);
-        evSliderLp.rightMargin = dp(8);
-        evRow.addView(evSlider, evSliderLp);
-        evReadout = pillText(formatEv(CameraSettings.getEv(this)),
-                theme.surfaceContainerHighest, theme.onSurface);
-        evRow.addView(evReadout, new LinearLayout.LayoutParams(-2, -2));
-        mainCol.addView(evRow,
-                new LinearLayout.LayoutParams(-1, dp(48)));
+        evBadge.addView(evLabel);
+        evReadout = new TextView(this);
+        evReadout.setText(formatEvValue(CameraSettings.getEv(this)));
+        evReadout.setTextSize(12);
+        evReadout.setTypeface(null, android.graphics.Typeface.BOLD);
+        evReadout.setTextColor(theme.onSurfaceVariant);
+        evReadout.setFontFeatureSettings("tnum");
+        final LinearLayout.LayoutParams evReadoutLp =
+                new LinearLayout.LayoutParams(-2, -2);
+        evReadoutLp.leftMargin = dp(4);
+        evBadge.addView(evReadout, evReadoutLp);
+        evRow.addView(evBadge, evBadgeLp);
+        evDial = new EvDialView(this);
+        evDial.setTheme(theme);
+        evDial.setSteps(CameraSettings.EV_STEPS);
+        evDial.setOnValueChangeListener((i, v) -> setEv(v));
+        final LinearLayout.LayoutParams evDialLp =
+                new LinearLayout.LayoutParams(0, dp(36), 1f);
+        evDialLp.leftMargin = dp(10);
+        evRow.addView(evDial, evDialLp);
+        mainCol.addView(evRow, evRowLp);
 
-        // --- zoom row: compact focal ratios + shutter-speed pill
-        // (build #51 feedback: the full-width segmented was too big).
-        // The segmented is a centred 216dp capsule; the shutter pill
-        // opens a second-level strip with the shutter speeds. ---
+        // --- zoom row: 30dp segmented ratios + shutter-speed button
+        // (prototype: the strip takes the free width, the button sits
+        // on the same row at the same 30dp height; tapping it cycles
+        // the speeds instead of opening a second-level strip). ---
         final LinearLayout zoomRow = new LinearLayout(this);
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
-        zoomRow.setGravity(Gravity.CENTER);
+        zoomRow.setGravity(Gravity.CENTER_VERTICAL);
         zoomSwitch = new M3SegmentedView(this);
         zoomSwitch.setTheme(theme);
+        zoomSwitch.setTextSizeSp(11);
         zoomSwitch.setLabels(zoomLabels);
         zoomSwitch.setOnSelectedListener(i -> setZoomRatio(zoomRatios[i]));
         zoomRow.addView(zoomSwitch,
-                new LinearLayout.LayoutParams(dp(216), dp(36)));
-        shutterPill = tonalPill(shutterPillText());
-        shutterPill.setOnClickListener(v -> {
+                new LinearLayout.LayoutParams(0, dp(30), 1f));
+        shutterSpeedButton = new TextView(this);
+        shutterSpeedButton.setText(shutterSpeedText());
+        shutterSpeedButton.setTextSize(11);
+        shutterSpeedButton.setTypeface(null, android.graphics.Typeface.BOLD);
+        shutterSpeedButton.setGravity(Gravity.CENTER);
+        shutterSpeedButton.setPadding(dp(11), 0, dp(11), 0);
+        shutterSpeedButton.setFontFeatureSettings("tnum");
+        shutterSpeedButton.setTextColor(theme.onSurface);
+        final GradientDrawable speedBg = new GradientDrawable();
+        speedBg.setColor(theme.surfaceContainer);
+        speedBg.setCornerRadius(dp(10));
+        shutterSpeedButton.setBackground(speedBg);
+        shutterSpeedButton.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-            final boolean show = shutterScroll.getVisibility() != View.VISIBLE;
-            shutterScroll.setVisibility(show ? View.VISIBLE : View.GONE);
+            cycleShutterSpeed();
         });
-        final LinearLayout.LayoutParams shutterPillLp =
-                new LinearLayout.LayoutParams(-2, dp(36));
-        shutterPillLp.leftMargin = dp(8);
-        zoomRow.addView(shutterPill, shutterPillLp);
+        final LinearLayout.LayoutParams speedLp =
+                new LinearLayout.LayoutParams(-2, dp(30));
+        speedLp.leftMargin = dp(8);
+        zoomRow.addView(shutterSpeedButton, speedLp);
         final LinearLayout.LayoutParams zoomRowLp =
-                new LinearLayout.LayoutParams(-1, dp(36));
-        zoomRowLp.topMargin = dp(4);
-        zoomRowLp.bottomMargin = dp(4);
+                new LinearLayout.LayoutParams(-1, dp(30));
+        zoomRowLp.topMargin = dp(8);
         mainCol.addView(zoomRow, zoomRowLp);
 
-        // --- second-level shutter-speed strip (hidden by default) ---
-        shutterStrip = new LinearLayout(this);
-        shutterStrip.setOrientation(LinearLayout.HORIZONTAL);
-        shutterScroll = new android.widget.HorizontalScrollView(this);
-        shutterScroll.setHorizontalScrollBarEnabled(false);
-        shutterScroll.setVisibility(View.GONE);
-        shutterScroll.addView(shutterStrip,
-                new LinearLayout.LayoutParams(-2, dp(34)));
-        final LinearLayout.LayoutParams shutterScrollLp =
-                new LinearLayout.LayoutParams(-1, dp(34));
-        shutterScrollLp.bottomMargin = dp(8);
-        mainCol.addView(shutterScroll, shutterScrollLp);
-        rebuildShutterStrip();
-
-        // --- bottom deck: roll window | shutter | film chip ---
+        // --- bottom deck: preview window | shutter | film window ---
         deckView = new LinearLayout(this);
         deckView.setOrientation(LinearLayout.HORIZONTAL);
         deckView.setGravity(Gravity.CENTER_VERTICAL);
-        rollView = new M3RollView(this);
-        rollView.setTheme(theme);
-        rollView.setOnClickListener(v -> {
+        previewWindow = new TactilePreviewView(this);
+        previewWindow.setTheme(theme);
+        previewWindow.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
             onRollStatusClicked();
         });
-        deckView.addView(rollView,
-                new LinearLayout.LayoutParams(dp(74), dp(62)));
-        shutterView = new M3ShutterView(this);
+        deckView.addView(previewWindow,
+                new LinearLayout.LayoutParams(dp(62), dp(62)));
+        shutterView = new TactileShutterView(this);
         shutterView.setTheme(theme);
         shutterView.setOnShutterListener(this::takePicture);
         final LinearLayout.LayoutParams shutterLp =
-                new LinearLayout.LayoutParams(0, dp(72), 1f);
+                new LinearLayout.LayoutParams(0, dp(64), 1f);
         shutterLp.gravity = Gravity.CENTER;
+        shutterLp.leftMargin = dp(10);
+        shutterLp.rightMargin = dp(10);
         deckView.addView(shutterView, shutterLp);
-        filmChip = new M3FilmChip(this);
-        filmChip.setOnFilmChipListener(new M3FilmChip.OnFilmChipListener() {
-            @Override
-            public void onSwipeFilm(int direction) {
-                stepFilm(direction);
-            }
+        filmWindow = new TactileFilmWindowView(this);
+        filmWindow.setTheme(theme);
+        filmWindow.setOnFilmWindowListener(
+                new TactileFilmWindowView.OnFilmWindowListener() {
+                    @Override
+                    public void onSwipeFilm(int direction) {
+                        stepFilm(direction);
+                    }
 
-            @Override
-            public void onTapFilm() {
-                showFilmSheet();
-            }
-        });
-        deckView.addView(filmChip,
-                new LinearLayout.LayoutParams(dp(74), dp(62)));
+                    @Override
+                    public void onTapFilm() {
+                        showFilmSheet();
+                    }
+                });
+        deckView.addView(filmWindow,
+                new LinearLayout.LayoutParams(dp(86), dp(62)));
         final LinearLayout.LayoutParams deckLp =
-                new LinearLayout.LayoutParams(-1, dp(72));
+                new LinearLayout.LayoutParams(-1, dp(68));
+        deckLp.topMargin = dp(10);
         mainCol.addView(deckView, deckLp);
 
         // --- sheets (empty until first opened) ---
@@ -622,9 +644,9 @@ public class CameraActivity extends Activity {
         setContentView(root);
     }
 
-    /** A tonal pill button: surfaceContainer fill, 1dp outlineVariant
-     *  stroke, full capsule radius, onSurface text. Used for the flash
-     *  and settings buttons in the top bar. */
+    /** A tonal pill button: panel fill, full capsule radius, onSurface
+     *  text, no stroke (the tactile style does not use heavy outlines).
+     *  Used for the sheets' "完成" pill and "关闭相机". */
     private TextView tonalPill(String text) {
         final TextView pill = new TextView(this);
         pill.setText(text);
@@ -635,20 +657,8 @@ public class CameraActivity extends Activity {
         final GradientDrawable bg = new GradientDrawable();
         bg.setColor(theme.surfaceContainer);
         bg.setCornerRadius(dp(20));
-        bg.setStroke(dp(1), theme.outlineVariant);
         pill.setBackground(bg);
         return pill;
-    }
-
-    /** Re-tint a tonal pill from the current theme (applyTheme). */
-    private void tintPill(TextView pill) {
-        if (pill == null) return;
-        pill.setTextColor(theme.onSurface);
-        final GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.surfaceContainer);
-        bg.setCornerRadius(dp(20));
-        bg.setStroke(dp(1), theme.outlineVariant);
-        pill.setBackground(bg);
     }
 
     /** A small tonal chip for the settings-sheet option rows. */
@@ -662,7 +672,6 @@ public class CameraActivity extends Activity {
         final GradientDrawable bg = new GradientDrawable();
         bg.setColor(theme.surfaceContainer);
         bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), theme.outlineVariant);
         chip.setBackground(bg);
         return chip;
     }
@@ -681,7 +690,6 @@ public class CameraActivity extends Activity {
             chip.setTypeface(null, android.graphics.Typeface.NORMAL);
         }
         bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), theme.outlineVariant);
         chip.setBackground(bg);
     }
 
@@ -700,20 +708,15 @@ public class CameraActivity extends Activity {
         return title;
     }
 
-    /** The flash pill's label for the stored flash mode. */
-    private String flashLabel() {
-        switch (CameraSettings.getFlash(this)) {
-            case CameraSettings.FLASH_ON: return "闪光 · 开";
-            case CameraSettings.FLASH_AUTO: return "闪光 · 自动";
-            default: return "闪光 · 关";
-        }
-    }
-
     /** Size the viewfinder housing to the preview's DISPLAYED aspect, so
      *  the frame hugs the preview with no empty bands inside it. The
      *  aspect is the rotated (portrait 3:4) one once the camera opens
      *  (3:4 default before that). No-op until the housing has been
-     *  measured. */
+     *  measured. The prototype's fixed 3:3.55 is a demo ratio; the real
+     *  preview is a 4:3 hardware stream, so the housing follows the
+     *  preview -- cropping the frame to 3:3.55 would hide part of the
+     *  shot. The housing keeps the prototype's 22dp radius and 14dp
+     *  side margins. */
     private void layoutHousing() {
         if (finderHousing == null) return;
         final int w = finderHousing.getWidth();
@@ -746,21 +749,6 @@ public class CameraActivity extends Activity {
         return pill;
     }
 
-    /** Tint the system bars to the body colour so the OS status bar reads
-     *  as the prototype's safe-status-bar row (same colour as the body,
-     *  light icons). The bars are only TINTED here -- the actual
-     *  clearance comes from the insets listener in buildUi: targetSdk 36
-     *  enforces edge-to-edge, so without that padding the top bar would
-     *  sit under the status bar. */
-
-    /** Lay out the shutter for the current chassis (capsule: full-width
-     *  capsule 62dp; toy-dial: 68x68 disc) and size the deck. Called from
-     *  buildUi and from applySkin. */
-
-    /** A hardware-styled text button: rounded panel colour, groove border,
-     *  skin text. Used for the settings button and the settings-panel
-     *  chips. */
-
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
@@ -781,8 +769,16 @@ public class CameraActivity extends Activity {
         return FilmPresets.byFilm(stock).displayName;
     }
 
+    /** Transient capture states ("拍摄中…", "渲染中…", failures) as a
+     *  pill overlaid at the bottom of the viewfinder. The prototype has
+     *  no status line under the viewfinder, so the idle "取景中" text
+     *  is gone and the roll states live in the preview window; only
+     *  these transient states show, and refreshRollUi hides the pill
+     *  again once the page is idle. */
     private void setStatus(final String text) {
-        if (statusText != null) statusText.setText(text);
+        if (statusPill == null) return;
+        statusPill.setText(text);
+        statusPill.setVisibility(View.VISIBLE);
     }
 
     // ------------------------------------------------------------------ Phase 2: roll UI
@@ -802,27 +798,26 @@ public class CameraActivity extends Activity {
      *  silently pre-empt the size choice with a 36. With no roll in play
      *  the shutter is disabled and the status points at the roll page. */
     private void refreshRollUi() {
-        if (filmChip == null || rollView == null) return;
-        // The chip shows the film the next shot (or the next roll)
+        if (filmWindow == null || previewWindow == null) return;
+        // The transient capture pill hides once the page is idle again.
+        if (statusPill != null && !rendering) {
+            statusPill.setVisibility(View.GONE);
+        }
+        // The window shows the film the next shot (or the next roll)
         // starts on: the roll's film while shooting, the selected film
         // otherwise.
         final String film = realisticMode && currentRoll != null
                 ? currentRoll.filmStock : selectedFilm;
         final FilmBoxArt.FilmInfo info = filmInfoFor(film);
-        if (info != null) filmChip.setInfo(info);
-        rollView.setMode(realisticMode);
-        // Viewfinder pills: engine + film (top-left), blind mode
-        // (top-right, realistic only).
-        if (vfEnginePill != null) {
-            vfEnginePill.setText(FilmRollStore.getEngine(this)
-                    == FilmRollStore.ENGINE_FOTUFILM ? "FOTUFILM" : "SPEKTRALAB");
-        }
-        if (vfFilmPill != null) {
-            vfFilmPill.setText(info == null ? ""
-                    : info.name.toUpperCase(java.util.Locale.US));
-        }
-        if (vfBlindPill != null) {
-            vfBlindPill.setVisibility(realisticMode ? View.VISIBLE : View.GONE);
+        if (info != null) filmWindow.setInfo(info);
+        previewWindow.setMode(realisticMode);
+        // The viewfinder's single badge: engine + film, uppercase.
+        if (vfBadge != null) {
+            final String engine = FilmRollStore.getEngine(this)
+                    == FilmRollStore.ENGINE_FOTUFILM ? "FOTUFILM" : "SPEKTRALAB";
+            vfBadge.setText(engine + " · "
+                    + (info == null ? "" : info.name.toUpperCase(
+                            java.util.Locale.US)));
         }
         if (!realisticMode) {
             if (!rendering && shutterView != null) shutterView.setEnabled(true);
@@ -838,27 +833,21 @@ public class CameraActivity extends Activity {
             currentRoll = null;
         }
         if (currentRoll == null) {
-            rollView.setRollCount(0, 0);
-            rollView.setRollState("无卷");
+            previewWindow.setRollCount(0, 0);
+            previewWindow.setRollState("无卷");
             if (shutterView != null) shutterView.setEnabled(false);
-            if (!rendering) setStatus("没有胶卷，去胶卷页装一卷。");
             return;
         }
-        rollView.setRollCount(currentRoll.currentCount, currentRoll.size);
+        previewWindow.setRollCount(currentRoll.currentCount, currentRoll.size);
         if (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)) {
-            rollView.setRollState("盲拍胶卷");
+            previewWindow.setRollState("盲拍胶卷");
             if (!rendering && shutterView != null) shutterView.setEnabled(true);
-            if (!rendering) {
-                setStatus("已拍第 " + currentRoll.currentCount + "/" + currentRoll.size + " 张");
-            }
         } else if (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(currentRoll.status)) {
-            rollView.setRollState("待冲洗");
+            previewWindow.setRollState("待冲洗");
             if (shutterView != null) shutterView.setEnabled(false);
-            if (!rendering) setStatus("本卷已拍满，去胶卷页冲洗。");
         } else {
-            rollView.setRollState("冲洗中");
+            previewWindow.setRollState("冲洗中");
             if (shutterView != null) shutterView.setEnabled(false);
-            if (!rendering) setStatus("本卷正在冲洗，去胶卷页查看进度。");
         }
     }
 
@@ -887,14 +876,11 @@ public class CameraActivity extends Activity {
         startActivity(new Intent(this, FilmRollActivity.class));
     }
 
-    /** Load the last finished photo's thumbnail into the roll window, on a
-     *  worker thread. Skips when the Uri has not changed since the last
-     *  load; a stale load (a newer photo arrived first) never overwrites
-     *  the newer thumbnail. Also refreshes the shot-count badge. */
+    /** Load the last finished photo's thumbnail into the preview
+     *  window, on a worker thread. Skips when the Uri has not changed
+     *  since the last load; a stale load (a newer photo arrived first)
+     *  never overwrites the newer thumbnail. */
     private void loadLastThumbnail() {
-        if (rollView != null) {
-            rollView.setShotCount(CameraSettings.getShotCount(this));
-        }
         final String uri = CameraSettings.getLastFinishedUri(this);
         if (uri == null || uri.equals(lastThumbUri)) return;
         lastThumbUri = uri;
@@ -922,10 +908,10 @@ public class CameraActivity extends Activity {
             final Bitmap done = bitmap;
             final String doneUri = uri;
             runOnUiThread(() -> {
-                if (rollView == null || done == null) return;
+                if (previewWindow == null || done == null) return;
                 if (!doneUri.equals(CameraSettings.getLastFinishedUri(
                         CameraActivity.this))) return;
-                rollView.setThumbnail(done);
+                previewWindow.setThumbnail(done);
             });
         }, "phase3-thumb").start();
     }
@@ -997,7 +983,7 @@ public class CameraActivity extends Activity {
                 currentRoll = FilmRollStore.getActiveRoll(this);
             }
             final FilmBoxArt.FilmInfo info = filmInfoFor(selectedFilm);
-            if (info != null && filmChip != null) filmChip.setInfo(info);
+            if (info != null && filmWindow != null) filmWindow.setInfo(info);
             if (announce) {
                 Toast.makeText(getApplicationContext(),
                         "胶片：" + filmDisplayName(selectedFilm),
@@ -1059,24 +1045,25 @@ public class CameraActivity extends Activity {
      *  read "手动" and do nothing when tapped: hiding them would look
      *  like the row broke. */
     private void syncAllControls() {
-        if (flashButton == null || evSlider == null) return;
+        if (flashSlider == null || evDial == null) return;
         final boolean manual = CameraSettings.isManual(this);
-        // Flash pill: label + enabled (manual exposure disables it).
-        flashButton.setText(flashLabel());
-        flashButton.setEnabled(!manual && hasFlash);
-        flashButton.setAlpha((!manual && hasFlash) ? 1f : 0.45f);
-        // Engine toggle: hidden when the Fotufilm catalog is empty.
+        // Flash slider: state + enabled (manual exposure disables it).
+        flashSlider.setState(CameraSettings.getFlash(this));
+        flashSlider.setEnabled(!manual && hasFlash);
+        // Engine switch: hidden when the Fotufilm catalog is empty.
         final boolean hasFotu = fotuStocks != null && !fotuStocks.isEmpty();
         engineSwitch.setVisibility(hasFotu ? View.VISIBLE : View.GONE);
-        engineSwitch.setSelected(
+        engineSwitch.setEngine(
                 FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
-                        ? 1 : 0);
-        // EV slider: value + manual state.
+                        ? FilmRollStore.ENGINE_FOTUFILM
+                        : FilmRollStore.ENGINE_SPEKTRALAB);
+        // EV dial: steps within the device's range, value + manual state.
+        syncEvDialRange();
         final float ev = CameraSettings.getEv(this);
-        evSlider.setValue(ev);
-        evSlider.setEnabled(!manual);
+        evDial.setValue(ev);
+        evDial.setEnabled(!manual);
         if (evReadout != null) {
-            evReadout.setText(manual ? "手动曝光" : formatEv(ev));
+            evReadout.setText(manual ? "手动" : formatEvValue(ev));
         }
         // Zoom segmented: labels from the resolved lenses, selection from
         // the stored ratio.
@@ -1089,9 +1076,11 @@ public class CameraActivity extends Activity {
             }
             zoomSwitch.setSelected(at < 0 ? 0 : at);
         }
-        // Shutter pill + second-level strip: label and chip selection.
-        if (shutterPill != null) shutterPill.setText(shutterPillText());
-        syncChipRow(shutterStrip, CameraSettings.getShutterNs(this));
+        // Shutter-speed button: label from the stored speed.
+        if (shutterSpeedButton != null) {
+            shutterSpeedButton.setText(shutterSpeedText());
+            shutterSpeedButton.setAlpha(manualSensor ? 1f : 0.45f);
+        }
         // Overlay: grid + level.
         overlayView.setGridMode(CameraSettings.getGrid(this));
         overlayView.setLevelEnabled(CameraSettings.getLevel(this));
@@ -1100,21 +1089,37 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** "±0.0 EV" / "+0.3 EV" / "-0.6 EV". */
-    private static String formatEv(float ev) {
-        if (Math.abs(ev) < 0.01f) return "±0.0 EV";
-        return String.format(java.util.Locale.US, "%s%.1f EV",
-                ev > 0 ? "+" : "", ev);
+    /** The dial's steps, clipped to the device's EV range so it never
+     *  offers a value setEv would clamp away. No-op until the caps are
+     *  read (the full step list stays until then). */
+    private void syncEvDialRange() {
+        if (evDial == null) return;
+        if (evRange == null || evStep == null) {
+            evDial.setSteps(CameraSettings.EV_STEPS);
+            return;
+        }
+        final float step = evStep.floatValue();
+        final float lo = evRange.getLower() * step;
+        final float hi = evRange.getUpper() * step;
+        final java.util.ArrayList<Float> kept = new java.util.ArrayList<>();
+        for (float s : CameraSettings.EV_STEPS) {
+            if (s >= lo - 0.01f && s <= hi + 0.01f) kept.add(s);
+        }
+        if (kept.isEmpty()) {
+            evDial.setSteps(CameraSettings.EV_STEPS);
+            return;
+        }
+        final float[] steps = new float[kept.size()];
+        for (int i = 0; i < kept.size(); i++) steps[i] = kept.get(i);
+        evDial.setSteps(steps);
     }
 
-    /** Cycle the flash pill: 关 -> 自动 -> 开 -> 关. */
-    private void cycleFlash() {
-        final int current = CameraSettings.getFlash(this);
-        final int next = current == CameraSettings.FLASH_OFF
-                ? CameraSettings.FLASH_AUTO
-                : current == CameraSettings.FLASH_AUTO
-                        ? CameraSettings.FLASH_ON : CameraSettings.FLASH_OFF;
-        setFlash(next);
+    /** "±0.0" / "+0.3" / "-0.6": the EV badge's value, no "EV" suffix
+     *  (the badge already says EV). */
+    private static String formatEvValue(float ev) {
+        if (Math.abs(ev) < 0.01f) return "±0.0";
+        return String.format(java.util.Locale.US, "%s%.1f",
+                ev > 0 ? "+" : "", ev);
     }
 
     private void setEv(float ev) {
@@ -1127,7 +1132,7 @@ public class CameraActivity extends Activity {
         if (v < lo) v = lo;
         if (v > hi) v = hi;
         CameraSettings.setEv(this, v);
-        if (evReadout != null) evReadout.setText(formatEv(v));
+        if (evReadout != null) evReadout.setText(formatEvValue(v));
         refreshPreview();
     }
 
@@ -1180,25 +1185,38 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** "快门 · 自动" / "快门 · 1/125": the shutter pill's label. */
-    private String shutterPillText() {
-        return "快门 · "
-                + CameraSettings.shutterLabel(CameraSettings.getShutterNs(this));
+    /** "AUTO" / "1/125s": the shutter-speed button's label (the
+     *  prototype's text, with the 's' the settings chips omit). */
+    private String shutterSpeedText() {
+        final long ns = CameraSettings.getShutterNs(this);
+        if (ns == CameraSettings.SHUTTER_AUTO) return "AUTO";
+        final String label = CameraSettings.shutterLabel(ns);
+        return label.endsWith("s") ? label : label + "s";
     }
 
-    /** Build the second-level shutter-speed chips from the device caps
-     *  (same values and filtering as the settings sheet's shutter row).
-     *  Called once in buildUi; the selection syncs in syncAllControls. */
-    private void rebuildShutterStrip() {
-        if (shutterStrip == null) return;
-        shutterStrip.removeAllViews();
-        addChip(shutterStrip, "自动", CameraSettings.SHUTTER_AUTO,
-                v -> setShutterNs((Long) v));
-        if (exposureRange != null) {
-            for (long ns : CameraSettings.SHUTTER_OPTIONS_NS) {
-                if (!inRange(exposureRange, ns)) continue;
-                addChip(shutterStrip, CameraSettings.shutterLabel(ns), ns,
-                        v -> setShutterNs((Long) v));
+    /** Cycle the deck button through the prototype's speeds (AUTO,
+     *  1/2000, 1/500, 1/125, 1/30, 1/8), skipping any the device
+     *  cannot do. Tapping AUTO leaves manual exposure when ISO is
+     *  auto too, exactly like picking "自动" in the settings sheet. */
+    private void cycleShutterSpeed() {
+        if (!manualSensor || exposureRange == null) {
+            Toast.makeText(getApplicationContext(), "这台设备不支持手动快门。",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final long current = CameraSettings.getShutterNs(this);
+        int at = -1;
+        for (int i = 0; i < CameraSettings.SHUTTER_CYCLE_NS.length; i++) {
+            if (CameraSettings.SHUTTER_CYCLE_NS[i] == current) at = i;
+        }
+        for (int step = 1; step <= CameraSettings.SHUTTER_CYCLE_NS.length;
+                step++) {
+            final long next = CameraSettings.SHUTTER_CYCLE_NS[
+                    (at + step) % CameraSettings.SHUTTER_CYCLE_NS.length];
+            if (next == CameraSettings.SHUTTER_AUTO
+                    || inRange(exposureRange, next)) {
+                setShutterNs(next);
+                return;
             }
         }
     }
@@ -1304,45 +1322,40 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** Dynamic colour: follow the wallpaper palette when on, the
-     *  baseline Material 3 palette when off. Re-tints the page in
-     *  place. */
-    private void setDynamicColor(boolean on) {
-        M3Theme.setDynamicColorEnabled(this, on);
-        applyTheme();
-    }
-
-    /** Re-tint the page from the current theme (dynamic colour on/off,
-     *  or a system light/dark change). The sheets are hidden and
-     *  rebuilt on next open, so they never hold stale colours. */
+    /** Re-tint the page from the current skin. The sheets are hidden
+     *  and rebuilt on next open, so they never hold stale colours. */
     private void applyTheme() {
-        theme = M3Theme.loadForCamera(this);
+        theme = TactileTheme.load(this);
         if (rootView != null) rootView.setBackgroundColor(theme.surface);
         applySystemBars();
-        if (flashButton != null) tintPill(flashButton);
-        if (settingsButton != null) tintPill(settingsButton);
-        if (shutterPill != null) tintPill(shutterPill);
+        if (flashSlider != null) flashSlider.setTheme(theme);
+        if (engineSwitch != null) engineSwitch.setTheme(theme);
+        if (settingsButton != null) settingsButton.setTheme(theme);
         if (finderHousing != null) {
             final GradientDrawable housingBg = new GradientDrawable();
             housingBg.setColor(theme.surfaceContainer);
-            housingBg.setCornerRadius(dp(24));
+            housingBg.setCornerRadius(dp(22));
             finderHousing.setBackground(housingBg);
         }
-        if (statusText != null) statusText.setTextColor(theme.onSurfaceVariant);
-        if (evSlider != null) evSlider.setTheme(theme);
-        if (engineSwitch != null) engineSwitch.setTheme(theme);
+        if (evDial != null) evDial.setTheme(theme);
+        if (evReadout != null) evReadout.setTextColor(theme.onSurfaceVariant);
         if (zoomSwitch != null) zoomSwitch.setTheme(theme);
+        if (shutterSpeedButton != null) {
+            shutterSpeedButton.setTextColor(theme.onSurface);
+            final GradientDrawable speedBg = new GradientDrawable();
+            speedBg.setColor(theme.surfaceContainer);
+            speedBg.setCornerRadius(dp(10));
+            shutterSpeedButton.setBackground(speedBg);
+        }
         if (overlayView != null) overlayView.setTheme(theme);
-        if (rollView != null) rollView.setTheme(theme);
+        if (previewWindow != null) previewWindow.setTheme(theme);
         if (shutterView != null) shutterView.setTheme(theme);
+        if (filmWindow != null) filmWindow.setTheme(theme);
         if (settingsSheet != null && settingsSheet.isShowing()) {
             settingsSheet.hide();
             settingsBuilt = false;
         }
         if (filmSheet != null && filmSheet.isShowing()) filmSheet.hide();
-        // The shutter strip's chips are built with the theme at build
-        // time; rebuild them so they follow a style change.
-        rebuildShutterStrip();
         syncAllControls();
         refreshRollUi();
     }
@@ -1403,7 +1416,7 @@ public class CameraActivity extends Activity {
         title.setTextColor(theme.onSurface);
         titleCol.addView(title);
         final TextView sub = new TextView(this);
-        sub.setText("取景辅助 · 拟真胶卷 · 颜色");
+        sub.setText("取景辅助 · 拟真胶卷 · 皮肤 · 快门音效");
         sub.setTextSize(11);
         sub.setTextColor(theme.onSurfaceVariant);
         titleCol.addView(sub);
@@ -1416,7 +1429,7 @@ public class CameraActivity extends Activity {
         headerLp.bottomMargin = dp(12);
         content.addView(header, headerLp);
 
-        // Toggle rows: grid / level / realistic / fast capture / dynamic.
+        // Toggle rows: grid / level / realistic / fast capture.
         gridSwitch = new M3SwitchView(this);
         gridSwitch.setTheme(theme);
         gridSwitch.setOnCheckedChangeListener(on ->
@@ -1441,30 +1454,44 @@ public class CameraActivity extends Activity {
         fastCaptureSwitch.setOnCheckedChangeListener(this::setFastCapture);
         content.addView(settingRow("极速抓拍",
                 "跳过快门动画，抓拍更快。", fastCaptureSwitch));
-        dynamicColorSwitch = new M3SwitchView(this);
-        dynamicColorSwitch.setTheme(theme);
-        dynamicColorSwitch.setOnCheckedChangeListener(this::setDynamicColor);
-        content.addView(settingRow("动态取色",
-                "界面颜色跟随系统壁纸（Android 12+）", dynamicColorSwitch));
 
-        // Style presets: follow the system or a classic look (Leica /
-        // Fuji / Kodak). Picking one re-themes the camera page at once
-        // (applyTheme closes this sheet; the page behind is already in
-        // the new style).
-        content.addView(sectionTitle("外观风格"));
-        styleSegmented = new M3SegmentedView(this);
-        styleSegmented.setTheme(theme);
-        styleSegmented.setLabels(
-                new String[]{"跟随系统", "徕卡", "富士", "柯达"});
-        styleSegmented.setOnSelectedListener(i -> {
-            M3Theme.setStylePreset(this, i);
+        // Skins: Haze / Forest / Leica (the prototype's three). Picking
+        // one re-themes the camera page at once (applyTheme closes this
+        // sheet; the page behind is already in the new skin).
+        content.addView(sectionTitle("机身皮肤"));
+        skinSegmented = new M3SegmentedView(this);
+        skinSegmented.setTheme(theme);
+        skinSegmented.setLabels(TactileTheme.SKIN_LABELS);
+        skinSegmented.setOnSelectedListener(i -> {
+            TactileTheme.setSkin(this, TactileTheme.SKINS[i]);
             buzz(15);
             applyTheme();
         });
-        final LinearLayout.LayoutParams styleLp =
+        final LinearLayout.LayoutParams skinLp =
                 new LinearLayout.LayoutParams(-1, dp(40));
-        styleLp.bottomMargin = dp(4);
-        content.addView(styleSegmented, styleLp);
+        skinLp.bottomMargin = dp(4);
+        content.addView(skinSegmented, skinLp);
+
+        // Mechanical shutter sound: on/off + timbre. The three sounds
+        // are CC0 (see docs/SHUTTER_SOUNDS.md); picking a timbre plays
+        // it once as a preview.
+        content.addView(sectionTitle("快门音效"));
+        soundSwitch = new M3SwitchView(this);
+        soundSwitch.setTheme(theme);
+        soundSwitch.setOnCheckedChangeListener(on -> {
+            CameraSettings.setShutterSound(this, on);
+            syncSettingsSheet();
+        });
+        content.addView(settingRow("机械快门音效",
+                "按下快门时播放机械快门声（跟随媒体音量）", soundSwitch));
+        timbreSegmented = new M3SegmentedView(this);
+        timbreSegmented.setTheme(theme);
+        timbreSegmented.setLabels(CameraSettings.SHUTTER_TIMBRE_LABELS);
+        timbreSegmented.setOnSelectedListener(i -> setShutterTimbre(i));
+        final LinearLayout.LayoutParams timbreLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        timbreLp.bottomMargin = dp(4);
+        content.addView(timbreSegmented, timbreLp);
 
         // Pro controls: metering + WB + shutter + ISO.
         content.addView(sectionTitle("专业控制"));
@@ -1573,20 +1600,20 @@ public class CameraActivity extends Activity {
             fastCaptureSwitch.setChecked(
                     CameraSettings.getFastCapture(this), false);
         }
-        if (dynamicColorSwitch != null) {
-            dynamicColorSwitch.setChecked(
-                    M3Theme.getDynamicColorEnabled(this), false);
+        if (soundSwitch != null) {
+            soundSwitch.setChecked(
+                    CameraSettings.getShutterSound(this), false);
         }
-        if (styleSegmented != null) {
-            styleSegmented.setSelected(M3Theme.getStylePreset(this));
+        if (skinSegmented != null) {
+            skinSegmented.setSelected(TactileTheme.skinIndex(
+                    TactileTheme.getSkin(this)));
         }
-        // A classic preset pins its own palette, so the dynamic-colour
-        // switch does nothing until "跟随系统" is picked again.
-        final boolean autoStyle =
-                M3Theme.getStylePreset(this) == M3Theme.STYLE_AUTO;
-        if (dynamicColorSwitch != null) {
-            dynamicColorSwitch.setEnabled(autoStyle);
-            dynamicColorSwitch.setAlpha(autoStyle ? 1f : 0.45f);
+        final boolean soundOn = CameraSettings.getShutterSound(this);
+        if (timbreSegmented != null) {
+            timbreSegmented.setSelected(
+                    CameraSettings.getShutterTimbre(this));
+            timbreSegmented.setEnabled(soundOn);
+            timbreSegmented.setAlpha(soundOn ? 1f : 0.45f);
         }
         if (meteringSegmented != null) {
             meteringSegmented.setSelected(CameraSettings.getMetering(this));
@@ -1726,9 +1753,9 @@ public class CameraActivity extends Activity {
 
         filmInfos = filmInfosForEngine();
         final GridLayout grid = new GridLayout(this);
-        grid.setColumnCount(2);
+        grid.setColumnCount(3);
         grid.setUseDefaultMargins(false);
-        final int gap = dp(10);
+        final int gap = dp(8);
         for (final FilmBoxArt.FilmInfo info : filmInfos) {
             final boolean selected = info.stockId.equals(selectedFilm);
             final LinearLayout card = new LinearLayout(this);
@@ -1736,30 +1763,30 @@ public class CameraActivity extends Activity {
             final GradientDrawable cardBg = new GradientDrawable();
             cardBg.setColor(selected ? theme.primaryContainer
                     : theme.surfaceContainer);
-            cardBg.setCornerRadius(dp(16));
-            cardBg.setStroke(dp(1), selected ? theme.primary
+            cardBg.setCornerRadius(dp(10));
+            cardBg.setStroke(dp(selected ? 2 : 1), selected ? theme.accent
                     : theme.outlineVariant);
             card.setBackground(cardBg);
-            card.setPadding(dp(10), dp(10), dp(10), dp(10));
+            card.setPadding(dp(8), dp(8), dp(8), dp(8));
             final M3BoxArtView art = new M3BoxArtView(this);
             art.setInfo(info);
             final LinearLayout.LayoutParams artLp =
-                    new LinearLayout.LayoutParams(-1, dp(96));
+                    new LinearLayout.LayoutParams(-1, dp(72));
             card.addView(art, artLp);
             final TextView name = new TextView(this);
             name.setText(info.name);
-            name.setTextSize(13);
+            name.setTextSize(12);
             name.setTypeface(null, android.graphics.Typeface.BOLD);
             name.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurface);
             final LinearLayout.LayoutParams nameLp =
                     new LinearLayout.LayoutParams(-1, -2);
-            nameLp.topMargin = dp(8);
+            nameLp.topMargin = dp(6);
             card.addView(name, nameLp);
             final TextView iso = new TextView(this);
             iso.setText(info.iso == null ? "" : info.iso
                     + (selected ? " · 已装入" : ""));
-            iso.setTextSize(11);
+            iso.setTextSize(10);
             iso.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurfaceVariant);
             card.addView(iso);
@@ -2206,7 +2233,70 @@ public class CameraActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        playShutterSound();
+    }
+
+    /** Phase 4: load the three CC0 mechanical shutter sounds into a
+     *  SoundPool on the media stream (so they follow the media volume
+     *  and route to headphones/Bluetooth, like the synthesized click
+     *  below). The files live in res/raw/ and are resolved by name:
+     *  this build does not generate R.java, so there is no R.raw to
+     *  reference. A file that fails to resolve (id 0) falls back to
+     *  the synthesized click at play time. */
+    private void initSoundPool() {
+        try {
+            final android.media.AudioAttributes attrs =
+                    new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes
+                                    .CONTENT_TYPE_SONIFICATION)
+                            .build();
+            soundPool = new android.media.SoundPool.Builder()
+                    .setAudioAttributes(attrs)
+                    .setMaxStreams(2)
+                    .build();
+            shutterSoundIds =
+                    new int[CameraSettings.SHUTTER_TIMBRE_FILES.length];
+            for (int i = 0; i < CameraSettings.SHUTTER_TIMBRE_FILES.length;
+                    i++) {
+                final int resId = getResources().getIdentifier(
+                        CameraSettings.SHUTTER_TIMBRE_FILES[i], "raw",
+                        getPackageName());
+                shutterSoundIds[i] = resId == 0 ? 0
+                        : soundPool.load(this, resId, 1);
+            }
+        } catch (Throwable ignored) {
+            soundPool = null;
+            shutterSoundIds = null;
+        }
+    }
+
+    /** Play the selected mechanical shutter sound (or the synthesized
+     *  click when the sound is off in settings, the pool is down, or
+     *  the file failed to load). SoundPool is low-latency and can
+     *  overlap, so burst shots stay responsive. */
+    private void playShutterSound() {
+        if (!CameraSettings.getShutterSound(this)) return;
+        final int timbre = CameraSettings.getShutterTimbre(this);
+        if (soundPool != null && shutterSoundIds != null
+                && timbre >= 0 && timbre < shutterSoundIds.length
+                && shutterSoundIds[timbre] != 0) {
+            try {
+                soundPool.play(shutterSoundIds[timbre], 1f, 1f, 1, 0, 1f);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
         playClick();
+    }
+
+    /** Pick a shutter timbre from the settings sheet and play it once
+     *  as a preview. */
+    private void setShutterTimbre(int timbre) {
+        CameraSettings.setShutterTimbre(this, timbre);
+        buzz(15);
+        playShutterSound();
+        syncSettingsSheet();
     }
 
     /** A shutter click synthesized in code, played on the media stream.

@@ -1,0 +1,169 @@
+package app.spektralab;
+
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.text.TextPaint;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+
+/**
+ * Phase 4: the top bar's engine switch -- the prototype's two-way
+ * slider (max 196x36dp, 18dp radius, SpektraLab | Fotufilm) with a
+ * sliding active thumb. Tap either half to switch; the thumb glides
+ * (200 ms) and a switch vibrates once. Labels use the main text colour
+ * (the prototype's choice, even where the thumb is pale yellow on the
+ * Forest skin). No shadow layer: the thumb's shadow is a translucent
+ * rounded rect behind it.
+ */
+public class TactileEngineSwitchView extends View {
+
+    /** Fired only from user taps, never from {@link #setEngine}. */
+    public interface OnEngineChangeListener {
+        void onEngineChange(int engine);
+    }
+
+    private static final float MAX_WIDTH_DP = 196f;
+    private static final float HEIGHT_DP = 36f;
+    private static final float PAD_DP = 3f;
+    private static final float TEXT_SP = 11.5f;
+    private static final long ANIM_MS = 200L;
+
+    private TactileTheme theme;
+    private int engine = FilmRollStore.ENGINE_SPEKTRALAB;
+    private OnEngineChangeListener listener;
+
+    private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF tmpRect = new RectF();
+
+    /** The thumb's position: 0 = SpektraLab, 1 = Fotufilm. */
+    private float thumbOffset;
+    private ValueAnimator thumbAnimator;
+
+    public TactileEngineSwitchView(Context context) {
+        super(context);
+        theme = TactileTheme.load(context);
+        setClickable(true);
+        textPaint.setTextSize(sp(TEXT_SP));
+        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    public void setTheme(TactileTheme t) {
+        if (t == null) return;
+        theme = t;
+        invalidate();
+    }
+
+    /** Set without firing the listener. */
+    public void setEngine(int engine) {
+        this.engine = engine;
+        animateThumbTo(engine == FilmRollStore.ENGINE_FOTUFILM ? 1f : 0f);
+    }
+
+    public int getEngine() {
+        return engine;
+    }
+
+    public void setOnEngineChangeListener(OnEngineChangeListener l) {
+        listener = l;
+    }
+
+    @Override
+    public void setEnabled(boolean enabled) {
+        super.setEnabled(enabled);
+        setAlpha(enabled ? 1f : 0.38f);
+    }
+
+    private void animateThumbTo(float target) {
+        if (thumbAnimator != null) thumbAnimator.cancel();
+        thumbAnimator = ValueAnimator.ofFloat(thumbOffset, target);
+        thumbAnimator.setDuration(ANIM_MS);
+        thumbAnimator.addUpdateListener(a -> {
+            thumbOffset = (float) a.getAnimatedValue();
+            invalidate();
+        });
+        thumbAnimator.start();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final int maxW = (int) dp(MAX_WIDTH_DP);
+        final int w = resolveSize(maxW, widthMeasureSpec);
+        setMeasuredDimension(Math.min(w, maxW),
+                resolveSize((int) dp(HEIGHT_DP), heightMeasureSpec));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        final TactileTheme t = theme;
+        final float w = getWidth();
+        final float h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        final float radius = h / 2f;
+        // Track: panel fill, darker top edge, lighter bottom edge.
+        tmpRect.set(0, 0, w, h);
+        trackPaint.setColor(t.surfaceContainer);
+        canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
+        edgePaint.setColor(t.shadowDark);
+        edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
+        canvas.drawLine(dp(6), dp(1.5f), w - dp(6), dp(1.5f), edgePaint);
+        edgePaint.setColor(t.shadowLight);
+        canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
+                edgePaint);
+        // Thumb: a soft dark rounded rect behind it, then the active
+        // fill. Width is half the track minus the padding, per the
+        // prototype (calc(50% - 3px)).
+        final float thumbW = (w - dp(2 * PAD_DP)) / 2f;
+        final float thumbH = h - dp(2 * PAD_DP);
+        final float thumbLeft = dp(PAD_DP) + thumbOffset * thumbW;
+        final float thumbRadius = thumbH / 2f;
+        tmpRect.set(thumbLeft, dp(PAD_DP) + dp(1.5f),
+                thumbLeft + thumbW, dp(PAD_DP) + thumbH + dp(1.5f));
+        shadowPaint.setColor(t.shadowDark);
+        canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius, shadowPaint);
+        tmpRect.set(thumbLeft, dp(PAD_DP),
+                thumbLeft + thumbW, dp(PAD_DP) + thumbH);
+        thumbPaint.setColor(t.panelActive);
+        canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius, thumbPaint);
+        // Labels, centred on each half.
+        textPaint.setColor(t.onSurface);
+        final Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final float ty = h / 2f - (fm.ascent + fm.descent) / 2f;
+        canvas.drawText("SpektraLab", w / 4f, ty, textPaint);
+        canvas.drawText("Fotufilm", w * 3f / 4f, ty, textPaint);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (!isEnabled()) return false;
+        if (e.getActionMasked() != MotionEvent.ACTION_UP) {
+            return e.getActionMasked() == MotionEvent.ACTION_DOWN;
+        }
+        final int next = e.getX() < getWidth() / 2f
+                ? FilmRollStore.ENGINE_SPEKTRALAB
+                : FilmRollStore.ENGINE_FOTUFILM;
+        if (next != engine) {
+            engine = next;
+            animateThumbTo(next == FilmRollStore.ENGINE_FOTUFILM ? 1f : 0f);
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            if (listener != null) listener.onEngineChange(next);
+        }
+        return true;
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+
+    private float sp(float v) {
+        return v * getResources().getDisplayMetrics().scaledDensity;
+    }
+}

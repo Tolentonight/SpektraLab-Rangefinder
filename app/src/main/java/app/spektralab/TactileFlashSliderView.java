@@ -1,0 +1,242 @@
+package app.spektralab;
+
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+
+/**
+ * Phase 4: the top bar's flash switch -- the prototype's mechanical
+ * slider (78x36dp, 30dp knob, lightning bolt, off -> auto -> on).
+ *
+ * <p>Layout (prototype): the knob travels 0 / 21 / 42dp inside a 3dp
+ * inset track. Off: the knob is the chassis colour; auto: the knob is
+ * the skin's active colour; on: the knob is #F5B942 with a dark bolt.
+ * Tap cycles off -> auto -> on; dragging the knob snaps to the nearest
+ * detent on release. The knob animates (180 ms) and a state change
+ * vibrates once. No text, no shadow layer: the inset is a darker top
+ * edge and a lighter bottom edge, the knob's shadow is a translucent
+ * circle behind it.
+ */
+public class TactileFlashSliderView extends View {
+
+    /** Fired only from user taps/drags, never from {@link #setState}. */
+    public interface OnFlashChangeListener {
+        void onFlashChange(int flash);
+    }
+
+    private static final float WIDTH_DP = 78f;
+    private static final float HEIGHT_DP = 36f;
+    private static final float KNOB_DP = 30f;
+    private static final float PAD_DP = 3f;
+    private static final float TRAVEL_DP = WIDTH_DP - 2 * PAD_DP - KNOB_DP;
+    private static final float BOLT_DP = 15f;
+    private static final long ANIM_MS = 180L;
+
+    private TactileTheme theme;
+    private int flash = CameraSettings.FLASH_OFF;
+    private OnFlashChangeListener listener;
+
+    private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint knobPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint boltPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF tmpRect = new RectF();
+    private final Path boltPath = new Path();
+
+    /** The knob's current offset in px (0 .. travel). */
+    private float knobOffset;
+    private ValueAnimator knobAnimator;
+    private float downX;
+    private float downOffset;
+    private boolean dragging;
+
+    public TactileFlashSliderView(Context context) {
+        super(context);
+        theme = TactileTheme.load(context);
+        setClickable(true);
+        boltPaint.setStyle(Paint.Style.FILL);
+        // The prototype's lightning bolt (24x24 SVG path).
+        boltPath.moveTo(13, 2);
+        boltPath.lineTo(3, 14);
+        boltPath.lineTo(8, 14);
+        boltPath.lineTo(7, 22);
+        boltPath.lineTo(17, 10);
+        boltPath.lineTo(9, 10);
+        boltPath.lineTo(10, 2);
+        boltPath.close();
+    }
+
+    public void setTheme(TactileTheme t) {
+        if (t == null) return;
+        theme = t;
+        invalidate();
+    }
+
+    /** Set without firing the listener. */
+    public void setState(int flash) {
+        this.flash = flash;
+        animateKnobTo(detentOffset(flash));
+    }
+
+    public int getState() {
+        return flash;
+    }
+
+    public void setOnFlashChangeListener(OnFlashChangeListener l) {
+        listener = l;
+    }
+
+    @Override
+    public void setEnabled(boolean enabled) {
+        super.setEnabled(enabled);
+        setAlpha(enabled ? 1f : 0.38f);
+    }
+
+    private float detentOffset(int state) {
+        switch (state) {
+            case CameraSettings.FLASH_AUTO: return dp(TRAVEL_DP / 2f);
+            case CameraSettings.FLASH_ON: return dp(TRAVEL_DP);
+            default: return 0f;
+        }
+    }
+
+    private int stateForOffset(float offset) {
+        final float travel = dp(TRAVEL_DP);
+        if (offset < travel / 4f) return CameraSettings.FLASH_OFF;
+        if (offset < travel * 3f / 4f) return CameraSettings.FLASH_AUTO;
+        return CameraSettings.FLASH_ON;
+    }
+
+    private void animateKnobTo(float target) {
+        if (knobAnimator != null) knobAnimator.cancel();
+        knobAnimator = ValueAnimator.ofFloat(knobOffset, target);
+        knobAnimator.setDuration(ANIM_MS);
+        knobAnimator.addUpdateListener(a -> {
+            knobOffset = (float) a.getAnimatedValue();
+            invalidate();
+        });
+        knobAnimator.start();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        setMeasuredDimension(resolveSize((int) dp(WIDTH_DP), widthMeasureSpec),
+                resolveSize((int) dp(HEIGHT_DP), heightMeasureSpec));
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        final TactileTheme t = theme;
+        final float w = getWidth();
+        final float h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        final float radius = h / 2f;
+        // Track: panel fill with a darker top edge (inset) and a lighter
+        // bottom edge, per the prototype's inset shadow.
+        tmpRect.set(0, 0, w, h);
+        trackPaint.setColor(t.surfaceContainer);
+        canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
+        edgePaint.setColor(t.shadowDark);
+        edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
+        canvas.drawLine(dp(6), dp(1.5f), w - dp(6), dp(1.5f), edgePaint);
+        edgePaint.setColor(t.shadowLight);
+        canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
+                edgePaint);
+        // Knob: a soft dark circle behind it, then the knob itself.
+        final float knobR = dp(KNOB_DP) / 2f;
+        final float knobCx = dp(PAD_DP) + knobR + knobOffset;
+        final float knobCy = h / 2f;
+        shadowPaint.setColor(t.shadowDark);
+        canvas.drawCircle(knobCx, knobCy + dp(1.5f), knobR, shadowPaint);
+        switch (flash) {
+            case CameraSettings.FLASH_AUTO:
+                knobPaint.setColor(t.panelActive);
+                break;
+            case CameraSettings.FLASH_ON:
+                knobPaint.setColor(t.flashOn);
+                break;
+            default:
+                knobPaint.setColor(t.surface);
+                break;
+        }
+        canvas.drawCircle(knobCx, knobCy, knobR, knobPaint);
+        // Lightning bolt, centred on the knob.
+        if (flash == CameraSettings.FLASH_ON) {
+            boltPaint.setColor(0xFF1C1917);
+        } else {
+            boltPaint.setColor(t.onSurface);
+        }
+        final float scale = dp(BOLT_DP) / 24f;
+        canvas.save();
+        canvas.translate(knobCx - dp(BOLT_DP) / 2f,
+                knobCy - dp(BOLT_DP) / 2f);
+        canvas.scale(scale, scale);
+        canvas.drawPath(boltPath, boltPaint);
+        canvas.restore();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (!isEnabled()) return false;
+        final float x = e.getX();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = x;
+                downOffset = knobOffset;
+                dragging = false;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (Math.abs(x - downX) > dp(8)) dragging = true;
+                if (dragging) {
+                    final float travel = dp(TRAVEL_DP);
+                    knobOffset = Math.max(0f, Math.min(travel,
+                            downOffset + (x - downX)));
+                    invalidate();
+                }
+                return true;
+            case MotionEvent.ACTION_UP: {
+                if (!dragging) {
+                    // Tap: cycle off -> auto -> on.
+                    final int next = flash == CameraSettings.FLASH_OFF
+                            ? CameraSettings.FLASH_AUTO
+                            : flash == CameraSettings.FLASH_AUTO
+                                    ? CameraSettings.FLASH_ON
+                                    : CameraSettings.FLASH_OFF;
+                    flash = next;
+                    animateKnobTo(detentOffset(next));
+                    performHapticFeedback(
+                            HapticFeedbackConstants.VIRTUAL_KEY);
+                    if (listener != null) listener.onFlashChange(next);
+                } else {
+                    final int snapped = stateForOffset(knobOffset);
+                    if (snapped != flash) {
+                        flash = snapped;
+                        performHapticFeedback(
+                                HapticFeedbackConstants.VIRTUAL_KEY);
+                        if (listener != null) {
+                            listener.onFlashChange(snapped);
+                        }
+                    }
+                    animateKnobTo(detentOffset(snapped));
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                animateKnobTo(detentOffset(flash));
+                return true;
+            default:
+                return super.onTouchEvent(e);
+        }
+    }
+
+    private float dp(float v) {
+        return v * getResources().getDisplayMetrics().density;
+    }
+}

@@ -42,6 +42,8 @@ public class M3SegmentedView extends View {
     private String[] labels = new String[0];
     private int selected = -1;
     private OnSelectedListener listener;
+    /** Label size; 13sp default, the 30dp zoom strip uses 11sp. */
+    private float textSizeSp = TEXT_SP;
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -108,6 +110,14 @@ public class M3SegmentedView extends View {
 
     public void setOnSelectedListener(OnSelectedListener l) {
         listener = l;
+    }
+
+    /** The label size in sp (13 default). The tactile zoom strip sets
+     *  11sp so its three labels fit the 30dp row. */
+    public void setTextSizeSp(float sp) {
+        textSizeSp = sp;
+        textPaint.setTextSize(sp(sp));
+        invalidate();
     }
 
     @Override

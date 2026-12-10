@@ -49,6 +49,21 @@ public final class CameraSettings {
     private static final String KEY_LAST_FINISHED_URI = "last_finished_uri";
     /** Phase 3 (polish): finished shots, for the roll window's count badge. */
     private static final String KEY_SHOT_COUNT = "shot_count";
+    /** Phase 4: the mechanical shutter sound (on/off + timbre). */
+    private static final String KEY_SHUTTER_SOUND = "shutter_sound";
+    private static final String KEY_SHUTTER_TIMBRE = "shutter_timbre";
+
+    /** Shutter-sound timbres, in the settings sheet's order: 0 = 清脆
+     *  (roachpowder's click), 1 = 单反 (cabled_mess's film SLR), 2 =
+     *  旁轴 (FenrirFangs's 1/100 s). All CC0, see docs/SHUTTER_SOUNDS.md
+     *  for the sources. The file names are the res/raw/ names (no
+     *  extension); they are resolved by name at runtime because this
+     *  build does not generate R.java. */
+    public static final String[] SHUTTER_TIMBRE_LABELS = {"清脆", "单反", "旁轴"};
+    public static final String[] SHUTTER_TIMBRE_FILES = {
+            "shutter_click_roachpowder", "shutter_slr_cabled_mess",
+            "shutter_100th_fenrirfangs",
+    };
 
     /** Grid modes (CameraOverlayView mirrors these constants). */
     public static final int GRID_OFF = 0;
@@ -88,6 +103,16 @@ public final class CameraSettings {
             4_000_000L, 8_000_000L, 16_666_667L, 33_333_333L, 66_666_667L,
             125_000_000L, 250_000_000L, 500_000_000L, 1_000_000_000L,
             2_000_000_000L,
+    };
+
+    /** The shutter speeds the deck button cycles through, in the
+     *  prototype's order (AUTO, 1/2000, 1/500, 1/125, 1/30, 1/8).
+     *  CameraActivity filters these against the device's
+     *  SENSOR_INFO_EXPOSURE_TIME_RANGE, so a phone that cannot do
+     *  1/2000 never offers it. */
+    public static final long[] SHUTTER_CYCLE_NS = {
+            SHUTTER_AUTO, 500_000L, 2_000_000L, 8_000_000L,
+            33_333_333L, 125_000_000L,
     };
 
     /** ISO values the button cycles through. CameraActivity filters these
@@ -219,6 +244,24 @@ public final class CameraSettings {
 
     public static void setShotCount(Context context, int count) {
         prefs(context).edit().putInt(KEY_SHOT_COUNT, count).apply();
+    }
+
+    /** Phase 4: the mechanical shutter sound. On by default. */
+    public static boolean getShutterSound(Context context) {
+        return prefs(context).getBoolean(KEY_SHUTTER_SOUND, true);
+    }
+
+    public static void setShutterSound(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_SHUTTER_SOUND, on).apply();
+    }
+
+    /** Phase 4: the shutter-sound timbre (0 清脆, 1 单反, 2 旁轴). */
+    public static int getShutterTimbre(Context context) {
+        return prefs(context).getInt(KEY_SHUTTER_TIMBRE, 0);
+    }
+
+    public static void setShutterTimbre(Context context, int timbre) {
+        prefs(context).edit().putInt(KEY_SHUTTER_TIMBRE, timbre).apply();
     }
 
     /** Phase 3: the last finished photo's album Uri (string), or null. */
