@@ -5556,7 +5556,7 @@ public class CameraActivity extends Activity {
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机预览启动失败：" + e.getMessage());
             return false;
-        } catch (IllegalArgumentException | RuntimeException e) {
+        } catch (RuntimeException e) {
             android.util.Log.w("CameraActivity",
                     "startPreview failed: " + e);
             if (rendering) {
