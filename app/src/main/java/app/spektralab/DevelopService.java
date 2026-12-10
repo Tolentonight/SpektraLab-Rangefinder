@@ -142,9 +142,21 @@ public class DevelopService extends Service {
         totalCount = 0;
         try {
             FilmRollStore.init(this);
+            // The engine may still be warming up (MainActivity starts
+            // it at launch; creating the Vulkan device takes 1-2 s),
+            // or this process may have been restored without it at
+            // all -- either way, build it here instead of failing the
+            // roll and telling the user to go open the camera first.
+            // ensureBound is a no-op when an engine is already bound,
+            // and it runs on this worker thread, never the UI thread.
             if (!FilmRenderService.isBound()) {
-                fail("渲染引擎未就绪：请先打开一次相机，再回来冲洗。");
-                return;
+                updateNotification("正在准备渲染引擎…");
+                try {
+                    FilmRenderService.ensureBound(this);
+                } catch (Throwable t) {
+                    fail("渲染引擎没起来：" + t.getMessage());
+                    return;
+                }
             }
             final FilmRollStore.FilmRoll roll = FilmRollStore.getRoll(this, rollId);
             if (roll == null) {

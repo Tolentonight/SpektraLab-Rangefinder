@@ -9,7 +9,6 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup.LayoutParams;
-import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -445,56 +444,66 @@ public class FilmRollActivity extends Activity {
         }
         final String activeFilm =
                 FilmRollStore.getActiveFilmPreset(this, fotuFallback());
-        final GridLayout grid = new GridLayout(this);
-        grid.setColumnCount(2);
-        grid.setUseDefaultMargins(false);
-        final int gap = dp(10);
+        // A real vertical list: one row per film (thumb + name + ISO
+        // + a check on the loaded one). The first build used a
+        // two-column box-art grid here and the user rightly asked
+        // for a list instead -- a grid you have to scan, a list you
+        // can read top to bottom.
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
         for (final FilmBoxArt.FilmInfo info : filmInfos) {
             final boolean selected = info.stockId.equals(activeFilm);
-            final LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            final GradientDrawable cardBg = new GradientDrawable();
-            cardBg.setColor(selected ? theme.primaryContainer
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            final GradientDrawable rowBg = new GradientDrawable();
+            rowBg.setColor(selected ? theme.primaryContainer
                     : theme.surfaceContainer);
-            cardBg.setCornerRadius(dp(16));
-            cardBg.setStroke(dp(1), selected ? theme.primary
+            rowBg.setCornerRadius(dp(12));
+            rowBg.setStroke(dp(1), selected ? theme.primary
                     : theme.outlineVariant);
-            card.setBackground(cardBg);
-            card.setPadding(dp(10), dp(10), dp(10), dp(10));
+            row.setBackground(rowBg);
+            row.setPadding(dp(10), dp(10), dp(10), dp(10));
             final M3BoxArtView art = new M3BoxArtView(this);
             art.setInfo(info);
-            final LinearLayout.LayoutParams artLp =
-                    new LinearLayout.LayoutParams(-1, dp(96));
-            card.addView(art, artLp);
+            row.addView(art, new LinearLayout.LayoutParams(dp(48), dp(60)));
+            final LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            final LinearLayout.LayoutParams colLp =
+                    new LinearLayout.LayoutParams(0, -2, 1f);
+            colLp.setMargins(dp(12), 0, dp(8), 0);
             final TextView name = new TextView(this);
             name.setText(info.name);
-            name.setTextSize(13);
+            name.setTextSize(15);
             name.setTypeface(null, Typeface.BOLD);
             name.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurface);
-            final LinearLayout.LayoutParams nameLp =
-                    new LinearLayout.LayoutParams(-1, -2);
-            nameLp.topMargin = dp(8);
-            card.addView(name, nameLp);
+            col.addView(name, new LinearLayout.LayoutParams(-1, -2));
             final TextView iso = new TextView(this);
-            iso.setText(info.iso == null ? "" : info.iso
-                    + (selected ? " · 已装入" : ""));
-            iso.setTextSize(11);
+            iso.setText(info.iso == null ? "" : info.iso);
+            iso.setTextSize(12);
             iso.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurfaceVariant);
-            card.addView(iso);
-            card.setOnClickListener(v -> {
+            iso.setPadding(0, dp(2), 0, 0);
+            col.addView(iso, new LinearLayout.LayoutParams(-1, -2));
+            row.addView(col, colLp);
+            final TextView mark = new TextView(this);
+            mark.setText(selected ? "✓ 已装入" : "›");
+            mark.setTextSize(selected ? 13 : 18);
+            mark.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+            mark.setTextColor(selected ? theme.primary
+                    : theme.onSurfaceVariant);
+            row.addView(mark, new LinearLayout.LayoutParams(-2, -2));
+            row.setOnClickListener(v -> {
                 selectFilm(info.stockId);
                 filmSheet.hide();
             });
-            final GridLayout.LayoutParams cardLp =
-                    new GridLayout.LayoutParams();
-            cardLp.width = 0;
-            cardLp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-            cardLp.setMargins(gap / 2, gap / 2, gap / 2, gap / 2);
-            grid.addView(card, cardLp);
+            final LinearLayout.LayoutParams rowLp =
+                    new LinearLayout.LayoutParams(-1, -2);
+            rowLp.setMargins(0, dp(4), 0, dp(4));
+            list.addView(row, rowLp);
         }
-        content.addView(grid, new LinearLayout.LayoutParams(-1, -2));
+        content.addView(list, new LinearLayout.LayoutParams(-1, -2));
         filmSheet.setContent(scroll);
     }
 
@@ -598,7 +607,7 @@ public class FilmRollActivity extends Activity {
                 : FilmRollStore.getActiveFilmPreset(this, fotuFallback());
         filmName.setText(filmDisplayName(activeFilm));
         filmSub.setText((FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
-                ? "Fotufilm" : "SpektraLab") + " · 点按选片");
+                ? "Fotufilm" : "SpektraLab") + " · 点按打开胶片列表");
         filmBoxArt.setInfo(filmInfoFor(activeFilm));
         engineSwitch.setSelected(
                 FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM ? 1 : 0);

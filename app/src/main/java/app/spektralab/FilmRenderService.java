@@ -1,8 +1,10 @@
 package app.spektralab;
 
+import android.app.ActivityManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
@@ -15,6 +17,7 @@ import app.spektralab.engine.SpektraLabEngine;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -110,6 +113,190 @@ public final class FilmRenderService {
 
     public static boolean isBound() {
         return sharedEngine != null;
+    }
+
+    // ------------------------------------------------------------------ self-healing bind
+
+    /** Guards engine creation: at most one thread in this process ever
+     *  builds the engine. */
+    private static final Object ENSURE_LOCK = new Object();
+
+    /**
+     * Make sure the render engine exists and is bound, creating it when
+     * this process has none -- no MainActivity needed.
+     *
+     * <p>Why this exists: the binding is a static field, so it dies with
+     * the process. MainActivity normally creates the engine (openCamera,
+     * or the film-work warm-up at startup), but two paths run without
+     * it: the darkroom can be reached seconds after launch, while the
+     * warm-up is still building the Vulkan device; and after a process
+     * death Android restores the camera page directly, without ever
+     * running MainActivity's warm-up. Both used to fail with
+     * "渲染引擎未就绪", telling the user to go back and re-enter.
+     *
+     * <p>What it does: the same creation MainActivity.ensureEngine()
+     * performs, with its defaults (the hidden tester overrides -- the
+     * simulated storage limit, band cap, pixel cap -- are MainActivity's
+     * and are not read here; a re-created engine runs at the device's
+     * own limits). It only ever wraps the engine's public entries
+     * (setEnv, create, deviceProfile, maxFramePixels); it does not
+     * touch the engine, its profiles, or its JNI.
+     *
+     * <p>One engine per process, by construction: MainActivity's
+     * ensureEngine() binds the engine it creates to this service, so
+     * once any engine exists in this process this method sees it and
+     * returns without creating a second Vulkan device. Call only from
+     * a worker thread: creating the engine builds the Vulkan device
+     * and uploads every LUT, which takes 1-2 s and does disk I/O.
+     *
+     * @throws Exception when the engine cannot be created (the driver
+     *                   refused the Vulkan device, or the resources
+     *                   cannot be staged); the caller reports it.
+     */
+    public static void ensureBound(Context context) throws Exception {
+        if (sharedEngine != null) return;
+        synchronized (ENSURE_LOCK) {
+            if (sharedEngine != null) return;
+            SpektraLabEngine.setEnv("SPEKTRAFILM_STORAGE_LIMIT", "0");
+            SpektraLabEngine.setEnv("SPK_BAND_ROWS", "512");
+            SpektraLabEngine.setEnv("SPK_BAND_CAP", "0");
+            SpektraLabEngine.setEnv("SPK_SCRATCH_DIR",
+                    context.getCacheDir().getAbsolutePath());
+            SpektraLabEngine.setEnv("SPK_MAX_CANVAS_PIXELS", "0");
+            final String resourcesDir = stageResources(context);
+            final File vkLog = new File(context.getCacheDir(), "vk.log");
+            final SpektraLabEngine engine = SpektraLabEngine.create(
+                    resourcesDir, vkLog.getAbsolutePath());
+            if (engine == null) {
+                throw new IOException("渲染引擎创建失败：驱动拒绝了 Vulkan 设备。");
+            }
+            // The import cap: the same math as
+            // MainActivity.maxImportPixels(), without its debug
+            // overrides. maxFramePixels() answers 0 on purpose (the
+            // renderer bands), so there is no binding-range fallback;
+            // the memory cap is the device's own number.
+            long byBinding = Long.MAX_VALUE;
+            try {
+                final int byNative = engine.maxFramePixels();
+                if (byNative > 0) byBinding = byNative;
+            } catch (Throwable ignored) {
+            }
+            final long byMemory = DeviceProbe.maxPixelsByMemory(
+                    Math.max(availableMemoryBytes(context),
+                            (long) (totalMemoryBytes(context) * 0.45)));
+            long px = Math.min(byBinding, byMemory);
+            px = Math.min(Math.max(px, 1_000_000L), Integer.MAX_VALUE);
+            bind(engine, (int) px, IMPORT_LONG_EDGE);
+        }
+    }
+
+    /** Total physical RAM, from the ActivityManager. */
+    private static long totalMemoryBytes(Context context) {
+        try {
+            final ActivityManager am = (ActivityManager)
+                    context.getSystemService(Context.ACTIVITY_SERVICE);
+            final ActivityManager.MemoryInfo mi =
+                    new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi.totalMem;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** Currently free RAM; 0 when it cannot be read. */
+    private static long availableMemoryBytes(Context context) {
+        try {
+            final ActivityManager am = (ActivityManager)
+                    context.getSystemService(Context.ACTIVITY_SERVICE);
+            final ActivityManager.MemoryInfo mi =
+                    new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi.availMem;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /**
+     * Stage the engine's `resources` asset tree into filesDir/resources,
+     * versioned by versionCode -- mirrors MainActivity.getResourcesDir(),
+     * which is the canonical copy. The directory survives process death
+     * (it is app storage, not process state), so after a restore the
+     * marker usually already matches and this returns immediately; the
+     * copy only runs on a fresh install or a stale/corrupt tree.
+     */
+    private static String stageResources(Context context) throws IOException {
+        final File dir = new File(context.getFilesDir(), "resources");
+        final File marker = new File(dir, ".bundle");
+        final String want = bundleVersion(context);
+        if (marker.isFile() && want.equals(readSmallFile(marker))) {
+            return dir.getAbsolutePath();
+        }
+        synchronized (ENSURE_LOCK) {
+            if (marker.isFile() && want.equals(readSmallFile(marker))) {
+                return dir.getAbsolutePath();
+            }
+            deleteTree(dir);
+            copyAssetTree(context.getAssets(), "resources", dir);
+            try (java.io.FileWriter fw = new java.io.FileWriter(marker)) {
+                fw.write(want);
+            }
+        }
+        return dir.getAbsolutePath();
+    }
+
+    /** Recursively copy one asset subtree into a directory. */
+    private static void copyAssetTree(AssetManager assets, String assetPath,
+                                      File outDir) throws IOException {
+        final String[] children = assets.list(assetPath);
+        if (children == null || children.length == 0) {
+            // A leaf file (assets.list returns empty for files).
+            final File parent = outDir.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (InputStream in = assets.open(assetPath);
+                 OutputStream out = new FileOutputStream(outDir)) {
+                final byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            return;
+        }
+        if (!outDir.exists()) outDir.mkdirs();
+        for (String child : children) {
+            copyAssetTree(assets, assetPath + "/" + child,
+                    new File(outDir, child));
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            final File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteTree(k);
+            }
+        }
+        f.delete();
+    }
+
+    private static String readSmallFile(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            final byte[] buf = new byte[64];
+            final int n = in.read(buf);
+            return n <= 0 ? "" : new String(buf, 0, n, "UTF-8");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String bundleVersion(Context context) {
+        try {
+            return String.valueOf(context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0).versionCode);
+        } catch (Throwable ignored) {
+            return "0";
+        }
     }
 
     // ------------------------------------------------------------------ serial gate

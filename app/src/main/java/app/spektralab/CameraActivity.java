@@ -3039,6 +3039,13 @@ public class CameraActivity extends Activity {
         runOnUiThread(() -> setStatus("渲染中…"));
         new Thread(() -> {
             try {
+                // After a process death the camera page can be restored
+                // without MainActivity ever binding the engine; build it
+                // here instead of failing the shot with "未就绪".
+                if (!FilmRenderService.isBound()) {
+                    runOnUiThread(() -> setStatus("正在准备渲染引擎…"));
+                    FilmRenderService.ensureBound(CameraActivity.this);
+                }
                 final Uri finished = FilmRenderService.render(
                         CameraActivity.this, capture.getAbsolutePath(),
                         selectedFilm, selectedPaper);

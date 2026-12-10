@@ -35990,6 +35990,19 @@ public class MainActivity extends Activity {
             if (simMib == 0) startCanaryProbe();
             try { uploadCapabilities(); } catch (Throwable ignored) { }
             CrashTrail.markNow(this, "engine:ready");
+            // Phase 4: share the engine with the render service the
+            // moment it exists. FilmRenderService.ensureBound() creates
+            // an engine on its own when this process has none, and it
+            // must never build a second Vulkan device while this one
+            // is alive -- so the invariant is: an engine that exists
+            // in this process is always bound to the service. The
+            // openCamera/warm-up call sites already bind after this
+            // call; binding here too covers the editor paths that
+            // create the engine without opening the camera.
+            // maxImportPixels() calls ensureEngine() again, but the
+            // engine is non-null by now, so it returns immediately.
+            FilmRenderService.bind(engine, maxImportPixels(),
+                    IMPORT_LONG_EDGE);
         }
         return engine;
     }
