@@ -58,6 +58,7 @@ public class DarkroomActivity extends Activity {
     /** The develop progress bar and the scrolling stage text beside
      *  it: the countdown text used to live here as "剩余 M:SS". */
     private TextView stageText;
+    private TextView stageDesc;
     private TextView progressPct;
     private LinearLayout progressTrack;
     private View progressFill;
@@ -184,10 +185,12 @@ public class DarkroomActivity extends Activity {
         statusDetail.setPadding(0, dp(4), 0, 0);
         statusCard.addView(statusDetail,
                 new LinearLayout.LayoutParams(-1, -2));
-        // Develop progress: a scrolling stage line (marquee) with the
-        // percentage at its right, and a progress bar below it. The
-        // stage text rolls with time -- mixing, developing, stop,
-        // fix, wash, dry, then scan -- instead of a bare countdown.
+        // Develop progress: a fixed stage line with the percentage
+        // at its right, a fixed description line under it, and a
+        // progress bar below that. The stage text changes with time
+        // -- mixing, developing, stop, fix, wash, dry, then scan --
+        // instead of a bare countdown. No marquee: the stage line
+        // stays put and only its content changes.
         final LinearLayout stageRow = new LinearLayout(this);
         stageRow.setOrientation(LinearLayout.HORIZONTAL);
         stageRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -195,8 +198,6 @@ public class DarkroomActivity extends Activity {
         stageText.setTextSize(13);
         stageText.setTextColor(theme.onSurfaceVariant);
         stageText.setSingleLine(true);
-        stageText.setEllipsize(android.text.TextUtils.TruncateAt.MARQUEE);
-        stageText.setSelected(true);
         stageText.setPadding(0, dp(8), 0, 0);
         stageRow.addView(stageText,
                 new LinearLayout.LayoutParams(0, -2, 1f));
@@ -208,6 +209,15 @@ public class DarkroomActivity extends Activity {
         stageRow.addView(progressPct,
                 new LinearLayout.LayoutParams(-2, -2));
         statusCard.addView(stageRow,
+                new LinearLayout.LayoutParams(-1, -2));
+        stageDesc = new TextView(this);
+        stageDesc.setTextSize(12);
+        stageDesc.setTextColor(theme.onSurfaceVariant);
+        stageDesc.setSingleLine(true);
+        stageDesc.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        stageDesc.setPadding(0, dp(2), 0, 0);
+        stageDesc.setVisibility(View.GONE);
+        statusCard.addView(stageDesc,
                 new LinearLayout.LayoutParams(-1, -2));
         progressTrack = new LinearLayout(this);
         progressTrack.setOrientation(LinearLayout.HORIZONTAL);
@@ -362,7 +372,7 @@ public class DarkroomActivity extends Activity {
         if (active == null && viewed == null) {
             rollInfo.setText("没有进行中的胶卷");
             statusDetail.setText("去胶卷页装一卷开始拍。");
-            setProgress(0f, "");
+            setProgress(0f, "", "");
         } else if (viewed != null) {
             rollInfo.setText(rollHeader(viewed));
             statusDetail.setText("胶片：" + filmDisplayName(viewed.filmStock)
@@ -386,35 +396,39 @@ public class DarkroomActivity extends Activity {
                 final long total = Math.max(1, DevelopService.developTotalMs);
                 final long remaining = Math.max(0, DevelopService.developRemainingMs);
                 final float done = 1f - (float) remaining / (float) total;
-                setProgress(done, developStageText(done, remaining));
+                setProgress(done, developStageName(done, remaining),
+                        developStageDesc(done));
             } else if ("scanning".equals(DevelopService.phase)) {
                 final int total = Math.max(1, DevelopService.totalCount);
                 final int doneCount = Math.min(DevelopService.scannedCount, total);
                 final int showing = Math.min(doneCount + 1, total);
                 setProgress((float) doneCount / (float) total,
-                        "扫描中 · 正在扫描第 " + showing + "/" + total + " 张");
+                        "扫描中 · 正在扫描第 " + showing + "/" + total + " 张", "");
             } else if ("failed".equals(DevelopService.phase)) {
-                setProgress(0f, "冲洗失败：" + DevelopService.error);
+                setProgress(0f, "冲洗失败",
+                        DevelopService.error == null ? "" : DevelopService.error);
             } else {
-                setProgress(0f, "冲洗已中断，点“继续冲洗扫描”可恢复。");
+                setProgress(0f, "冲洗已中断", "点“继续冲洗扫描”可恢复。");
             }
         } else if (active != null && FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)) {
-            setProgress(0f, "本卷待冲洗，点“开始冲洗扫描”。"
+            setProgress(0f, "本卷待冲洗",
+                    "点“开始冲洗扫描”。"
                     + (fast ? "当前为 10x 快速模拟（约 1 分钟）。" : "当前为真实时间（约 10 分钟）。"));
         } else if (viewed != null && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
-            setProgress(1f, "已出片，点一张照片查看。原片已存入相册。");
+            setProgress(1f, "已出片", "点一张照片查看。原片已存入相册。");
         } else if (active == null && viewed == null) {
             // Already set above.
         } else {
-            setProgress(0f, "");
+            setProgress(0f, "", "");
         }
 
         rebuildGridIfChanged(viewed);
     }
 
-    /** Set the develop progress bar (0..1), the scrolling stage text
-     *  beside it, and the percentage. */
-    private void setProgress(float done, String stage) {
+    /** Set the develop progress bar (0..1), the fixed stage line
+     *  beside it, the fixed description line under it, and the
+     *  percentage. The description line hides itself when empty. */
+    private void setProgress(float done, String stage, String desc) {
         final float f = Math.max(0f, Math.min(1f, done));
         final int fillW = Math.round(f * 1000f);
         progressFill.setLayoutParams(
@@ -422,21 +436,38 @@ public class DarkroomActivity extends Activity {
         progressRest.setLayoutParams(
                 new LinearLayout.LayoutParams(0, dp(8), 1000 - fillW));
         stageText.setText(stage);
+        if (desc == null || desc.isEmpty()) {
+            stageDesc.setVisibility(View.GONE);
+        } else {
+            stageDesc.setText(desc);
+            stageDesc.setVisibility(View.VISIBLE);
+        }
         progressPct.setText(Math.round(f * 100f) + "%");
     }
 
-    /** The darkroom stage for how far through the develop countdown
-     *  this roll is, in real darkroom order: mix, develop, stop, fix,
-     *  wash, dry. The text rolls with time; in 10x fast mode the
-     *  stages fly by in seconds, which is the point of fast mode. */
-    private static String developStageText(float done, long remainingMs) {
+    /** The darkroom stage name for how far through the develop
+     *  countdown this roll is, in real darkroom order: mix, develop,
+     *  stop, fix, wash, dry. Short enough to sit on one fixed line
+     *  next to the percentage; the time rolls, the line does not. */
+    private static String developStageName(float done, long remainingMs) {
         final String left = " · 剩余 " + formatMs(remainingMs);
-        if (done < 0.08f) return "配药中 · 正在调配显影液与定影液" + left;
-        if (done < 0.45f) return "显影中 · 影像正在药液中慢慢浮现" + left;
-        if (done < 0.55f) return "停显中 · 停显液正在终止显影" + left;
-        if (done < 0.80f) return "定影中 · 正在把影像固定在底片上" + left;
-        if (done < 0.92f) return "水洗中 · 流水正在洗去残留药液" + left;
-        return "干燥中 · 底片正在阴凉处晾干" + left;
+        if (done < 0.08f) return "配药中" + left;
+        if (done < 0.45f) return "显影中" + left;
+        if (done < 0.55f) return "停显中" + left;
+        if (done < 0.80f) return "定影中" + left;
+        if (done < 0.92f) return "水洗中" + left;
+        return "干燥中" + left;
+    }
+
+    /** The one-line description for the current develop stage,
+     *  shown fixed under the stage line. */
+    private static String developStageDesc(float done) {
+        if (done < 0.08f) return "正在调配显影液与定影液";
+        if (done < 0.45f) return "影像正在药液中慢慢浮现";
+        if (done < 0.55f) return "停显液正在终止显影";
+        if (done < 0.80f) return "正在把影像固定在底片上";
+        if (done < 0.92f) return "流水正在洗去残留药液";
+        return "底片正在阴凉处晾干";
     }
 
     /** The roll's header line, derived from the roll itself -- the stored

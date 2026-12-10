@@ -70,14 +70,24 @@ public class TactileFlashSliderView extends View {
         // "shadow" was a fully opaque dark disc that read as a dirty
         // smudge peeking out from under the knob.
         shadowPaint.setAlpha(70);
-        // The prototype's lightning bolt (24x24 SVG path).
-        boltPath.moveTo(13, 2);
-        boltPath.lineTo(3, 14);
-        boltPath.lineTo(8, 14);
-        boltPath.lineTo(7, 22);
-        boltPath.lineTo(17, 10);
-        boltPath.lineTo(9, 10);
-        boltPath.lineTo(10, 2);
+        // The prototype's lightning bolt, as one smooth filled shape:
+        // the Material Symbols rounded bolt (24x24), translated to
+        // moveTo/lineTo/cubicTo. The old sharp zigzag polygon had a
+        // concave bite in the middle that aliased into a visible
+        // notch at 15dp and read as two shapes pieced together.
+        boltPath.moveTo(11, 21);
+        boltPath.lineTo(10, 21);
+        boltPath.lineTo(11, 14);
+        boltPath.lineTo(7.5f, 14);
+        boltPath.cubicTo(6.92f, 14, 6.93f, 13.68f, 7.12f, 13.34f);
+        boltPath.lineTo(7.19f, 13.22f);
+        boltPath.cubicTo(8.48f, 10.94f, 10.42f, 7.54f, 13, 3);
+        boltPath.lineTo(14, 3);
+        boltPath.lineTo(13, 10);
+        boltPath.lineTo(16.5f, 10);
+        boltPath.cubicTo(16.99f, 10, 17.06f, 10.33f, 16.97f, 10.51f);
+        boltPath.lineTo(16.9f, 10.66f);
+        boltPath.cubicTo(14.96f, 15.38f, 12.85f, 18.9f, 11, 21);
         boltPath.close();
     }
 
