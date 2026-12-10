@@ -32,7 +32,10 @@ public class TactileFlashSliderView extends View {
 
     private static final float WIDTH_DP = 78f;
     private static final float HEIGHT_DP = 36f;
-    private static final float KNOB_DP = 30f;
+    /** 26dp knob inside the 36dp track: 5dp of air above and below,
+     *  so the knob can never read as bulging out of the pill. The
+     *  30dp knob from the first build looked oversized on device. */
+    private static final float KNOB_DP = 26f;
     private static final float PAD_DP = 3f;
     private static final float TRAVEL_DP = WIDTH_DP - 2 * PAD_DP - KNOB_DP;
     private static final float BOLT_DP = 15f;
@@ -62,6 +65,11 @@ public class TactileFlashSliderView extends View {
         theme = TactileTheme.load(context);
         setClickable(true);
         boltPaint.setStyle(Paint.Style.FILL);
+        // The knob's shadow is a soft translucent disc, not a solid
+        // one: the first build never set an alpha here, so the
+        // "shadow" was a fully opaque dark disc that read as a dirty
+        // smudge peeking out from under the knob.
+        shadowPaint.setAlpha(70);
         // The prototype's lightning bolt (24x24 SVG path).
         boltPath.moveTo(13, 2);
         boltPath.lineTo(3, 14);
@@ -137,6 +145,10 @@ public class TactileFlashSliderView extends View {
         final float w = getWidth();
         final float h = getHeight();
         if (w <= 0 || h <= 0) return;
+        // Hard clip: nothing in this view may draw outside its own
+        // bounds, whatever the knob animation or shadow does.
+        canvas.save();
+        canvas.clipRect(0, 0, w, h);
         final float radius = h / 2f;
         // Track: panel fill with a darker top edge (inset) and a lighter
         // bottom edge, per the prototype's inset shadow.
@@ -149,12 +161,18 @@ public class TactileFlashSliderView extends View {
         edgePaint.setColor(t.shadowLight);
         canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
                 edgePaint);
-        // Knob: a soft dark circle behind it, then the knob itself.
+        // Knob: a soft dark circle behind it, then the knob itself,
+        // then a thin ring so the knob's edge stays crisp against
+        // the track (in the off state the knob is the chassis colour
+        // and otherwise merges with the background outside the pill).
         final float knobR = dp(KNOB_DP) / 2f;
         final float knobCx = dp(PAD_DP) + knobR + knobOffset;
         final float knobCy = h / 2f;
         shadowPaint.setColor(t.shadowDark);
-        canvas.drawCircle(knobCx, knobCy + dp(1.5f), knobR, shadowPaint);
+        // setColor resets the alpha to the color's own (opaque),
+        // so the translucency has to be set after it, every draw.
+        shadowPaint.setAlpha(70);
+        canvas.drawCircle(knobCx, knobCy + dp(1f), knobR, shadowPaint);
         switch (flash) {
             case CameraSettings.FLASH_AUTO:
                 knobPaint.setColor(t.panelActive);
@@ -167,6 +185,13 @@ public class TactileFlashSliderView extends View {
                 break;
         }
         canvas.drawCircle(knobCx, knobCy, knobR, knobPaint);
+        edgePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setStrokeWidth(Math.max(1f, dp(1)));
+        edgePaint.setColor(t.onSurface);
+        edgePaint.setAlpha(90);
+        canvas.drawCircle(knobCx, knobCy, knobR - dp(0.5f), edgePaint);
+        edgePaint.setAlpha(255);
+        edgePaint.setStyle(Paint.Style.FILL);
         // Lightning bolt, centred on the knob.
         if (flash == CameraSettings.FLASH_ON) {
             boltPaint.setColor(0xFF1C1917);
@@ -179,6 +204,7 @@ public class TactileFlashSliderView extends View {
                 knobCy - dp(BOLT_DP) / 2f);
         canvas.scale(scale, scale);
         canvas.drawPath(boltPath, boltPaint);
+        canvas.restore();
         canvas.restore();
     }
 

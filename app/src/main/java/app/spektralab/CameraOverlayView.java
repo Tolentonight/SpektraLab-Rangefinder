@@ -3,6 +3,8 @@ package app.spektralab;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
 import android.util.AttributeSet;
 import android.view.View;
 
@@ -14,6 +16,10 @@ import android.view.View;
  * vanished at night); the level line and centre dot are the
  * theme primary; the angle badge is an inverseSurface pill with
  * inverseOnSurface text.
+ *
+ * <p>Phase 4: a rangefinder-style edge gradient shadow (vignette)
+ * darkens the viewfinder's edges over the live preview, drawn first
+ * so the grid and level stay crisp on top of it.
  *
  * <p>Transparent, drawn over the live preview. Two optional aids, both
  * toggled from the camera settings sheet:
@@ -45,6 +51,12 @@ public class CameraOverlayView extends View {
     private float rollDeg = 0f;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** Rangefinder vignette, rebuilt only when the size changes. */
+    private final Paint vignettePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private RadialGradient vignetteShader;
+    private int vignetteW;
+    private int vignetteH;
 
     public CameraOverlayView(Context context) {
         super(context);
@@ -93,12 +105,38 @@ public class CameraOverlayView extends View {
         return v * getResources().getDisplayMetrics().density;
     }
 
+    /** Rangefinder edge shadow: clear in the middle, darkening
+     *  towards the edges, corners darkest. Radius 0.68x the long
+     *  side, so the middle of each edge already picks up ~10%
+     *  black and the corners ~20% -- a visible gradient all
+     *  around the frame, not just in the corners. */
+    private void ensureVignette(int w, int h) {
+        if (vignetteShader != null && vignetteW == w
+                && vignetteH == h) {
+            return;
+        }
+        vignetteW = w;
+        vignetteH = h;
+        final float cx = w / 2f;
+        final float cy = h / 2f;
+        final float r = Math.max(w, h) * 0.68f;
+        vignetteShader = new RadialGradient(cx, cy, r,
+                new int[]{0x00000000, 0x00000000, 0x40000000},
+                new float[]{0f, 0.55f, 1f},
+                Shader.TileMode.CLAMP);
+        vignettePaint.setShader(vignetteShader);
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         final int w = getWidth();
         final int h = getHeight();
         if (w <= 0 || h <= 0) return;
+
+        // --- rangefinder edge shadow, under everything else ---
+        ensureVignette(w, h);
+        canvas.drawRect(0, 0, w, h, vignettePaint);
 
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1));

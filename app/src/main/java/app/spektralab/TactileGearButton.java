@@ -8,31 +8,39 @@ import android.view.MotionEvent;
 import android.view.View;
 
 /**
- * Phase 4: the top bar's settings button -- a 36dp tactile square
- * (12dp radius, panel fill) with a drawn gear icon, no text. Pressing
- * sinks it 2.5dp (the prototype's .mech press). The gear is drawn
- * from primitives: an outer ring, eight teeth, and a centre ring.
+ * Phase 4: the top bar's settings button -- a 36dp tactile rounded
+ * rectangle (12dp radius, panel fill) with a drawn gear icon, no text.
+ * Pressing sinks it 2.5dp (the prototype's .mech press). The gear is
+ * a solid cog silhouette (filled path, eight trapezoid teeth, centre
+ * hole): the first build drew it as hollow stroke outlines and it
+ * read as a spiky flower instead of a gear.
  */
 public class TactileGearButton extends View {
 
     private static final float SIZE_DP = 36f;
     private static final float RADIUS_DP = 12f;
-    private static final float OUTER_R_DP = 8f;
-    private static final float CENTRE_R_DP = 3f;
-    private static final float STROKE_DP = 2f;
+    /** Cog silhouette, centred on the 36dp button. */
+    private static final float CENTER_DP = 18f;
+    private static final float COG_ROOT_DP = 7f;
+    private static final float COG_OUTER_DP = 10f;
+    private static final float COG_HOLE_DP = 2.5f;
 
     private TactileTheme theme;
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint gearPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cogPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint holePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF tmpRect = new RectF();
+    private final android.graphics.Path cogPath =
+            new android.graphics.Path();
 
     public TactileGearButton(Context context) {
         super(context);
         theme = TactileTheme.load(context);
         setClickable(true);
-        gearPaint.setStyle(Paint.Style.STROKE);
-        gearPaint.setStrokeWidth(dp(STROKE_DP));
+        cogPaint.setStyle(Paint.Style.FILL);
+        holePaint.setStyle(Paint.Style.FILL);
+        buildCogPath();
         // The .mech press: sink 2.5dp on touch, spring back on release.
         // The listener returns false so the click still reaches the
         // activity's OnClickListener.
@@ -52,6 +60,39 @@ public class TactileGearButton extends View {
             }
             return false;
         });
+    }
+
+    /** Eight trapezoid teeth alternating between the root and outer
+     *  radii, centred on (18dp, 18dp). Built once; onDraw only
+     *  translates it to the view's actual centre. */
+    private void buildCogPath() {
+        final float cx = dp(CENTER_DP);
+        final float cy = dp(CENTER_DP);
+        final float rootR = dp(COG_ROOT_DP);
+        final float outerR = dp(COG_OUTER_DP);
+        boolean first = true;
+        for (int i = 0; i < 8; i++) {
+            final float a = (float) Math.toRadians(i * 45f);
+            final float[] angles = {
+                a - (float) Math.toRadians(11),
+                a - (float) Math.toRadians(7),
+                a + (float) Math.toRadians(7),
+                a + (float) Math.toRadians(11)};
+            final float[] radii = {rootR, outerR, outerR, rootR};
+            for (int k = 0; k < 4; k++) {
+                final float px = cx + radii[k]
+                        * (float) Math.cos(angles[k]);
+                final float py = cy + radii[k]
+                        * (float) Math.sin(angles[k]);
+                if (first) {
+                    cogPath.moveTo(px, py);
+                    first = false;
+                } else {
+                    cogPath.lineTo(px, py);
+                }
+            }
+        }
+        cogPath.close();
     }
 
     public void setTheme(TactileTheme t) {
@@ -78,6 +119,10 @@ public class TactileGearButton extends View {
         final float w = getWidth();
         final float h = getHeight();
         if (w <= 0 || h <= 0) return;
+        // Hard clip: nothing in this view may draw outside its own
+        // bounds.
+        canvas.save();
+        canvas.clipRect(0, 0, w, h);
         final float radius = dp(RADIUS_DP);
         // Panel fill, darker top edge, lighter bottom edge.
         tmpRect.set(0, 0, w, h);
@@ -89,24 +134,18 @@ public class TactileGearButton extends View {
         edgePaint.setColor(t.shadowLight);
         canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
                 edgePaint);
-        // Gear: outer ring + eight teeth + centre ring.
+        // Gear: solid cog silhouette + centre hole in the panel
+        // colour, so it reads as a gear at a glance.
         final float cx = w / 2f;
         final float cy = h / 2f;
-        gearPaint.setColor(t.onSurface);
-        canvas.drawCircle(cx, cy, dp(OUTER_R_DP), gearPaint);
-        canvas.drawCircle(cx, cy, dp(CENTRE_R_DP), gearPaint);
-        final float toothR = dp(OUTER_R_DP + 2f);
-        final float toothW = dp(2.5f);
-        final float toothH = dp(4f);
-        for (int i = 0; i < 8; i++) {
-            canvas.save();
-            canvas.rotate(i * 45f, cx, cy);
-            tmpRect.set(cx - toothW / 2f, cy - toothR - toothH / 2f,
-                    cx + toothW / 2f, cy - toothR + toothH / 2f);
-            canvas.drawRoundRect(tmpRect, toothW / 2f, toothW / 2f,
-                    gearPaint);
-            canvas.restore();
-        }
+        canvas.save();
+        canvas.translate(cx - dp(CENTER_DP), cy - dp(CENTER_DP));
+        cogPaint.setColor(t.onSurface);
+        canvas.drawPath(cogPath, cogPaint);
+        canvas.restore();
+        holePaint.setColor(t.surfaceContainer);
+        canvas.drawCircle(cx, cy, dp(COG_HOLE_DP), holePaint);
+        canvas.restore();
     }
 
     private float dp(float v) {

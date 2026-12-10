@@ -403,6 +403,10 @@ public class CameraActivity extends Activity {
         final LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+        // Do not clip children: the gear button sinks 2.5dp on press
+        // and is exactly as tall as the bar, so the bar's default
+        // clip would cut its bottom edge off while pressed.
+        topBar.setClipChildren(false);
         final LinearLayout.LayoutParams topLp =
                 new LinearLayout.LayoutParams(-1, dp(36));
         topLp.bottomMargin = dp(10);
@@ -594,6 +598,10 @@ public class CameraActivity extends Activity {
         deckView = new LinearLayout(this);
         deckView.setOrientation(LinearLayout.HORIZONTAL);
         deckView.setGravity(Gravity.CENTER_VERTICAL);
+        // Do not clip children: the shutter is 64dp in a 68dp deck
+        // and sinks 2.5dp on press, so the deck's default clip
+        // would shave its bottom edge off while pressed.
+        deckView.setClipChildren(false);
         previewWindow = new TactilePreviewView(this);
         previewWindow.setTheme(theme);
         previewWindow.setOnClickListener(v -> {

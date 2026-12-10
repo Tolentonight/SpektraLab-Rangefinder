@@ -76,12 +76,26 @@ public class TactileShutterView extends View {
         final float cx = getWidth() / 2f;
         final float cy = getHeight() / 2f;
         final float outerR = dp(SIZE_DP) / 2f;
-        // Drop shadow: a dark translucent circle below the key, smaller
-        // and fainter while pressed.
+        // Hard clip: nothing in this view may draw outside its own
+        // bounds. The first build's shadow circle was 1.02x the key
+        // and offset 2.5dp down, so it stuck 3.1dp past the bottom
+        // edge and the deck cut it off flat -- the "dirty bottom
+        // edge" on device.
+        canvas.save();
+        canvas.clipRect(0, 0, getWidth(), getHeight());
+        // Drop shadow: a soft translucent disc below the key,
+        // smaller than the key and faint while pressed. It must
+        // stay fully inside the view: 0.95x radius + 1.5dp offset
+        // ends at 63.9dp in the 64dp view. The first build never
+        // set an alpha here, so the "shadow" was a fully opaque
+        // dark disc smudging the key's bottom half.
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(t.shadowDark);
-        final float shadowR = outerR * (pressed ? 0.96f : 1.02f);
-        canvas.drawCircle(cx, cy + dp(pressed ? 1f : 2.5f), shadowR, paint);
+        paint.setAlpha(60);
+        final float shadowR = outerR * (pressed ? 0.94f : 0.95f);
+        canvas.drawCircle(cx, cy + dp(pressed ? 1f : 1.5f), shadowR,
+                paint);
+        paint.setAlpha(255);
         // Outer ring: 3dp shutter-ring stroke.
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(RING_DP));
@@ -98,6 +112,7 @@ public class TactileShutterView extends View {
         paint.setColor(0x29FFFFFF);
         canvas.drawCircle(cx, cy,
                 (outerR - dp(MICRO_INSET_DP)) * discScale, paint);
+        canvas.restore();
     }
 
     @Override
