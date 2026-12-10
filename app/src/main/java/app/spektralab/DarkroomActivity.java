@@ -2,7 +2,6 @@ package app.spektralab;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -575,12 +574,15 @@ public class DarkroomActivity extends Activity {
     // Actions.
     // ------------------------------------------------------------------
 
-    /** Phase 5 (defects): the send-to-develop confirm dialog. The roll
-     *  summary, the three defect switches and the shared intensity
-     *  slider live here as well as in the camera settings -- both edit
-     *  the same prefs, so a pick in either place is the pick everywhere.
-     *  The switches write prefs at once; confirming only starts the
-     *  develop run, which snapshots the settings for the whole roll. */
+    /** Phase 5 (defects): the send-to-develop confirm sheet. A bottom
+     *  sheet in the darkroom's own visual language -- the same cards,
+     *  pills and filled button as the page behind it -- not the bare
+     *  system AlertDialog it started as. The roll summary, the three
+     *  defect switches and the shared intensity slider live here as
+     *  well as in the camera settings; both edit the same prefs, so a
+     *  pick in either place is the pick everywhere. The switches write
+     *  prefs at once; confirming only starts the develop run, which
+     *  snapshots the settings for the whole roll. */
     private void showDevelopConfirm() {
         final FilmRollStore.FilmRoll viewed = viewedRoll();
         if (viewed == null) return;
@@ -593,26 +595,71 @@ public class DarkroomActivity extends Activity {
             Toast.makeText(this, "正在冲洗中…", Toast.LENGTH_SHORT).show();
             return;
         }
-        final LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(20), dp(8), dp(20), dp(4));
-        body.addView(defectRow("随机漏光", "暖红/琥珀光斑，片头片尾更重",
+        final boolean resume = FilmRollStore.STATUS_DEVELOPING.equals(viewed.status);
+        final M3SheetView sheet = new M3SheetView(this);
+        sheet.setTheme(theme);
+        sheet.setDismissOnScrimTap(true);
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+
+        // Header: title + roll summary + "取消" pill.
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView title = new TextView(this);
+        title.setText(resume ? "继续冲洗" : "送冲确认");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        titleCol.addView(title);
+        final TextView sub = new TextView(this);
+        sub.setText(viewed.name + " · " + viewed.frames.size() + " 张");
+        sub.setTextSize(11);
+        sub.setTextColor(theme.onSurfaceVariant);
+        titleCol.addView(sub);
+        header.addView(titleCol);
+        final TextView cancel = tonalPill("取消");
+        cancel.setOnClickListener(v -> sheet.hide());
+        header.addView(cancel);
+        final LinearLayout.LayoutParams headerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        headerLp.bottomMargin = dp(12);
+        content.addView(header, headerLp);
+
+        // Defect switches: three darkroom cards, same prefs as the
+        // camera settings sheet.
+        content.addView(sheetSectionTitle("胶片瑕疵"));
+        content.addView(defectRow("随机漏光", "暖红/琥珀光斑，片头片尾更重",
                 CameraSettings.isDefectLightLeak(this),
-                on -> CameraSettings.setDefectLightLeak(this, on)),
-                new LinearLayout.LayoutParams(-1, -2));
-        body.addView(defectRow("胶片划痕", "细微纵向划痕线，低对比度",
+                on -> CameraSettings.setDefectLightLeak(this, on)));
+        content.addView(defectRow("胶片划痕", "细微纵向划痕线，低对比度",
                 CameraSettings.isDefectScratches(this),
-                on -> CameraSettings.setDefectScratches(this, on)),
-                new LinearLayout.LayoutParams(-1, -2));
-        body.addView(defectRow("暗房微尘", "极小低透明度暗点/亮点",
+                on -> CameraSettings.setDefectScratches(this, on)));
+        content.addView(defectRow("暗房微尘", "极小低透明度暗点/亮点",
                 CameraSettings.isDefectDust(this),
-                on -> CameraSettings.setDefectDust(this, on)),
-                new LinearLayout.LayoutParams(-1, -2));
+                on -> CameraSettings.setDefectDust(this, on)));
+
+        // Intensity: a card with label, slider and 弱/强 ends.
+        final LinearLayout intensityCard = new LinearLayout(this);
+        intensityCard.setOrientation(LinearLayout.VERTICAL);
+        intensityCard.setBackground(
+                cardBg(theme.surfaceContainer, dp(16)));
+        intensityCard.setPadding(dp(16), dp(12), dp(16), dp(12));
         final TextView intensityLabel = new TextView(this);
         intensityLabel.setTextSize(14);
         intensityLabel.setTextColor(theme.onSurface);
-        intensityLabel.setPadding(0, dp(10), 0, 0);
-        body.addView(intensityLabel,
+        intensityLabel.setText("瑕疵强度 · "
+                + CameraSettings.getDefectIntensity(this) + "%");
+        intensityCard.addView(intensityLabel,
                 new LinearLayout.LayoutParams(-1, -2));
         final SeekBar intensitySeek = new SeekBar(this);
         intensitySeek.setMax(100);
@@ -636,31 +683,82 @@ public class DarkroomActivity extends Activity {
                     public void onStopTrackingTouch(SeekBar seekBar) {
                     }
                 });
-        intensityLabel.setText("瑕疵强度 · "
-                + CameraSettings.getDefectIntensity(this) + "%");
-        body.addView(intensitySeek,
+        intensityCard.addView(intensitySeek,
                 new LinearLayout.LayoutParams(-1, -2));
-        final boolean resume = FilmRollStore.STATUS_DEVELOPING.equals(viewed.status);
-        new AlertDialog.Builder(this)
-                .setTitle(resume ? "继续冲洗" : "送冲确认")
-                .setMessage(viewed.name + " · " + viewed.frames.size() + " 张\n"
-                        + "瑕疵按每张底片的种子确定，同一张重冲图案不变；"
-                        + "已扫过的帧不再重扫。")
-                .setView(body)
-                .setNegativeButton("取消", null)
-                .setPositiveButton(resume ? "继续冲洗" : "开始冲洗",
-                        (d, w) -> startDevelop())
-                .show();
+        final LinearLayout intensityEnds = new LinearLayout(this);
+        intensityEnds.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView weakEnd = new TextView(this);
+        weakEnd.setText("弱");
+        weakEnd.setTextSize(11);
+        weakEnd.setTextColor(theme.onSurfaceVariant);
+        weakEnd.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        intensityEnds.addView(weakEnd);
+        final TextView strongEnd = new TextView(this);
+        strongEnd.setText("强");
+        strongEnd.setTextSize(11);
+        strongEnd.setTextColor(theme.onSurfaceVariant);
+        intensityEnds.addView(strongEnd);
+        intensityCard.addView(intensityEnds,
+                new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams intensityLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        intensityLp.bottomMargin = dp(8);
+        content.addView(intensityCard, intensityLp);
+
+        // Note line, then the filled confirm button.
+        final TextView note = new TextView(this);
+        note.setText("瑕疵按每张底片的种子确定，同一张重冲图案不变；"
+                + "已扫过的帧不再重扫。");
+        note.setTextSize(11);
+        note.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams noteLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        noteLp.topMargin = dp(4);
+        noteLp.bottomMargin = dp(16);
+        content.addView(note, noteLp);
+        final TextView confirm = actionButton(
+                resume ? "继续冲洗" : "开始冲洗",
+                theme.primary, theme.onPrimary);
+        confirm.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            sheet.hide();
+            startDevelop();
+        });
+        content.addView(confirm,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        sheet.setContent(scroll);
+        sheet.show((android.view.ViewGroup) getWindow().getDecorView());
     }
 
-    /** One defect switch row for the develop-confirm dialog: label on
-     *  the left, M3 switch on the right. */
+    /** A sheet section title: 13sp bold, onSurfaceVariant, the same
+     *  as the camera settings sheet's. */
+    private TextView sheetSectionTitle(String text) {
+        final TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextSize(13);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, -2);
+        lp.topMargin = dp(16);
+        lp.bottomMargin = dp(8);
+        title.setLayoutParams(lp);
+        return title;
+    }
+
+    /** One defect switch row for the develop-confirm sheet: a
+     *  darkroom card (surfaceContainer, 16dp radius) with the label
+     *  on the left and the M3 switch on the right. */
     private LinearLayout defectRow(String title, String desc, boolean checked,
                                    M3SwitchView.OnCheckedChangeListener listener) {
         final LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(8), 0, dp(8));
+        row.setBackground(cardBg(theme.surfaceContainer, dp(16)));
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
         final LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
         textCol.setLayoutParams(new LinearLayout.LayoutParams(
@@ -681,6 +779,10 @@ public class DarkroomActivity extends Activity {
         switchView.setChecked(checked, false);
         switchView.setOnCheckedChangeListener(listener);
         row.addView(switchView);
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(8);
+        row.setLayoutParams(lp);
         return row;
     }
 

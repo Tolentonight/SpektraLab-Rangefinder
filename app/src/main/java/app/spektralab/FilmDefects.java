@@ -31,9 +31,12 @@ import java.util.Random;
  * the same original). A normal-mode shot has no roll, so its seed is
  * generated at render time ("solo-<millis>").
  *
- * <p>Restraint is the point: leak alpha tops out near 18%, scratches
- * are 1-2 px at alpha 10-26, dust is 1-3 px at alpha 12-30. Nothing
- * here is allowed to hide the subject. Head frames (index 0-1, loading
+ * <p>Restraint is the point: leak alpha tops out near 27%, scratches
+ * are 1-2 px at alpha 28-60, dust is 1-3 px at alpha 30-70. Nothing
+ * here is allowed to hide the subject -- but the caps are set where
+ * the effects are actually visible on a phone screen (the first
+ * calibration sat below the visible threshold and the feature
+ * looked dead). Head frames (index 0-1, loading
  * the roll) and tail frames (last 1-2, winding it back) leak more
  * often and harder, as a real roll does; middle frames mostly get a
  * faint edge leak, if anything.
@@ -60,16 +63,20 @@ public final class FilmDefects {
     };
 
     /** Leak alpha cap (0-255): even a full-strength head-frame leak
-     *  never exceeds ~18% opacity. */
-    private static final int LEAK_ALPHA_MAX = 46;
+     *  never exceeds ~27% opacity. Calibrated 2026-12-10: the first
+     *  cap (46, ~18%) was below the visible threshold on a phone
+     *  screen -- the feature looked dead. Still restrained, now
+     *  actually visible. */
+    private static final int LEAK_ALPHA_MAX = 70;
     /** Edge-band alpha cap, lower than the main bloom. */
-    private static final int LEAK_BAND_ALPHA_MAX = 30;
-    /** Scratch alpha range. */
-    private static final int SCRATCH_ALPHA_MIN = 10;
-    private static final int SCRATCH_ALPHA_RANGE = 16;
-    /** Dust alpha range. */
-    private static final int DUST_ALPHA_MIN = 12;
-    private static final int DUST_ALPHA_RANGE = 18;
+    private static final int LEAK_BAND_ALPHA_MAX = 48;
+    /** Scratch alpha range: 28-60 (11-24% opacity). Was 10-26 -- a 1px
+     *  line at 4% opacity is invisible on a real photo. */
+    private static final int SCRATCH_ALPHA_MIN = 28;
+    private static final int SCRATCH_ALPHA_RANGE = 32;
+    /** Dust alpha range: 30-70 (12-27%). Was 12-30 -- same problem. */
+    private static final int DUST_ALPHA_MIN = 30;
+    private static final int DUST_ALPHA_RANGE = 40;
 
     private FilmDefects() {
     }
@@ -274,11 +281,14 @@ public final class FilmDefects {
         final boolean head = frameIndex >= 0 && frameIndex <= 1;
         final boolean tail = frameCount > 0 && frameIndex >= frameCount - 2;
         final boolean edge = head || tail;
-        final float chance = edge ? 0.70f : 0.15f;
+        // Chances raised 2026-12-10 (was 0.70 / 0.15): a user testing
+        // the feature mostly draws middle frames, and 15% meant "looks
+        // dead". Randomness stays, but a switched-on leak now shows up.
+        final float chance = edge ? 0.85f : 0.30f;
         if (rng.nextFloat() > chance) return;
         final float strength = edge
                 ? (0.45f + 0.55f * rng.nextFloat()) * intensity
-                : (0.12f + 0.25f * rng.nextFloat()) * intensity;
+                : (0.25f + 0.45f * rng.nextFloat()) * intensity;
         if (strength <= 0f) return;
         final int layers = 2 + rng.nextInt(2);
         final int longEdge = Math.max(w, h);
