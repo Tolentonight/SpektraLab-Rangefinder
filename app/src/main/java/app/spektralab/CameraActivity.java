@@ -1163,7 +1163,7 @@ public class CameraActivity extends Activity {
                         selectedFilm, selectedPaper);
                 currentRoll = FilmRollStore.getActiveRoll(this);
             } catch (IOException e) {
-                Toast.makeText(getApplicationContext(), '切卷失败，请重试。',
+                Toast.makeText(getApplicationContext(), "切卷失败，请重试。",
                         Toast.LENGTH_SHORT).show();
             }
         }
@@ -1193,7 +1193,7 @@ public class CameraActivity extends Activity {
                         selectedFilm, selectedPaper);
                 currentRoll = FilmRollStore.getActiveRoll(this);
             } catch (IOException e) {
-                Toast.makeText(getApplicationContext(), '切卷失败，请重试。',
+                Toast.makeText(getApplicationContext(), "切卷失败，请重试。",
                         Toast.LENGTH_SHORT).show();
             }
         }
