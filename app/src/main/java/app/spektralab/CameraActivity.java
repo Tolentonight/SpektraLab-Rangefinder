@@ -1158,9 +1158,14 @@ public class CameraActivity extends Activity {
                 && (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)
                 || FilmRollStore.STATUS_READY_TO_DEVELOP.equals(
                         currentRoll.status))) {
-            FilmRollStore.setRollFilm(this, currentRoll.rollId,
-                    selectedFilm, selectedPaper);
-            currentRoll = FilmRollStore.getActiveRoll(this);
+            try {
+                FilmRollStore.setRollFilm(this, currentRoll.rollId,
+                        selectedFilm, selectedPaper);
+                currentRoll = FilmRollStore.getActiveRoll(this);
+            } catch (IOException e) {
+                Toast.makeText(getApplicationContext(), '切卷失败，请重试。',
+                        Toast.LENGTH_SHORT).show();
+            }
         }
         Toast.makeText(getApplicationContext(),
                 "相纸：" + FilmPresets.paperLabel(this, selectedPaper)
@@ -1183,9 +1188,14 @@ public class CameraActivity extends Activity {
                 && (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)
                 || FilmRollStore.STATUS_READY_TO_DEVELOP.equals(
                         currentRoll.status))) {
-            FilmRollStore.setRollFilm(this, currentRoll.rollId,
-                    selectedFilm, selectedPaper);
-            currentRoll = FilmRollStore.getActiveRoll(this);
+            try {
+                FilmRollStore.setRollFilm(this, currentRoll.rollId,
+                        selectedFilm, selectedPaper);
+                currentRoll = FilmRollStore.getActiveRoll(this);
+            } catch (IOException e) {
+                Toast.makeText(getApplicationContext(), '切卷失败，请重试。',
+                        Toast.LENGTH_SHORT).show();
+            }
         }
         Toast.makeText(getApplicationContext(),
                 "介质：" + FotuFilm.mediumLabel(medium),
