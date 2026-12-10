@@ -213,7 +213,7 @@ public final class FilmBoxArt {
                 ? (info.scheme == SCHEME_GENERIC ? "FOTUFILM" : "")
                 : info.brand.toUpperCase(java.util.Locale.US);
         paint.setColor(0xFFFFFFFF);
-        paint.setFakeBoldText(true);
+        AppFonts.applyToPaint(paint, android.graphics.Typeface.BOLD);
         final float bandText = 8f * density;
         paint.setTextSize(bandText);
         if (!brand.isEmpty()) {
@@ -226,7 +226,7 @@ public final class FilmBoxArt {
             canvas.drawText(info.code, rect.right - 4f * density,
                     rect.top + bandH / 2f + bandText * 0.35f, paint);
         }
-        paint.setFakeBoldText(false);
+        AppFonts.applyToPaint(paint, android.graphics.Typeface.NORMAL);
 
         // --- accent stripe under the band (4dp) ---
         paint.setColor(stripe);
@@ -236,14 +236,14 @@ public final class FilmBoxArt {
         // --- film name (auto-fit, bold) ---
         paint.setColor(text);
         paint.setTextAlign(Paint.Align.CENTER);
-        paint.setFakeBoldText(true);
+        AppFonts.applyToPaint(paint, android.graphics.Typeface.BOLD);
         final float nameSize = fitTextSize(paint, info.name,
                 rect.width() * 0.88f, 11f * density);
         paint.setTextSize(nameSize);
         final float nameY = rect.top + bandH + 4f * density
                 + (rect.height() - bandH - 4f * density) * 0.42f;
         canvas.drawText(info.name, rect.centerX(), nameY, paint);
-        paint.setFakeBoldText(false);
+        AppFonts.applyToPaint(paint, android.graphics.Typeface.NORMAL);
 
         // --- ISO line ---
         paint.setAlpha(204);

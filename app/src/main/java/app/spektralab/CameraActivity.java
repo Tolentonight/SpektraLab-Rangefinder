@@ -649,6 +649,8 @@ public class CameraActivity extends Activity {
 
         applySystemBars();
         root.requestApplyInsets();
+        // App-wide typography: Newsreader for every Latin/digit label.
+        AppFonts.applyTo(root);
         setContentView(root);
     }
 
@@ -1526,6 +1528,7 @@ public class CameraActivity extends Activity {
         closeLp.topMargin = dp(16);
         content.addView(closeCamera, closeLp);
 
+        AppFonts.applyTo(scroll);
         settingsSheet.setContent(scroll);
         settingsBuilt = true;
         rebuildSettingsChips();
@@ -1810,6 +1813,7 @@ public class CameraActivity extends Activity {
             grid.addView(card, cardLp);
         }
         content.addView(grid, new LinearLayout.LayoutParams(-1, -2));
+        AppFonts.applyTo(scroll);
         filmSheet.setContent(scroll);
     }
 

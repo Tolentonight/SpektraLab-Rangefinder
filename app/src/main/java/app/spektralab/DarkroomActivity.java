@@ -266,6 +266,8 @@ public class DarkroomActivity extends Activity {
         frameGrid.setColumnCount(6);
         frameGrid.setPadding(0, dp(16), 0, 0);
         content.addView(frameGrid, new LinearLayout.LayoutParams(-1, -2));
+        // App-wide typography: Newsreader for every Latin/digit label.
+        AppFonts.applyTo(scroll);
     }
 
     /** A rounded-corner solid fill, the MD3 card/surface shape used
@@ -540,6 +542,9 @@ public class DarkroomActivity extends Activity {
             lp.setMargins(gap, gap, gap, gap);
             frameGrid.addView(cellView, lp);
         }
+        // Frame labels are built fresh on every rebuild, so they need
+        // the font applied here, not just once in buildUi.
+        AppFonts.applyTo(frameGrid);
     }
 
     private View buildCell(int index, FilmRollStore.ShotFrame frame, int cell) {

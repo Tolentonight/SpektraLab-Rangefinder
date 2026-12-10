@@ -181,7 +181,7 @@ public class TactilePreviewView extends View {
     private void drawRoll(Canvas canvas, int w, int h) {
         final String count = rollShot + "/" + rollSize;
         final boolean hasLabel = !TextUtils.isEmpty(rollState);
-        textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
         textPaint.setTextSize(sp(13.5f));
         textPaint.setColor(theme.onSurface);
         final Paint.FontMetrics fmCount = textPaint.getFontMetrics();
@@ -189,7 +189,7 @@ public class TactilePreviewView extends View {
         float labelH = 0f;
         Paint.FontMetrics fmLabel = null;
         if (hasLabel) {
-            textPaint.setTypeface(Typeface.DEFAULT);
+            textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
             textPaint.setColor(theme.onSurfaceVariant);
             fmLabel = textPaint.getFontMetrics();
@@ -199,12 +199,12 @@ public class TactilePreviewView extends View {
         final float totalH = countH + gap + labelH;
         final float blockTop = (h - totalH) / 2f;
         final float cx = w / 2f;
-        textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
         textPaint.setTextSize(sp(13.5f));
         textPaint.setColor(theme.onSurface);
         canvas.drawText(count, cx, blockTop - fmCount.ascent, textPaint);
         if (hasLabel && fmLabel != null) {
-            textPaint.setTypeface(Typeface.DEFAULT);
+            textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
             textPaint.setColor(theme.onSurfaceVariant);
             canvas.drawText(rollState, cx,

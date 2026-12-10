@@ -137,7 +137,8 @@ public class TactileFilmWindowView extends View {
         canvas.drawLine(dp(RADIUS_DP), h - dp(1.5f),
                 w - dp(RADIUS_DP), h - dp(1.5f), edgePaint);
         // Top row: FILM | ISO, gold, 8.5sp bold, slight letter spacing.
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.BOLD));
         textPaint.setTextSize(sp(LABEL_SP));
         textPaint.setLetterSpacing(0.05f);
         textPaint.setColor(t.gold);
@@ -162,23 +163,27 @@ public class TactileFilmWindowView extends View {
         final String name = info == null ? "Portra 400" : info.name;
         final String sub = info == null ? "36EXP" : cardSub(info.iso);
         textPaint.setTextSize(sp(NAME_SP));
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.BOLD));
         final Paint.FontMetrics fmName = textPaint.getFontMetrics();
         final float nameH = fmName.descent - fmName.ascent;
         textPaint.setTextSize(sp(SUB_SP));
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.NORMAL));
         final Paint.FontMetrics fmSub = textPaint.getFontMetrics();
         final float subH = fmSub.descent - fmSub.ascent;
         final float textBlock = nameH + dp(1) + subH;
         float ty = tmpRect.centerY() - textBlock / 2f;
         textPaint.setTextSize(sp(NAME_SP));
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.BOLD));
         final float nameW = textPaint.measureText(name);
         canvas.drawText(name, tmpRect.centerX() - nameW / 2f,
                 ty - fmName.ascent, textPaint);
         ty += nameH + dp(1);
         textPaint.setTextSize(sp(SUB_SP));
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT);
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.NORMAL));
         final float subW = textPaint.measureText(sub);
         canvas.drawText(sub, tmpRect.centerX() - subW / 2f,
                 ty - fmSub.ascent, textPaint);

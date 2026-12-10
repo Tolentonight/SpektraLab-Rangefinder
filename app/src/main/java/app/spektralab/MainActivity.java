@@ -959,9 +959,9 @@ public class MainActivity extends Activity {
     /** The unchecked outline of a `Square`; see `applyPalette`. */
     private static int UI_TOGGLE_OFF = 0xFF9AA0AC;
 
-    private Typeface tfDisplay;      // Inter 500 — the wordmark and the big numerals
-    private static Typeface tfBody;  // Inter 400 — Latin labels
-    private static Typeface tfMedium;// Inter 500 — row names, buttons, state values
+    private Typeface tfDisplay;      // Newsreader 500 — the wordmark and the big numerals
+    private static Typeface tfBody;  // Newsreader 400 — Latin labels
+    private static Typeface tfMedium;// Newsreader 500 — row names, buttons, state values
     /** 600 and 700 from the same variable face. A synthesised bold is the one
      *  thing in this UI whose weight changes from device to device: Skia fakes
      *  it by smearing the outline, and how far it smears is the platform's
@@ -3698,11 +3698,11 @@ public class MainActivity extends Activity {
 
     private void loadUiFonts() {
         try {
-            tfDisplay = Typeface.createFromAsset(getAssets(), "fonts/Inter-Medium.ttf");
-            tfBody = Typeface.createFromAsset(getAssets(), "fonts/Inter-Regular.ttf");
+            tfDisplay = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-Medium.ttf");
+            tfBody = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-Regular.ttf");
             tfMedium = tfDisplay;
         } catch (Throwable t) {
-            DebugSink.text("font", "inter: " + t);
+            DebugSink.text("font", "newsreader: " + t);
             tfDisplay = Typeface.create("sans-serif-medium", Typeface.NORMAL);
             tfBody = Typeface.create("sans-serif", Typeface.NORMAL);
             tfMedium = tfDisplay;
@@ -3710,19 +3710,19 @@ public class MainActivity extends Activity {
         // **A variable face is not worth a launch that never finishes.**
         //
         // `Typeface.Builder(...).setFontVariationSettings(...)` builds the 600
-        // and 700 instances from `InterVar.ttf`. On at least one device that
+        // and 700 instances from the Newsreader variable font. On at least one device that
         // call takes the process down inside Skia — a native abort, so not even
         // a Java exception is thrown, nothing is logged, and the app closes as
         // fast as it opened. Until that is understood, the weights are the
         // synthesised ones this app shipped with: heavier than an honest 700 and
         // slightly different per OEM, which is what it was before today.
-        // **Real 500 and 600, subset from Inter itself** (44 KB each, the same
-        // 230 characters the 400 face carries). `Typeface.create(face, 500)`
+        // **Real 500 and 600, cut from Newsreader itself with fonttools**
+        // (116 KB each). `Typeface.create(face, 500)`
         // does nothing on a static face -- it returns the face -- so the
         // previous `tfSemi` was a 400 wearing the name, and 600 rendered
         // identically to 400 everywhere it was asked for.
         try {
-            tfSemi = Typeface.createFromAsset(getAssets(), "fonts/Inter-SemiBold.ttf");
+            tfSemi = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-SemiBold.ttf");
         } catch (Throwable t) {
             DebugSink.text("font", "semibold: " + t);
             tfSemi = Typeface.create(tfBody, Typeface.BOLD);
@@ -4127,7 +4127,7 @@ public class MainActivity extends Activity {
                 final CharSequence cs = t.getText();
                 final boolean cjk = hasCjk(cs);
                 // Either the platform's face, or ours-but-cannot-draw-this:
-                // Inter on Chinese text is the same bug with a nicer name.
+                // Newsreader on Chinese text is the same bug with a nicer name.
                 if (tf == null || tf.equals(Typeface.DEFAULT) || tf.equals(Typeface.DEFAULT_BOLD)
                         || (cjk && (tf.equals(tfBody) || tf.equals(tfDisplay)))) {
                     t.setTypeface(cjk && tfHan != null ? tfHan : tfBody);
@@ -5752,7 +5752,7 @@ public class MainActivity extends Activity {
                 .start());
     }
 
-    /** The face a Paint should carry for `text`: Inter for Latin, OPPO for CJK. */
+    /** The face a Paint should carry for `text`: Newsreader for Latin, OPPO for CJK. */
     private Typeface faceFor(CharSequence text) {
         if (hasCjk(text)) return tfHan != null ? tfHan : tfBody;
         return tfBody;
@@ -5775,7 +5775,7 @@ public class MainActivity extends Activity {
     /** A real weight: 500 / 600 / 700 are three faces, not a boolean. */
     private void weight(TextView t, int w) {
         if (t == null) return;
-        // **OPPO Sans has one weight.** Handing a Chinese string to Inter drops
+        // **OPPO Sans has one weight.** Handing a Chinese string to Newsreader drops
         // it to the ROM's own face -- the exact bug `label` exists to prevent --
         // so a Chinese label is emboldened in the paint instead. Skia's outline
         // smear is the only weight a single-face font can have, and above 12 sp
@@ -5800,7 +5800,7 @@ public class MainActivity extends Activity {
     /**
      * **A face that can draw the string.**
      *
-     * <p>Inter has no CJK glyphs. Handing `tfBody` a Chinese label does not fail
+     * <p>Newsreader has no CJK glyphs. Handing `tfBody` a Chinese label does not fail
      * — the platform quietly falls back to the ROM's own Chinese font, which is
      * why the optics tabs, the paper's name and 「电影拷贝片」 came out in
      * whatever face the phone ships while every Latin label was ours. This is
@@ -5887,10 +5887,10 @@ public class MainActivity extends Activity {
             // no spans of its own is drawn in, so it is never left on the
             // platform default.
             t.setTypeface(tfBody);
-            t.setText(mixedText(s));       // Latin on Inter, Chinese on OPPO, run by run
+            t.setText(mixedText(s));       // Latin on Newsreader, Chinese on OPPO, run by run
         } else {
             t.setText(s);
-            // **Inter for Latin.** Callers say `tfHan` for every row label; in
+            // **Newsreader for Latin.** Callers say `tfHan` for every row label; in
             // English the text has no Chinese left, and OPPO's Latin is not the
             // face this interface is set in.
             final Typeface face = tf == tfHan ? tfBody : tf;
@@ -5902,7 +5902,7 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    /** A Mixed run keeps Latin on Inter and Chinese on OPPO Sans, so a title
+    /** A Mixed run keeps Latin on Newsreader and Chinese on OPPO Sans, so a title
      *  like "PHYSICAL SCALE / 光学尺度" never falls back to the platform font. */
     private static boolean isCjk(char c) {
         return (c >= 0x2E80 && c <= 0x9FFF)
@@ -5969,17 +5969,17 @@ public class MainActivity extends Activity {
                 // string it saw. One built with Chinese left its base on the
                 // platform default (only the runs were faced), so the next
                 // Latin message came out in the ROM's font; one built with
-                // Latin kept Inter, so the next Chinese message fell back to
+                // Latin kept Newsreader, so the next Chinese message fell back to
                 // the ROM's CJK. Both are "there is still a system font in the
                 // app" (761).
                 if (hasCjk(text)) {
                     setTypeface(tfBody);        // the base under the runs
-                    text = mixedText(text.toString());   // OPPO per CJK run, Inter per Latin run
+                    text = mixedText(text.toString());   // OPPO per CJK run, Newsreader per Latin run
                 } else {
                     final Typeface cur = getTypeface();
                     // `tfDisplay` / `tfBold` are deliberate choices; the
                     // untouched default, the platform's own default and OPPO's
-                    // Latin all have to become Inter.
+                    // Latin all have to become Newsreader.
                     if (cur == null || cur == tfHan || cur == Typeface.DEFAULT
                             || cur == Typeface.DEFAULT_BOLD) setTypeface(tfBody);
                 }
@@ -18987,7 +18987,7 @@ public class MainActivity extends Activity {
          *
          * <p>It used to be the platform's `sans-serif-condensed`, which is
          * whatever the OEM shipped: on one phone the wordmark measures 4% wider
-         * than on the next and the fitted text ends somewhere else. Inter's real
+         * than on the next and the fitted text ends somewhere else. Newsreader's real
          * 700 instance, squeezed by the same 0.88 on every device, is the one
          * thing this caption can be.
          */
@@ -20191,7 +20191,7 @@ public class MainActivity extends Activity {
          *
          * <p>It used to be the platform's `sans-serif-condensed`, which is
          * whatever the OEM shipped: on one phone the wordmark measures 4% wider
-         * than on the next and the fitted text ends somewhere else. Inter's real
+         * than on the next and the fitted text ends somewhere else. Newsreader's real
          * 700 instance, squeezed by the same 0.88 on every device, is the one
          * thing this caption can be.
          */
@@ -27382,7 +27382,7 @@ public class MainActivity extends Activity {
                 // **Through `label`, not `new TextView`.** These were built by
                 // hand and never given a face, so the one row a user looks at on
                 // every page came out in the ROM's own font while everything
-                // around it was Inter and OPPO Sans.
+                // around it was Newsreader and OPPO Sans.
                 final android.widget.TextView t = label(names[i], sp, muted, tfHan);
                 t.setSingleLine(true);
                 t.setGravity(android.view.Gravity.CENTER);
@@ -34521,7 +34521,7 @@ public class MainActivity extends Activity {
                 "本仓库。Vulkan 后端、JNI、界面、分带渲染与显存管理、色相校正标定，"
                 + "同样以 GPL-3.0-or-later 分发。"));
         settingsBody.addView(licenceBlock("字体",
-                "Inter（SIL Open Font License 1.1）；中文为 OPPO Sans，随应用一并分发。"));
+                "Newsreader（SIL Open Font License 1.1）；中文为 OPPO Sans，随应用一并分发。"));
         settingsGroup("全文 \u00b7 LICENCE");
         settingsAdd(settingsRow("在仓库里读 LICENSE", "GPL-3.0-or-later、CC BY-SA 4.0、Apache-2.0",
                 null, true, this::openRepo));

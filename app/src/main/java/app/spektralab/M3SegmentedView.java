@@ -207,7 +207,9 @@ public class M3SegmentedView extends View {
                     h / 2f - (textPaint.ascent() + textPaint.descent()) / 2f;
             for (int i = 0; i < labels.length; i++) {
                 final boolean isSel = i == selected;
-                textPaint.setFakeBoldText(isSel);
+                AppFonts.applyToPaint(getContext(), textPaint,
+                        isSel ? android.graphics.Typeface.BOLD
+                                : android.graphics.Typeface.NORMAL);
                 textPaint.setColor(isSel ? t.onPrimaryContainer
                         : t.onSurfaceVariant);
                 final String label = labels[i] == null ? "" : labels[i];

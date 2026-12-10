@@ -187,7 +187,7 @@ public class CameraOverlayView extends View {
                     "%s%.1f°", rollDeg >= 0 ? "+" : "", rollDeg);
             paint.setStyle(Paint.Style.FILL);
             paint.setTextSize(dp(10));
-            paint.setFakeBoldText(true);
+            AppFonts.applyToPaint(getContext(), paint, android.graphics.Typeface.BOLD);
             final float textW = paint.measureText(badge);
             final float padX = dp(8);
             final float padY = dp(4);
@@ -202,7 +202,7 @@ public class CameraOverlayView extends View {
             paint.setTextAlign(Paint.Align.CENTER);
             canvas.drawText(badge, bx + bw / 2f,
                     by + bh / 2f + dp(10) * 0.35f, paint);
-            paint.setFakeBoldText(false);
+            AppFonts.applyToPaint(getContext(), paint, android.graphics.Typeface.NORMAL);
             paint.setTextAlign(Paint.Align.LEFT);
         }
     }

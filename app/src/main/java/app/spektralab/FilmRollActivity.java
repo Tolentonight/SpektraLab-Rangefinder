@@ -295,6 +295,8 @@ public class FilmRollActivity extends Activity {
         // The film list sheet (empty until first opened).
         filmSheet = new M3SheetView(this);
         filmSheet.setTheme(theme);
+        // App-wide typography: Newsreader for every Latin/digit label.
+        AppFonts.applyTo(scroll);
     }
 
     /** A rounded-corner solid fill, the MD3 card/surface shape used
@@ -504,6 +506,7 @@ public class FilmRollActivity extends Activity {
             list.addView(row, rowLp);
         }
         content.addView(list, new LinearLayout.LayoutParams(-1, -2));
+        AppFonts.applyTo(scroll);
         filmSheet.setContent(scroll);
     }
 
