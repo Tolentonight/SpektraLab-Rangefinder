@@ -201,6 +201,7 @@ public class CameraActivity extends Activity {
     private Rational evStep;
     private boolean hasFlash;
     private int[] awbModes;
+    private int[] noiseReductionModes;
     private boolean canMeterRegions;
     private Rect activeArray;
     private boolean manualSensor;
@@ -208,6 +209,11 @@ public class CameraActivity extends Activity {
     private Range<Integer> isoRange;
     private float maxZoom = 1f;
     private long minFrameDurationNs = 33_333_333L;
+    /** Last metered ISO / exposure from the preview, for the dark-scene
+     *  still override (see darkSceneOverride). Written on the camera
+     *  handler thread, read when building the still request: volatile. */
+    private volatile int lastMeteredIso = -1;
+    private volatile long lastMeteredExposureNs = -1L;
     /** CONTROL_ZOOM_RATIO range (API 30+), null when the device does
      *  not offer it. With it, ratios below 1x actually zoom out: the
      *  HAL switches to the ultra-wide physical lens. Without it only
@@ -2693,6 +2699,7 @@ public class CameraActivity extends Activity {
         evStep = null;
         hasFlash = false;
         awbModes = null;
+        noiseReductionModes = null;
         canMeterRegions = false;
         activeArray = null;
         manualSensor = false;
@@ -2709,6 +2716,8 @@ public class CameraActivity extends Activity {
             final Boolean flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
             hasFlash = flash != null && flash;
             awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+            noiseReductionModes =
+                    c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_MODES);
             final Integer maxRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
             canMeterRegions = maxRegions != null && maxRegions >= 1;
             activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
@@ -2877,11 +2886,17 @@ public class CameraActivity extends Activity {
         final boolean manual = manualSensor
                 && (shutterNs != CameraSettings.SHUTTER_AUTO
                 || iso != CameraSettings.ISO_AUTO);
+        // Low-light: the still-only dark-scene override (auto exposure,
+        // flash off, HAL metering past ISO 800). The preview never takes
+        // it -- the viewfinder keeps running in auto.
+        final long[] darkOverride = !manual && forStill ? darkSceneOverride() : null;
         if (manual) {
             // Manual exposure: AE off, both halves sent explicitly. The
-            // flash is an AE feature and stays off here (the button reads
-            // "手动"). The frame duration must cover the exposure, and
-            // never go below the sensor's minimum for this preview size.
+            // flash used to be an AE feature and stayed off here; now a
+            // still takes FLASH_MODE_TORCH, which does not depend on AE:
+            // the LED is on for this still request only, never for the
+            // preview. AUTO fires like ON here -- there is no metering
+            // to decide with, and OFF still means off.
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
             final long exposure = shutterNs != CameraSettings.SHUTTER_AUTO
                     ? shutterNs : CameraSettings.DEFAULT_MANUAL_EXPOSURE_NS;
@@ -2891,6 +2906,25 @@ public class CameraActivity extends Activity {
             b.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity);
             b.set(CaptureRequest.SENSOR_FRAME_DURATION,
                     Math.max(exposure, minFrameDurationNs));
+            if (forStill && hasFlash) {
+                final int flash = CameraSettings.getFlash(this);
+                if (flash == CameraSettings.FLASH_ON
+                        || flash == CameraSettings.FLASH_AUTO) {
+                    b.set(CaptureRequest.FLASH_MODE,
+                            CameraMetadata.FLASH_MODE_TORCH);
+                }
+            }
+        } else if (darkOverride != null) {
+            // Dark scene, still only: the HAL would push ISO past 800, so
+            // take this still with the lowest ISO that keeps the shutter
+            // at or under 1/4 s, preserving the metered exposure value
+            // exactly (iso x time is constant). AE is off for this one
+            // request; the preview keeps metering in auto.
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, darkOverride[1]);
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, (int) darkOverride[0]);
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION,
+                    Math.max(darkOverride[1], minFrameDurationNs));
         } else {
             // Auto exposure: the AE mode carries the flash choice. A stored
             // flash choice on a flash-less device is ignored, not sent.
@@ -2925,6 +2959,46 @@ public class CameraActivity extends Activity {
         if (awbModes != null && containsInt(awbModes, wb)) {
             b.set(CaptureRequest.CONTROL_AWB_MODE, wb);
         }
+    }
+
+    /** Only intervene when the HAL metered past this ISO. Below it the
+     *  HAL's own choice is already clean enough to leave alone. */
+    private static final int DARK_ISO_TRIGGER = 800;
+    /** Handheld ceiling for the low-ISO still: longer than this, shake
+     *  costs more than the noise it saves. */
+    private static final long DARK_MAX_SHUTTER_NS = 250_000_000L;
+
+    /** The low-ISO override for a dark still, as {iso, shutterNs}, or
+     *  null when it does not apply. Auto exposure with the flash off
+     *  only: with a flash the AE flash metering owns the exposure, and
+     *  in manual mode the user's own ISO/shutter win. The preview's
+     *  metered ISO and exposure time come from the last preview frame;
+     *  before the first frame there is nothing to override from. The
+     *  math preserves the metered exposure value exactly (iso x time is
+     *  constant) while taking the lowest ISO that fits the shutter cap,
+     *  floored at the sensor minimum -- so the still is no darker than
+     *  the preview, just cleaner. Returns null when the override would
+     *  change nothing. */
+    private long[] darkSceneOverride() {
+        if (lastMeteredIso <= DARK_ISO_TRIGGER || lastMeteredExposureNs <= 0) {
+            return null;
+        }
+        final int flash = hasFlash ? CameraSettings.getFlash(this) : CameraSettings.FLASH_OFF;
+        if (flash != CameraSettings.FLASH_OFF) return null;
+        final long minIso = isoRange != null
+                ? Math.max(1, isoRange.getLower()) : 50;
+        final double needed = (double) lastMeteredIso * lastMeteredExposureNs
+                / DARK_MAX_SHUTTER_NS;
+        long iso = (long) Math.ceil(needed);
+        if (iso < minIso) iso = minIso;
+        if (iso >= lastMeteredIso) return null;
+        long shutter = (long) (lastMeteredIso * (double) lastMeteredExposureNs / iso);
+        if (exposureRange != null) {
+            shutter = Math.max(exposureRange.getLower(),
+                    Math.min(exposureRange.getUpper(), shutter));
+        }
+        if (shutter <= 0) return null;
+        return new long[]{iso, shutter};
     }
 
     /** The centre crop for a digital zoom factor, in active-array
@@ -3112,6 +3186,19 @@ public class CameraActivity extends Activity {
                 public void onCaptureCompleted(CameraCaptureSession session,
                                                CaptureRequest request,
                                                TotalCaptureResult result) {
+                    // Low-light: remember what the HAL metered for this
+                    // preview frame -- ISO and exposure time -- so the
+                    // still can take the low-ISO path in the dark (see
+                    // darkSceneOverride). Read on every frame, not only
+                    // during tap-focus: the metering is the point here.
+                    final Integer meteredIso =
+                            result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    final Long meteredExposure =
+                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                    if (meteredIso != null) lastMeteredIso = meteredIso;
+                    if (meteredExposure != null) {
+                        lastMeteredExposureNs = meteredExposure;
+                    }
                     if (!focusTapInFlight) return;
                     // The trigger needs a frame or two to take effect; a
                     // lock observed sooner is the stale state of the
@@ -4004,6 +4091,15 @@ public class CameraActivity extends Activity {
             applyCaptureSettings(builder, true);
             if (!captureStillRaw) {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
+                // Low-light: a JPEG still gets the HAL's best denoise.
+                // (A DNG is unprocessed sensor data by definition -- there
+                // is nothing to denoise, and the dark-scene override in
+                // applyCaptureSettings is what keeps its ISO down.)
+                if (noiseReductionModes != null && containsInt(noiseReductionModes,
+                        CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                            CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                }
             }
             session.capture(builder.build(), stillCallback, cameraHandler);
         } catch (CameraAccessException e) {
