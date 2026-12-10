@@ -16,7 +16,7 @@
          Runtime-asked only from the darkroom's "刷新天气" button; refused
          or unavailable, the darkroom falls back to the 20 C room-temp
          baseline and the camera never asks. No fine location, no
-         background location, no live tracking -- only the last-known
+         background location, no live tracking, only the last-known
          network fix, rounded to 2 decimals before it leaves the phone. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-feature android:name="android.hardware.location.network"
