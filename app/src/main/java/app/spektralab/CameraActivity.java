@@ -1573,9 +1573,10 @@ public class CameraActivity extends Activity {
     // call the setters below; syncAllControls brings every control's
     // position and visibility in line with the stored settings and the
     // device caps (readCaps). In manual exposure the AE-only controls
-    // (exposure compensation, flash, metering) stay visible but are
-    // dimmed and refuse with a toast: hiding them would look like the
-    // page broke.
+    // (exposure compensation, metering) stay visible but are dimmed and
+    // refuse with a toast: hiding them would look like the page broke.
+    // The flash is not one of them any more -- manual mode fires it as
+    // a torch on the still, so its slider stays enabled.
     // ------------------------------------------------------------------
 
     /** Bring every control in line with the stored settings and the
@@ -1584,15 +1585,17 @@ public class CameraActivity extends Activity {
     /** Bring every control in line with the stored settings and the
      *  device caps (readCaps). Called on entry, after the camera opens,
      *  and after any control changes. In manual exposure the AE-only
-     *  controls (exposure compensation, flash, metering) stay visible but
+     *  controls (exposure compensation, metering) stay visible but
      *  read "手动" and do nothing when tapped: hiding them would look
-     *  like the row broke. */
+     *  like the row broke. The flash slider stays enabled in manual
+     *  mode -- it fires as a torch on the still. */
     private void syncAllControls() {
         if (flashSlider == null || evDial == null) return;
         final boolean manual = CameraSettings.isManual(this);
-        // Flash slider: state + enabled (manual exposure disables it).
+        // Flash slider: state + enabled (manual exposure no longer
+        // disables it -- the still fires it as a torch).
         flashSlider.setState(CameraSettings.getFlash(this));
-        flashSlider.setEnabled(!manual && hasFlash);
+        flashSlider.setEnabled(hasFlash);
         // Engine switch: hidden when the Fotufilm catalog is empty.
         final boolean hasFotu = fotuStocks != null && !fotuStocks.isEmpty();
         engineSwitch.setVisibility(hasFotu ? View.VISIBLE : View.GONE);
@@ -1689,12 +1692,9 @@ public class CameraActivity extends Activity {
             syncAllControls();
             return;
         }
-        if (CameraSettings.isManual(this)) {
-            Toast.makeText(getApplicationContext(), "手动曝光下闪光灯不可用。",
-                    Toast.LENGTH_SHORT).show();
-            syncAllControls();
-            return;
-        }
+        // Low-light: manual exposure no longer blocks the flash. The
+        // still fires it as a torch (see applyCaptureSettings); the old
+        // refusal ("手动曝光下闪光灯不可用") is gone.
         CameraSettings.setFlash(this, flash);
         refreshPreview();
         syncAllControls();
