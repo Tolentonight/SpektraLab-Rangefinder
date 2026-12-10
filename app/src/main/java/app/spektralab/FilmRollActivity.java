@@ -200,7 +200,11 @@ public class FilmRollActivity extends Activity {
         filmCard.setOrientation(LinearLayout.HORIZONTAL);
         filmCard.setBackground(cardBg(theme.surfaceContainerHigh, dp(16)));
         filmCard.setPadding(dp(12), dp(12), dp(12), dp(12));
-        filmCard.setOnClickListener(v -> cycleFilm());
+        filmCard.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            cycleFilm();
+        });
         filmBoxArt = new M3BoxArtView(this);
         filmCard.addView(filmBoxArt,
                 new LinearLayout.LayoutParams(dp(56), dp(72)));
@@ -258,7 +262,11 @@ public class FilmRollActivity extends Activity {
         // ---- actions ----
         cutButton = actionButton("提前剪片",
                 theme.errorContainer, theme.onErrorContainer);
-        cutButton.setOnClickListener(v -> confirmCut());
+        cutButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            confirmCut();
+        });
         final LinearLayout.LayoutParams cutLp =
                 new LinearLayout.LayoutParams(-1, -2);
         cutLp.setMargins(0, dp(20), 0, 0);
@@ -266,8 +274,11 @@ public class FilmRollActivity extends Activity {
 
         darkroomButton = actionButton("进冲洗室",
                 theme.primary, theme.onPrimary);
-        darkroomButton.setOnClickListener(v ->
-                startActivity(new Intent(this, DarkroomActivity.class)));
+        darkroomButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            startActivity(new Intent(this, DarkroomActivity.class));
+        });
         final LinearLayout.LayoutParams darkLp =
                 new LinearLayout.LayoutParams(-1, -2);
         darkLp.setMargins(0, dp(12), 0, 0);
@@ -326,6 +337,8 @@ public class FilmRollActivity extends Activity {
         final TextView b = actionButton(label,
                 theme.surfaceContainerHigh, theme.onSurface);
         b.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
             try {
                 // The next roll takes the active engine's film. The paper
                 // is the engine-1 default; the Fotufilm path ignores it

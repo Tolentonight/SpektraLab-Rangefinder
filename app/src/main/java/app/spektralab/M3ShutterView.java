@@ -104,9 +104,11 @@ public class M3ShutterView extends View {
                             - dp(PRIMARY_RING_DP) / 2f, paint);
         }
 
-        // Inner disc: 56dp inverseSurface, scaled while pressed.
+        // Inner disc: the theme's shutter colour -- the inverse surface
+        // by default, a signature colour on the classic presets
+        // (Leica red, Fuji green, Kodak yellow). Scaled while pressed.
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(t.inverseSurface);
+        paint.setColor(t.shutter);
         canvas.drawCircle(cx, cy, dp(DISC_DP) / 2f * discScale, paint);
     }
 

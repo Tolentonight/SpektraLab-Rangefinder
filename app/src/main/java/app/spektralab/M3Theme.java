@@ -63,6 +63,11 @@ public final class M3Theme {
     public final int inverseSurface;
     public final int inverseOnSurface;
     public final int inversePrimary;
+    /** The shutter button's disc colour. Normally the inverse surface
+     *  (a dark disc on a light theme, light disc on a dark theme); the
+     *  classic presets pin it to their signature colour (Leica red,
+     *  Fuji green, Kodak yellow). */
+    public final int shutter;
     /** True when the dark palette (or dark dynamic steps) is in use. */
     public final boolean dark;
     /** True when the colours actually came from the wallpaper palette. */
@@ -82,7 +87,7 @@ public final class M3Theme {
                     int onSurface, int onSurfaceVariant, int outline,
                     int outlineVariant, int error, int errorContainer,
                     int onErrorContainer, int scrim, int inverseSurface,
-                    int inverseOnSurface, int inversePrimary, boolean dark,
+                    int inverseOnSurface, int inversePrimary, int shutter, boolean dark,
                     boolean dynamic) {
         this.primary = primary;
         this.onPrimary = onPrimary;
@@ -113,6 +118,7 @@ public final class M3Theme {
         this.inverseSurface = inverseSurface;
         this.inverseOnSurface = inverseOnSurface;
         this.inversePrimary = inversePrimary;
+        this.shutter = shutter;
         this.dark = dark;
         this.dynamic = dynamic;
     }
@@ -167,7 +173,83 @@ public final class M3Theme {
                 0xFFE6E0E9, 0xFFCAC4D0, 0xFF938F99, 0xFF49454F,
                 0xFFF2B8B5, 0xFF8C1D18, 0xFFF9DEDC,
                 0xFF000000,
-                0xFFE6E0E9, 0xFF322F35, 0xFFFF8A80, true, false);
+                0xFFE6E0E9, 0xFF322F35, 0xFFFF8A80, 0xFFFF8A80, true, false);
+    }
+
+    // ------------------------------------------------------------------ presets
+
+    /** Camera style presets. AUTO follows the system/dynamic colour;
+     *  the three classics pin a fixed palette (build #51 feedback:
+     *  keep Leica's silver body + red shutter, Fuji's white/green/
+     *  yellow, Kodak's black/yellow). */
+    public static final int STYLE_AUTO = 0;
+    public static final int STYLE_LEICA = 1;
+    public static final int STYLE_FUJI = 2;
+    public static final int STYLE_KODAK = 3;
+    private static final String KEY_STYLE = "style_preset";
+
+    public static int getStylePreset(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_STYLE, STYLE_AUTO);
+    }
+
+    public static void setStylePreset(Context ctx, int style) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_STYLE, style).apply();
+    }
+
+    /** The camera page theme: a classic preset when one is picked,
+     *  otherwise the dynamic/baseline theme. */
+    public static M3Theme loadForCamera(Context ctx) {
+        switch (getStylePreset(ctx)) {
+            case STYLE_LEICA: return leica();
+            case STYLE_FUJI: return fuji();
+            case STYLE_KODAK: return kodak();
+            default: return load(ctx);
+        }
+    }
+
+    /** Leica: silver-grey body, red as the signature accent, red
+     *  shutter button (the red dot). Light theme. */
+    public static M3Theme leica() {
+        return new M3Theme(
+                0xFFE20612, 0xFFFFFFFF, 0xFFFBD9DB, 0xFF5C0A0E,
+                0xFF6B6B6B, 0xFFD8D8D8, 0xFF1F1F1F,
+                0xFF8A8A8A, 0xFFD0D0D0, 0xFF1F1F1F,
+                0xFFECECEC, 0xFFDCDCDC, 0xFFFFFFFF,
+                0xFFFFFFFF, 0xFFF4F4F4, 0xFFE2E2E2, 0xFFD6D6D6, 0xFFCBCBCB,
+                0xFF1A1A1A, 0xFF4A4A4A, 0xFF8A8A8A, 0xFFC8C8C8,
+                0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B,
+                0xFF000000,
+                0xFF1A1A1A, 0xFFECECEC, 0xFFFF8A80, 0xFFE20612, false, false);
+    }
+
+    /** Fuji: white body, green primary, yellow tertiary, green shutter. */
+    public static M3Theme fuji() {
+        return new M3Theme(
+                0xFF2E7D32, 0xFFFFFFFF, 0xFFC8E6C9, 0xFF1B5E20,
+                0xFF6D7C6A, 0xFFDCE8D8, 0xFF1F2A1D,
+                0xFFF2B705, 0xFFFFF3C4, 0xFF4A3600,
+                0xFFFAFAF7, 0xFFE8E6DF, 0xFFFFFFFF,
+                0xFFFFFFFF, 0xFFF5F4F0, 0xFFEFEDE7, 0xFFE8E6DF, 0xFFE1DED6,
+                0xFF1C1F1A, 0xFF4C524A, 0xFF7A8278, 0xFFC8CCC4,
+                0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B,
+                0xFF000000,
+                0xFF1C1F1A, 0xFFFAFAF7, 0xFFA5D6A7, 0xFF2E7D32, false, false);
+    }
+
+    /** Kodak: black body, Kodak-yellow primary and shutter. Dark theme. */
+    public static M3Theme kodak() {
+        return new M3Theme(
+                0xFFFFBF00, 0xFF1A1A1A, 0xFF6B5200, 0xFFFFE082,
+                0xFFD8CFC0, 0xFF3A352C, 0xFFEDE6D6,
+                0xFFFF8A00, 0xFF5A2E00, 0xFFFFDDB3,
+                0xFF141414, 0xFF141414, 0xFF2E2E2E,
+                0xFF0A0A0A, 0xFF1A1A1A, 0xFF1F1F1F, 0xFF2A2A2A, 0xFF353535,
+                0xFFF5F0E6, 0xFFC8C0B0, 0xFF8A8172, 0xFF3A352C,
+                0xFFF2B8B5, 0xFF8C1D18, 0xFFF9DEDC,
+                0xFF000000,
+                0xFFF5F0E6, 0xFF1A1A1A, 0xFF8A6D00, 0xFFFFBF00, true, false);
     }
 
     /** Apply an alpha (0..1) to an ARGB colour, keeping its RGB. */
@@ -229,7 +311,7 @@ public final class M3Theme {
                     n1on, n2, n2out, n2outv,
                     0xFFF2B8B5, 0xFF8C1D18, 0xFFF9DEDC,
                     0xFF000000,
-                    n1inv, n1invOn, a1inv, true, true);
+                    n1inv, n1invOn, a1inv, n1inv, true, true);
         } else {
             a1 = sys(res, "system_accent1_600");
             final int a1p = sys(res, "system_accent1_100");
@@ -270,7 +352,7 @@ public final class M3Theme {
                     n1on, n2, n2out, n2outv,
                     0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B,
                     0xFF000000,
-                    n1inv, n1invOn, a1inv, false, true);
+                    n1inv, n1invOn, a1inv, n1inv, false, true);
         }
     }
 
@@ -288,7 +370,7 @@ public final class M3Theme {
                     0xFFE6E0E9, 0xFFCAC4D0, 0xFF938F99, 0xFF49454F,
                     0xFFF2B8B5, 0xFF8C1D18, 0xFFF9DEDC,
                     0xFF000000,
-                    0xFFE6E0E9, 0xFF322F35, 0xFF6750A4, true, false);
+                    0xFFE6E0E9, 0xFF322F35, 0xFF6750A4, 0xFFE6E0E9, true, false);
         } else {
             return new M3Theme(
                     0xFF6750A4, 0xFFFFFFFF, 0xFFEADDFF, 0xFF21005D,
@@ -299,7 +381,7 @@ public final class M3Theme {
                     0xFF1D1B20, 0xFF49454F, 0xFF79747E, 0xFFCAC4D0,
                     0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B,
                     0xFF000000,
-                    0xFF322F35, 0xFFF5EFF7, 0xFFD0BCFF, false, false);
+                    0xFF322F35, 0xFFF5EFF7, 0xFFD0BCFF, 0xFF322F35, false, false);
         }
     }
 }

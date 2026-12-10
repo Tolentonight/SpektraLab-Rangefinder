@@ -9,8 +9,9 @@ import android.view.View;
 /**
  * The viewfinder overlay -- guides and the level indicator.
  *
- * <p>Material You restyle: flat, no glow, no amber. The grid is a thin
- * onSurface line at 50% alpha; the level line and centre dot are the
+ * <p>Material You restyle: flat, no glow, no amber. The grid is white
+ * with a dark halo, so it reads on any scene (a flat onSurface line
+ * vanished at night); the level line and centre dot are the
  * theme primary; the angle badge is an inverseSurface pill with
  * inverseOnSurface text.
  *
@@ -102,14 +103,23 @@ public class CameraOverlayView extends View {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1));
 
-        // --- grid (flat onSurface at 50% alpha) ---
+        // --- grid: white with a dark halo, so it reads on any scene.
+        // The old flat onSurface line vanished against a dark night
+        // scene (build #51 feedback). White alone would vanish against
+        // a bright sky, so each line is drawn twice: a 3dp dark halo
+        // underneath and a 1dp white core on top. No scene sampling
+        // needed, no lag, contrast in every light. ---
         if (gridMode != GRID_OFF) {
-            paint.setColor(theme != null
-                    ? M3Theme.alpha(theme.onSurface, 0.5f) : 0x80FFFFFF);
             final float[] cuts = gridMode == GRID_GOLDEN
                     ? new float[]{0.382f, 0.618f}
                     : new float[]{1f / 3f, 2f / 3f};
             for (float c : cuts) {
+                paint.setColor(0x66000000);
+                paint.setStrokeWidth(dp(3));
+                canvas.drawLine(w * c, 0, w * c, h, paint);
+                canvas.drawLine(0, h * c, w, h * c, paint);
+                paint.setColor(0xCCFFFFFF);
+                paint.setStrokeWidth(dp(1));
                 canvas.drawLine(w * c, 0, w * c, h, paint);
                 canvas.drawLine(0, h * c, w, h * c, paint);
             }

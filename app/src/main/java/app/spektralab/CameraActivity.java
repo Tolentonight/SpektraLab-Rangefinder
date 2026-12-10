@@ -232,6 +232,23 @@ public class CameraActivity extends Activity {
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader captureReader;
+    /** A second still reader (JPEG) for zoomed shots: a zoomed RAW
+     *  still is rejected by the HAL (build #51: "拍摄失败 (0)"), so
+     *  zoomed shots go out as JPEG -- which is also how the HAL
+     *  switches to the ultra-wide/tele lens for the zoomed field of
+     *  view. Null when the device has no RAW support, in which case
+     *  captureReader is already JPEG. */
+    private ImageReader jpegReader;
+    /** True when this shot's still is a DNG: only at 1x with RAW
+     *  support. Set per shot in takePicture, read in doStillCapture. */
+    private boolean captureStillRaw = true;
+    /** The shutter-speed pill next to the zoom control, and the
+     *  second-level shutter-speed strip it toggles. */
+    private TextView shutterPill;
+    private LinearLayout shutterStrip;
+    private android.widget.HorizontalScrollView shutterScroll;
+    /** The style-preset segmented control in the settings sheet. */
+    private M3SegmentedView styleSegmented;
     private CameraCharacteristics characteristics;
     private boolean captureRaw = false;
     private Size previewSize;
@@ -350,7 +367,7 @@ public class CameraActivity extends Activity {
      *  flash and engine are slide switches, exposure is a dial, the film
      *  is a cartridge window, the shutter is a physical key. */
     private void buildUi() {
-        theme = M3Theme.load(this);
+        theme = M3Theme.loadForCamera(this);
         final FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(theme.surface);
         rootView = root;
@@ -381,7 +398,11 @@ public class CameraActivity extends Activity {
         mainCol.addView(topBar, topLp);
 
         flashButton = tonalPill(flashLabel());
-        flashButton.setOnClickListener(v -> cycleFlash());
+        flashButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            cycleFlash();
+        });
         topBar.addView(flashButton,
                 new LinearLayout.LayoutParams(-2, dp(40)));
 
@@ -398,7 +419,11 @@ public class CameraActivity extends Activity {
         topBar.addView(engineSwitch, engLp);
 
         settingsButton = tonalPill("设置");
-        settingsButton.setOnClickListener(v -> showSettingsSheet());
+        settingsButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            showSettingsSheet();
+        });
         topBar.addView(settingsButton,
                 new LinearLayout.LayoutParams(-2, dp(40)));
 
@@ -516,16 +541,49 @@ public class CameraActivity extends Activity {
         mainCol.addView(evRow,
                 new LinearLayout.LayoutParams(-1, dp(48)));
 
-        // --- zoom row: focal ratios, Google Camera style ---
+        // --- zoom row: compact focal ratios + shutter-speed pill
+        // (build #51 feedback: the full-width segmented was too big).
+        // The segmented is a centred 216dp capsule; the shutter pill
+        // opens a second-level strip with the shutter speeds. ---
+        final LinearLayout zoomRow = new LinearLayout(this);
+        zoomRow.setOrientation(LinearLayout.HORIZONTAL);
+        zoomRow.setGravity(Gravity.CENTER);
         zoomSwitch = new M3SegmentedView(this);
         zoomSwitch.setTheme(theme);
         zoomSwitch.setLabels(zoomLabels);
         zoomSwitch.setOnSelectedListener(i -> setZoomRatio(zoomRatios[i]));
-        final LinearLayout.LayoutParams zoomLp =
-                new LinearLayout.LayoutParams(-1, dp(40));
-        zoomLp.topMargin = dp(4);
-        zoomLp.bottomMargin = dp(12);
-        mainCol.addView(zoomSwitch, zoomLp);
+        zoomRow.addView(zoomSwitch,
+                new LinearLayout.LayoutParams(dp(216), dp(36)));
+        shutterPill = tonalPill(shutterPillText());
+        shutterPill.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            final boolean show = shutterScroll.getVisibility() != View.VISIBLE;
+            shutterScroll.setVisibility(show ? View.VISIBLE : View.GONE);
+        });
+        final LinearLayout.LayoutParams shutterPillLp =
+                new LinearLayout.LayoutParams(-2, dp(36));
+        shutterPillLp.leftMargin = dp(8);
+        zoomRow.addView(shutterPill, shutterPillLp);
+        final LinearLayout.LayoutParams zoomRowLp =
+                new LinearLayout.LayoutParams(-1, dp(36));
+        zoomRowLp.topMargin = dp(4);
+        zoomRowLp.bottomMargin = dp(4);
+        mainCol.addView(zoomRow, zoomRowLp);
+
+        // --- second-level shutter-speed strip (hidden by default) ---
+        shutterStrip = new LinearLayout(this);
+        shutterStrip.setOrientation(LinearLayout.HORIZONTAL);
+        shutterScroll = new android.widget.HorizontalScrollView(this);
+        shutterScroll.setHorizontalScrollBarEnabled(false);
+        shutterScroll.setVisibility(View.GONE);
+        shutterScroll.addView(shutterStrip,
+                new LinearLayout.LayoutParams(-2, dp(34)));
+        final LinearLayout.LayoutParams shutterScrollLp =
+                new LinearLayout.LayoutParams(-1, dp(34));
+        shutterScrollLp.bottomMargin = dp(8);
+        mainCol.addView(shutterScroll, shutterScrollLp);
+        rebuildShutterStrip();
 
         // --- bottom deck: roll window | shutter | film chip ---
         deckView = new LinearLayout(this);
@@ -533,7 +591,11 @@ public class CameraActivity extends Activity {
         deckView.setGravity(Gravity.CENTER_VERTICAL);
         rollView = new M3RollView(this);
         rollView.setTheme(theme);
-        rollView.setOnClickListener(v -> onRollStatusClicked());
+        rollView.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            onRollStatusClicked();
+        });
         deckView.addView(rollView,
                 new LinearLayout.LayoutParams(dp(74), dp(62)));
         shutterView = new M3ShutterView(this);
@@ -974,6 +1036,7 @@ public class CameraActivity extends Activity {
         }
         if (at < 0) at = 0;
         final int next = (at + direction + list.size()) % list.size();
+        buzz(15);
         selectFilm(list.get(next).stockId, true);
     }
 
@@ -1038,6 +1101,9 @@ public class CameraActivity extends Activity {
             }
             zoomSwitch.setSelected(at < 0 ? 0 : at);
         }
+        // Shutter pill + second-level strip: label and chip selection.
+        if (shutterPill != null) shutterPill.setText(shutterPillText());
+        syncChipRow(shutterStrip, CameraSettings.getShutterNs(this));
         // Overlay: grid + level.
         overlayView.setGridMode(CameraSettings.getGrid(this));
         overlayView.setLevelEnabled(CameraSettings.getLevel(this));
@@ -1120,9 +1186,53 @@ public class CameraActivity extends Activity {
         if (!manualSensor || exposureRange == null) return;
         if (ns != CameraSettings.SHUTTER_AUTO && !inRange(exposureRange, ns)) return;
         CameraSettings.setShutterNs(this, ns);
+        buzz(15);
         refreshPreview();
         syncAllControls();
         syncSettingsSheet();
+    }
+
+    /** "快门 · 自动" / "快门 · 1/125": the shutter pill's label. */
+    private String shutterPillText() {
+        return "快门 · "
+                + CameraSettings.shutterLabel(CameraSettings.getShutterNs(this));
+    }
+
+    /** Build the second-level shutter-speed chips from the device caps
+     *  (same values and filtering as the settings sheet's shutter row).
+     *  Called once in buildUi; the selection syncs in syncAllControls. */
+    private void rebuildShutterStrip() {
+        if (shutterStrip == null) return;
+        shutterStrip.removeAllViews();
+        addChip(shutterStrip, "自动", CameraSettings.SHUTTER_AUTO,
+                v -> setShutterNs((Long) v));
+        if (exposureRange != null) {
+            for (long ns : CameraSettings.SHUTTER_OPTIONS_NS) {
+                if (!inRange(exposureRange, ns)) continue;
+                addChip(shutterStrip, CameraSettings.shutterLabel(ns), ns,
+                        v -> setShutterNs((Long) v));
+            }
+        }
+    }
+
+    /** A short, clearly felt vibration for key actions (shutter fire,
+     *  film/engine/zoom/shutter changes). The M3 controls already tick
+     *  via performHapticFeedback; this is the stronger pulse the user
+     *  asked for. No permission needed for the vibrator. */
+    private void buzz(int ms) {
+        try {
+            final android.os.Vibrator v = (android.os.Vibrator)
+                    getSystemService(Context.VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) return;
+            if (android.os.Build.VERSION.SDK_INT
+                    >= android.os.Build.VERSION_CODES.O) {
+                v.vibrate(android.os.VibrationEffect.createOneShot(ms,
+                        android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                v.vibrate(ms);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void setIso(int iso) {
@@ -1143,6 +1253,7 @@ public class CameraActivity extends Activity {
         final float clamped = clampZoom(ratio);
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
+        buzz(15);
         syncAllControls();
         refreshPreview();
     }
@@ -1181,6 +1292,7 @@ public class CameraActivity extends Activity {
         final String fallback = fotuFallback();
         selectedFilm = FilmRollStore.getActiveFilmPreset(this, fallback);
         selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        buzz(15);
         Toast.makeText(getApplicationContext(),
                 engine == FilmRollStore.ENGINE_FOTUFILM
                         ? "引擎：Fotufilm" : "引擎：SpektraLab",
@@ -1216,11 +1328,12 @@ public class CameraActivity extends Activity {
      *  or a system light/dark change). The sheets are hidden and
      *  rebuilt on next open, so they never hold stale colours. */
     private void applyTheme() {
-        theme = M3Theme.load(this);
+        theme = M3Theme.loadForCamera(this);
         if (rootView != null) rootView.setBackgroundColor(theme.surface);
         applySystemBars();
         if (flashButton != null) tintPill(flashButton);
         if (settingsButton != null) tintPill(settingsButton);
+        if (shutterPill != null) tintPill(shutterPill);
         if (finderHousing != null) {
             final GradientDrawable housingBg = new GradientDrawable();
             housingBg.setColor(theme.surfaceContainer);
@@ -1239,6 +1352,9 @@ public class CameraActivity extends Activity {
             settingsBuilt = false;
         }
         if (filmSheet != null && filmSheet.isShowing()) filmSheet.hide();
+        // The shutter strip's chips are built with the theme at build
+        // time; rebuild them so they follow a style change.
+        rebuildShutterStrip();
         syncAllControls();
         refreshRollUi();
     }
@@ -1342,6 +1458,25 @@ public class CameraActivity extends Activity {
         dynamicColorSwitch.setOnCheckedChangeListener(this::setDynamicColor);
         content.addView(settingRow("动态取色",
                 "界面颜色跟随系统壁纸（Android 12+）", dynamicColorSwitch));
+
+        // Style presets: follow the system or a classic look (Leica /
+        // Fuji / Kodak). Picking one re-themes the camera page at once
+        // (applyTheme closes this sheet; the page behind is already in
+        // the new style).
+        content.addView(sectionTitle("外观风格"));
+        styleSegmented = new M3SegmentedView(this);
+        styleSegmented.setTheme(theme);
+        styleSegmented.setLabels(
+                new String[]{"跟随系统", "徕卡", "富士", "柯达"});
+        styleSegmented.setOnSelectedListener(i -> {
+            M3Theme.setStylePreset(this, i);
+            buzz(15);
+            applyTheme();
+        });
+        final LinearLayout.LayoutParams styleLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        styleLp.bottomMargin = dp(4);
+        content.addView(styleSegmented, styleLp);
 
         // Pro controls: metering + WB + shutter + ISO.
         content.addView(sectionTitle("专业控制"));
@@ -1453,6 +1588,17 @@ public class CameraActivity extends Activity {
         if (dynamicColorSwitch != null) {
             dynamicColorSwitch.setChecked(
                     M3Theme.getDynamicColorEnabled(this), false);
+        }
+        if (styleSegmented != null) {
+            styleSegmented.setSelected(M3Theme.getStylePreset(this));
+        }
+        // A classic preset pins its own palette, so the dynamic-colour
+        // switch does nothing until "跟随系统" is picked again.
+        final boolean autoStyle =
+                M3Theme.getStylePreset(this) == M3Theme.STYLE_AUTO;
+        if (dynamicColorSwitch != null) {
+            dynamicColorSwitch.setEnabled(autoStyle);
+            dynamicColorSwitch.setAlpha(autoStyle ? 1f : 0.45f);
         }
         if (meteringSegmented != null) {
             meteringSegmented.setSelected(CameraSettings.getMetering(this));
@@ -1903,11 +2049,17 @@ public class CameraActivity extends Activity {
     /** One place that turns the stored settings into a capture request.
      *  Used by the preview repeating request and by the still capture, so
      *  what the user sees is what the still gets. */
-    private void applyCaptureSettings(CaptureRequest.Builder b) {
+    private void applyCaptureSettings(CaptureRequest.Builder b, boolean forStill) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         final int af = continuousPictureAfMode();
         if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
-        if (zoomRatioRange != null) {
+        if (forStill && captureStillRaw) {
+            // A DNG is a full-sensor frame: no zoom control at all. A
+            // zoomed RAW still is rejected by the HAL (build #51:
+            // "拍摄失败 (0)"), and a crop would throw away the sensor
+            // data RAW exists to keep. Zoomed shots go out as JPEG
+            // (see stillReader), where the zoom below applies.
+        } else if (zoomRatioRange != null) {
             // API 30+: let the HAL do the zoom, including below 1x --
             // it switches to the ultra-wide physical lens itself. A crop
             // region can only zoom in, never out, so it is not set here.
@@ -2190,6 +2342,23 @@ public class CameraActivity extends Activity {
             captureReader = ImageReader.newInstance(
                     captureSize.getWidth(), captureSize.getHeight(), format, 2);
             captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
+            // A second still reader (JPEG) for zoomed shots: a zoomed
+            // RAW still is rejected by the HAL (build #51), and only a
+            // JPEG still can switch to the ultra-wide/tele lens. When
+            // the device has no RAW support, captureReader is already
+            // JPEG and no second reader is needed.
+            jpegReader = null;
+            if (captureRaw) {
+                final Size jpegSize =
+                        largestSize(map.getOutputSizes(ImageFormat.JPEG));
+                if (jpegSize != null) {
+                    jpegReader = ImageReader.newInstance(
+                            jpegSize.getWidth(), jpegSize.getHeight(),
+                            ImageFormat.JPEG, 2);
+                    jpegReader.setOnImageAvailableListener(
+                            readerListener, cameraHandler);
+                }
+            }
             cameraOpening = true;
             manager.openCamera(cameraId, deviceCallback, cameraHandler);
         } catch (CameraAccessException e) {
@@ -2293,11 +2462,13 @@ public class CameraActivity extends Activity {
     }
 
     /** Rotate + scale-to-fill the preview so it appears upright and
-     *  fills the viewfinder with no stretch. Without this, a landscape
-     *  buffer in a portrait activity shows sideways (the build #36
-     *  deformation). The matrix follows the Camera2 sample: map the
-     *  view onto the rotated buffer rect, scale to cover, then rotate.
-     *  No-op until the view is measured and the preview size is known. */
+     *  fills the viewfinder with no stretch. The matrix follows the
+     *  Camera2Basic sample exactly, keyed on the DISPLAY rotation:
+     *  the framework already accounts for the sensor orientation in
+     *  the buffer, so this transform only corrects for the display.
+     *  The old code rotated by the sensor-relative angle in portrait
+     *  and showed the scene sideways (build #51). No-op until the
+     *  view is measured and the preview size is known. */
     private void configurePreviewTransform() {
         if (previewView == null || previewSize == null) return;
         final int vw = previewView.getWidth();
@@ -2306,24 +2477,26 @@ public class CameraActivity extends Activity {
             previewView.post(this::configurePreviewTransform);
             return;
         }
-        final int rot = previewRotationDeg();
-        if (rot == 0) {
-            previewView.setTransform(null);
-            return;
-        }
+        final int rotation =
+                getWindowManager().getDefaultDisplay().getRotation();
         final Matrix matrix = new Matrix();
         final RectF viewRect = new RectF(0, 0, vw, vh);
         final RectF bufferRect = new RectF(0, 0, previewSize.getHeight(),
                 previewSize.getWidth());
         final float cx = viewRect.centerX();
         final float cy = viewRect.centerY();
-        bufferRect.offset(cx - bufferRect.centerX(),
-                cy - bufferRect.centerY());
-        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
-        final float scale = Math.max(vh / (float) previewSize.getHeight(),
-                vw / (float) previewSize.getWidth());
-        matrix.postScale(scale, scale, cx, cy);
-        matrix.postRotate(rot, cx, cy);
+        if (rotation == Surface.ROTATION_90
+                || rotation == Surface.ROTATION_270) {
+            bufferRect.offset(cx - bufferRect.centerX(),
+                    cy - bufferRect.centerY());
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL);
+            final float scale = Math.max(vh / (float) previewSize.getHeight(),
+                    vw / (float) previewSize.getWidth());
+            matrix.postScale(scale, scale, cx, cy);
+            matrix.postRotate(90 * (rotation - 2), cx, cy);
+        } else if (rotation == Surface.ROTATION_180) {
+            matrix.postRotate(180, cx, cy);
+        }
         previewView.setTransform(matrix);
     }
 
@@ -2373,6 +2546,7 @@ public class CameraActivity extends Activity {
             final List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
             targets.add(captureReader.getSurface());
+            if (jpegReader != null) targets.add(jpegReader.getSurface());
             cameraDevice.createCaptureSession(targets,
                     new CameraCaptureSession.StateCallback() {
                         @Override
@@ -2408,7 +2582,7 @@ public class CameraActivity extends Activity {
         final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
                 CameraDevice.TEMPLATE_PREVIEW);
         builder.addTarget(previewSurface);
-        applyCaptureSettings(builder);
+        applyCaptureSettings(builder, false);
         return builder.build();
     }
 
@@ -2456,6 +2630,13 @@ public class CameraActivity extends Activity {
             }
             captureReader = null;
         }
+        if (jpegReader != null) {
+            try {
+                jpegReader.close();
+            } catch (Throwable ignored) {
+            }
+            jpegReader = null;
+        }
         if (pendingRawImage != null) {
             try {
                 pendingRawImage.close();
@@ -2479,6 +2660,12 @@ public class CameraActivity extends Activity {
         rendering = true;
         if (shutterView != null) shutterView.setEnabled(false);
         setStatus("拍摄中…");
+        // This shot's format: DNG only at 1x with RAW support. A zoomed
+        // still is a JPEG (see stillReader) -- a zoomed RAW still is
+        // rejected by the HAL, and only a JPEG still can switch to the
+        // ultra-wide/tele lens for the zoomed field of view.
+        captureStillRaw = captureRaw && Math.abs(zoomFactor - 1f) < 0.01f;
+        buzz(25);
         try {
             // Phase 2: where the still goes. In realistic mode it goes to
             // the roll's private directory -- never the album, never the
@@ -2500,11 +2687,11 @@ public class CameraActivity extends Activity {
                     return;
                 }
                 captureTarget = new File(dir, "frame-" + currentRoll.currentCount
-                        + (captureRaw ? ".dng" : ".jpg"));
+                        + (captureStillRaw ? ".dng" : ".jpg"));
             } else {
                 captureTarget = new File(getCacheDir(),
                         "phase1-capture-" + System.currentTimeMillis()
-                        + (captureRaw ? ".dng" : ".jpg"));
+                        + (captureStillRaw ? ".dng" : ".jpg"));
             }
             // Material You: flash needs an AE precapture metering pass
             // before the still, or the flash never fires (build #36 bug:
@@ -2544,7 +2731,7 @@ public class CameraActivity extends Activity {
             final CaptureRequest.Builder b = cameraDevice.createCaptureRequest(
                     CameraDevice.TEMPLATE_PREVIEW);
             b.addTarget(previewSurface);
-            applyCaptureSettings(b);
+            applyCaptureSettings(b, false);
             b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
                     CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START);
             session.capture(b.build(), null, cameraHandler);
@@ -2558,17 +2745,26 @@ public class CameraActivity extends Activity {
         }
     }
 
+    /** The still's ImageReader: the RAW reader at 1x (a DNG is a
+     *  full-sensor frame), the JPEG reader whenever zoomed. */
+    private ImageReader stillReader() {
+        if (captureStillRaw) return captureReader;
+        return jpegReader != null ? jpegReader : captureReader;
+    }
+
     /** The still capture itself (was the body of takePicture). */
     private void doStillCapture(final CameraCaptureSession session) {
         try {
             final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
-            builder.addTarget(captureReader.getSurface());
+            builder.addTarget(stillReader().getSurface());
             // Detail pass: the still uses the same settings as the preview
             // (exposure, flash, white balance, metering, manual, zoom), so
-            // what the user sees is what the still gets.
-            applyCaptureSettings(builder);
-            if (!captureRaw) {
+            // what the user sees is what the still gets. A DNG still gets
+            // no zoom control (see applyCaptureSettings); a zoomed still
+            // is a JPEG from stillReader.
+            applyCaptureSettings(builder, true);
+            if (!captureStillRaw) {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
             }
             session.capture(builder.build(), stillCallback, cameraHandler);
@@ -2612,7 +2808,10 @@ public class CameraActivity extends Activity {
                 public void onImageAvailable(ImageReader reader) {
                     final Image image = reader.acquireLatestImage();
                     if (image == null) return;
-                    if (captureRaw) {
+                    // The DNG path belongs to the RAW reader only; the
+                    // JPEG reader (zoomed shots, or a device without
+                    // RAW) goes out as a JPEG.
+                    if (captureRaw && reader == captureReader) {
                         if (pendingResult != null) {
                             final TotalCaptureResult result = pendingResult;
                             pendingResult = null;
