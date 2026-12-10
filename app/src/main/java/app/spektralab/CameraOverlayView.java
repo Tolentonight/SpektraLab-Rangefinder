@@ -279,7 +279,7 @@ public class CameraOverlayView extends View {
             }
             if (focusState != FOCUS_IDLE) {
                 final int color = focusState == FOCUS_LOCKED
-                        ? (theme != null ? theme.accent : 0xFF4CAF50)
+                        ? (theme != null ? theme.primary : 0xFF4CAF50)
                         : focusState == FOCUS_FAILED
                                 ? 0xFFE57373
                                 : 0xFFFFFFFF;
