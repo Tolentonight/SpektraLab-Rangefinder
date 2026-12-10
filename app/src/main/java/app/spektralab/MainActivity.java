@@ -725,8 +725,6 @@ public class MainActivity extends Activity {
         // speaks when there is a newer build than this one.
         new android.os.Handler(android.os.Looper.getMainLooper())
                 .postDelayed(() -> UpdateCheck.check(this, false), 3000);
-        // Once per build, and late enough that the canvas has settled first.
-        maybeShowFeedbackGroup();
         // The settings page is forty views of `label()` + font spans. Built here,
         // on an idle-ish moment, the first tap on the menu is one frame instead
         // of six.
@@ -3486,7 +3484,9 @@ public class MainActivity extends Activity {
      * ended 38 dp *below* the line and 「高太多了」 was right.
      */
     private static final int PANEL_CAP_DP = 230;
-    /** 反馈群：the one place a user can reach a human. Shown once per build. */
+    /** 反馈群：the one place a user can reach a human. Opens only from the
+     *  settings 「反馈群」 row since 2026-12-10 (the once-per-build auto
+     *  pop-up was removed). */
     private static final String QQ_GROUP = "1134320449";
     // **A hidden pixel ceiling, for one purpose: letting a tester name a size
     // the device's free-memory estimate would not pick.** `maxImportPixels`
@@ -3501,11 +3501,11 @@ public class MainActivity extends Activity {
      *  own 2^21. Raising it is the only way to ask "is this a band seam?" on a
      *  device that shows the symptom and not on one that does not. */
     private static final String DEBUG_BAND_CAP = "band_cap";
-    private static final String PROMO_PREFS = "promo";
-    private static final String PROMO_SEEN_CODE = "qq_group_seen_code";
-    /** Retired: 「不再自动弹出」 is gone, and the card shows once per build
-     *  regardless. Kept so an old install's value can never be mistaken for a
-     *  setting this build reads. */
+    /** Retired: the card used to pop up once per build, and 「不再自动弹出」
+     *  was dropped for it. The auto-show is gone now (2026-12-10): the card
+     *  opens only from the settings 「反馈群」 row. The key stays so an old
+     *  install's value can never be mistaken for a setting this build
+     *  reads. */
     private static final String PROMO_MUTED = "qq_group_muted";
 
     // **One shelf, both engines.** The second engine used to get a tab of its
@@ -28605,23 +28605,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The feedback group, in the app's own card rather than a system dialog.
-     *
-     *  <p>Shown once per build -- **unconditionally**. 「不再自动弹出」 used to be
-     *  honoured across updates, and a build that arrived after it never
-     *  introduced the groups at all; the owner's rule now is that every update
-     *  mentions them exactly once, so `PROMO_MUTED` is deliberately not read any
-     *  more (the key stays for old installs). The About sheet keeps a permanent
-     *  entry, so the way back never depends on this having appeared. */
-    private void maybeShowFeedbackGroup() {
-        final android.content.SharedPreferences p = getSharedPreferences(PROMO_PREFS, MODE_PRIVATE);
-        if (p.getInt(PROMO_SEEN_CODE, 0) == UpdateCheck.versionCode(this)) return;
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            if (isFinishing() || !uiReady) return;
-            showFeedbackGroup();
-        }, 1800);
-    }
-
     /**
      * One "scan to join" block: the code on the left, the words on the right.
      *
@@ -28662,7 +28645,6 @@ public class MainActivity extends Activity {
 
     void showFeedbackGroup() {
         if (isFinishing()) return;
-        final android.content.SharedPreferences p = getSharedPreferences(PROMO_PREFS, MODE_PRIVATE);
         final android.app.Dialog dialog = new android.app.Dialog(this);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -28778,9 +28760,6 @@ public class MainActivity extends Activity {
         actions.addView(copy, new LinearLayout.LayoutParams(0, dp(42), 1.45f));
         card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
-        // **No 「不再自动弹出」 any more.** The card reappears once per update by
-        // design (see `maybeShowFeedbackGroup`), so the button could only lie.
-
         dialog.setContentView(card);
         dialog.setCanceledOnTouchOutside(true);
         dialog.show();
@@ -28792,8 +28771,6 @@ public class MainActivity extends Activity {
             dialog.getWindow().setDimAmount(0.32f);
         }
         popInCard(card);
-        // Shown counts as seen: the point is that a new build mentions it once.
-        p.edit().putInt(PROMO_SEEN_CODE, UpdateCheck.versionCode(this)).apply();
     }
 
     private boolean copyToClipboard(String labelText, String text) {
