@@ -327,7 +327,7 @@ public class DarkroomActivity extends Activity {
         weatherLine.setTextSize(14);
         weatherLine.setTextColor(theme.onSurfaceVariant);
         weatherLine.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 1f));
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         weatherRow.addView(weatherLine);
         final TextView weatherRefresh = tonalPill("刷新天气");
         weatherRefresh.setOnClickListener(v -> {
@@ -418,7 +418,7 @@ public class DarkroomActivity extends Activity {
         heaterEnds.addView(heaterMin);
         final TextView heaterSpacer = new TextView(this);
         heaterSpacer.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 1f));
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         heaterEnds.addView(heaterSpacer);
         final TextView heaterMax = new TextView(this);
         heaterMax.setText("32°C · 每格 0.5°C");

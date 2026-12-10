@@ -326,7 +326,7 @@ public final class FilmRenderService {
     public static Uri render(Context context, String sourcePath,
                              String filmStock, String printStock) throws IOException {
         return render(context, sourcePath, filmStock, printStock,
-                DevelopTemp.Profile.neutral());
+                DevelopTemp.neutral());
     }
 
     /**
