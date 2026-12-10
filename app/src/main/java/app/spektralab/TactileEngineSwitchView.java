@@ -114,9 +114,12 @@ public class TactileEngineSwitchView extends View {
         canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
         edgePaint.setColor(t.shadowDark);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
-        canvas.drawLine(dp(6), dp(1.5f), w - dp(6), dp(1.5f), edgePaint);
+        // The edge lines must end where the pill's corner curve
+        // begins (x = radius): the old 6dp inset let the line ends
+        // float outside the rounded corners, past the curve.
+        canvas.drawLine(radius, dp(1.5f), w - radius, dp(1.5f), edgePaint);
         edgePaint.setColor(t.shadowLight);
-        canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
+        canvas.drawLine(radius, h - dp(1.5f), w - radius, h - dp(1.5f),
                 edgePaint);
         // Thumb: a soft dark rounded rect behind it, then the active
         // fill. Width is half the track minus the padding, per the

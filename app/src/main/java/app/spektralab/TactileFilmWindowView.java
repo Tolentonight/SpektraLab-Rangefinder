@@ -128,10 +128,14 @@ public class TactileFilmWindowView extends View {
                 fillPaint);
         edgePaint.setColor(0x66000000);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
-        canvas.drawLine(dp(6), dp(1.5f), w - dp(6), dp(1.5f), edgePaint);
+        // The edge lines must end where the corner curve begins
+        // (x = radius): the old 6dp inset let the line ends float
+        // outside the rounded corners, past the curve.
+        canvas.drawLine(dp(RADIUS_DP), dp(1.5f),
+                w - dp(RADIUS_DP), dp(1.5f), edgePaint);
         edgePaint.setColor(t.shadowLight);
-        canvas.drawLine(dp(6), h - dp(1.5f), w - dp(6), h - dp(1.5f),
-                edgePaint);
+        canvas.drawLine(dp(RADIUS_DP), h - dp(1.5f),
+                w - dp(RADIUS_DP), h - dp(1.5f), edgePaint);
         // Top row: FILM | ISO, gold, 8.5sp bold, slight letter spacing.
         textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         textPaint.setTextSize(sp(LABEL_SP));

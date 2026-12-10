@@ -107,9 +107,10 @@ public class CameraOverlayView extends View {
 
     /** Rangefinder edge shadow: clear in the middle, darkening
      *  towards the edges, corners darkest. Radius 0.68x the long
-     *  side, so the middle of each edge already picks up ~10%
-     *  black and the corners ~20% -- a visible gradient all
-     *  around the frame, not just in the corners. */
+     *  side. Outer stop is 40% black (was 25%): on device the
+     *  old gradient was invisible -- corners now reach ~34% black
+     *  and the middle of each edge ~20%, a visible rangefinder
+     *  frame shadow, not just a corner tint. */
     private void ensureVignette(int w, int h) {
         if (vignetteShader != null && vignetteW == w
                 && vignetteH == h) {
@@ -121,8 +122,8 @@ public class CameraOverlayView extends View {
         final float cy = h / 2f;
         final float r = Math.max(w, h) * 0.68f;
         vignetteShader = new RadialGradient(cx, cy, r,
-                new int[]{0x00000000, 0x00000000, 0x40000000},
-                new float[]{0f, 0.55f, 1f},
+                new int[]{0x00000000, 0x00000000, 0x66000000},
+                new float[]{0f, 0.45f, 1f},
                 Shader.TileMode.CLAMP);
         vignettePaint.setShader(vignetteShader);
     }
