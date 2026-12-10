@@ -67,6 +67,15 @@ public class FilmRollActivity extends Activity {
     private TextView darkroomButton;
     private M3SheetView filmSheet;
 
+    /** Multi-roll: the roll the status card is showing. Null means
+     *  "follow the default": the shooting roll, else the newest
+     *  developed roll. A tap on the roll shelf sets it; a new roll or
+     *  a retired roll clears it back to the default. */
+    private String viewedRollId = null;
+    private LinearLayout rollListSection;
+    private TextView rollListLabel;
+    private LinearLayout rollList;
+
     /** Box art for the active engine's films (engine 1 presets or
      *  Fotufilm stocks), rebuilt on every refresh. */
     private List<FilmBoxArt.FilmInfo> filmInfos;
@@ -193,6 +202,24 @@ public class FilmRollActivity extends Activity {
         statusCard.addView(progressTrack, trackLp);
         content.addView(statusCard, new LinearLayout.LayoutParams(-1, -2));
 
+        // ---- roll shelf: up to 5 rolls, tap to view ----
+        rollListSection = new LinearLayout(this);
+        rollListSection.setOrientation(LinearLayout.VERTICAL);
+        rollListLabel = new TextView(this);
+        rollListLabel.setText("胶卷架");
+        rollListLabel.setTextSize(18);
+        rollListLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        rollListLabel.setTextColor(theme.onSurface);
+        rollListLabel.setPadding(0, dp(20), 0, dp(8));
+        rollListSection.addView(rollListLabel,
+                new LinearLayout.LayoutParams(-2, -2));
+        rollList = new LinearLayout(this);
+        rollList.setOrientation(LinearLayout.VERTICAL);
+        rollListSection.addView(rollList,
+                new LinearLayout.LayoutParams(-1, -2));
+        content.addView(rollListSection,
+                new LinearLayout.LayoutParams(-1, -2));
+
         // ---- load a roll ----
         loadSection = new LinearLayout(this);
         loadSection.setOrientation(LinearLayout.VERTICAL);
@@ -260,7 +287,7 @@ public class FilmRollActivity extends Activity {
         sizeRow.addView(sizeButton("3 张 · 测试", FilmRollStore.SIZE_TEST), rowLp(1));
         loadSection.addView(sizeRow, new LinearLayout.LayoutParams(-1, -2));
         final TextView loadNote = new TextView(this);
-        loadNote.setText("胶卷在冲洗前都可以换片，冲洗开始后锁定。3 张是测试规格，跑全流程用。");
+        loadNote.setText("胶卷在冲洗前都可以换片，冲洗开始后锁定。3 张是测试规格，跑全流程用。胶卷架最多留 5 卷；满了再装卷，会自动让掉最旧的已出片卷（成片已在相册）。");
         loadNote.setTextSize(13);
         loadNote.setTextColor(theme.onSurfaceVariant);
         loadNote.setPadding(0, dp(8), 0, 0);
@@ -285,7 +312,13 @@ public class FilmRollActivity extends Activity {
         darkroomButton.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-            startActivity(new Intent(this, DarkroomActivity.class));
+            // Multi-roll: the darkroom opens the roll the status card is
+            // showing, not just "the" active roll.
+            final Intent intent = new Intent(this, DarkroomActivity.class);
+            if (viewedRollId != null) {
+                intent.putExtra(DarkroomActivity.EXTRA_ROLL_ID, viewedRollId);
+            }
+            startActivity(intent);
         });
         final LinearLayout.LayoutParams darkLp =
                 new LinearLayout.LayoutParams(-1, -2);
@@ -362,7 +395,13 @@ public class FilmRollActivity extends Activity {
                 final String paper = FilmPresets.byFilm(film).printStock;
                 final FilmRollStore.FilmRoll roll = FilmRollStore.createRoll(
                         FilmRollActivity.this, film, paper, size);
-                Toast.makeText(FilmRollActivity.this, "已装卷：" + roll.name, Toast.LENGTH_SHORT).show();
+                String msg = "已装卷：" + roll.name;
+                if (FilmRollStore.lastAutoDroppedRollName != null) {
+                    msg += "（已满 5 卷，移除了最旧的已出片卷："
+                            + FilmRollStore.lastAutoDroppedRollName
+                            + "，成片已在相册）";
+                }
+                Toast.makeText(FilmRollActivity.this, msg, Toast.LENGTH_LONG).show();
                 refresh();
             } catch (Throwable t) {
                 Toast.makeText(FilmRollActivity.this, "装卷失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
@@ -557,17 +596,30 @@ public class FilmRollActivity extends Activity {
     private void refresh() {
         FilmRollStore.FilmRoll active = null;
         FilmRollStore.FilmRoll viewed = null;
-        boolean hasDeveloped = false;
+        List<FilmRollStore.FilmRoll> all = null;
         try {
             active = FilmRollStore.getActiveRoll(this);
-            viewed = active;
-            if (viewed == null) {
-                final List<FilmRollStore.FilmRoll> all = FilmRollStore.listRolls(this);
+            all = FilmRollStore.listRolls(this);
+            // Multi-roll: the shelf keeps finished rolls. The card shows
+            // the tapped roll while it is still there, else the shooting
+            // roll, else the newest developed roll.
+            if (viewedRollId != null) {
                 for (FilmRollStore.FilmRoll r : all) {
-                    if (FilmRollStore.STATUS_DEVELOPED.equals(r.status)) {
+                    if (r.rollId.equals(viewedRollId)) {
                         viewed = r;
-                        hasDeveloped = true;
                         break;
+                    }
+                }
+                if (viewed == null) viewedRollId = null;
+            }
+            if (viewed == null) {
+                viewed = active;
+                if (viewed == null) {
+                    for (FilmRollStore.FilmRoll r : all) {
+                        if (FilmRollStore.STATUS_DEVELOPED.equals(r.status)) {
+                            viewed = r;
+                            break;
+                        }
                     }
                 }
             }
@@ -579,12 +631,25 @@ public class FilmRollActivity extends Activity {
             return;
         }
 
-        loadSection.setVisibility(active == null ? View.VISIBLE : View.GONE);
+        // A new roll can load while a finished roll waits: only a
+        // shooting roll hides the load section.
+        boolean shooting = false;
+        if (all != null) {
+            for (FilmRollStore.FilmRoll r : all) {
+                if (FilmRollStore.STATUS_SHOOTING.equals(r.status)) {
+                    shooting = true;
+                    break;
+                }
+            }
+        }
+        loadSection.setVisibility(shooting ? View.GONE : View.VISIBLE);
 
         // Box art follows the active engine, like the camera page.
         filmInfos = FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
                 ? FilmBoxArt.stocksToInfos(fotuStocks)
                 : FilmBoxArt.presetsToInfos(FilmPresets.all());
+
+        refreshRollList(all, viewed);
 
         if (active == null && viewed == null) {
             statusBoxArt.setVisibility(View.GONE);
@@ -617,13 +682,92 @@ public class FilmRollActivity extends Activity {
         engineSwitch.setVisibility(
                 fotuStocks == null || fotuStocks.isEmpty() ? View.GONE : View.VISIBLE);
 
-        final boolean shooting = active != null
-                && FilmRollStore.STATUS_SHOOTING.equals(active.status);
-        cutButton.setVisibility(shooting && active.currentCount > 0 ? View.VISIBLE : View.GONE);
-        final boolean canDevelop = active != null
-                && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)
-                || FilmRollStore.STATUS_DEVELOPING.equals(active.status));
-        darkroomButton.setVisibility(canDevelop || hasDeveloped ? View.VISIBLE : View.GONE);
+        // The cut acts on the active roll, so it only shows while the
+        // card is showing that roll, shooting, with shots on it.
+        final boolean viewedShooting = viewed != null
+                && FilmRollStore.STATUS_SHOOTING.equals(viewed.status);
+        cutButton.setVisibility(viewedShooting && viewed.currentCount > 0
+                ? View.VISIBLE : View.GONE);
+        // The darkroom opens the viewed roll: a ready/developing roll can
+        // develop, a developed roll can be viewed and re-developed.
+        final boolean canDarkroom = viewed != null
+                && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)
+                || FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
+                || FilmRollStore.STATUS_DEVELOPED.equals(viewed.status));
+        darkroomButton.setVisibility(canDarkroom ? View.VISIBLE : View.GONE);
+    }
+
+    /** Rebuild the roll shelf: one row per roll, newest first, at most
+     *  MAX_ROLLS. A tap views that roll in the status card above. */
+    private void refreshRollList(List<FilmRollStore.FilmRoll> all,
+            FilmRollStore.FilmRoll viewed) {
+        if (rollList == null) return;
+        rollList.removeAllViews();
+        final int count = all == null ? 0
+                : Math.min(all.size(), FilmRollStore.MAX_ROLLS);
+        rollListLabel.setText("胶卷架 · " + count + "/"
+                + FilmRollStore.MAX_ROLLS + " 卷");
+        rollListSection.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
+        if (all == null) return;
+        for (int i = 0; i < count; i++) {
+            final FilmRollStore.FilmRoll r = all.get(i);
+            final boolean selected = viewed != null
+                    && r.rollId.equals(viewed.rollId);
+            final boolean isShooting =
+                    FilmRollStore.STATUS_SHOOTING.equals(r.status);
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            final GradientDrawable rowBg = new GradientDrawable();
+            rowBg.setColor(selected ? theme.primaryContainer
+                    : theme.surfaceContainer);
+            rowBg.setCornerRadius(dp(12));
+            rowBg.setStroke(dp(1), selected ? theme.primary
+                    : theme.outlineVariant);
+            row.setBackground(rowBg);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            final M3BoxArtView art = new M3BoxArtView(this);
+            art.setInfo(filmInfoFor(r.filmStock));
+            row.addView(art, new LinearLayout.LayoutParams(dp(40), dp(52)));
+            final LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            final LinearLayout.LayoutParams colLp =
+                    new LinearLayout.LayoutParams(0, -2, 1f);
+            colLp.setMargins(dp(12), 0, dp(8), 0);
+            final TextView name = new TextView(this);
+            name.setText(rollHeader(r));
+            name.setTextSize(16);
+            name.setTypeface(null, Typeface.BOLD);
+            name.setTextColor(selected ? theme.onPrimaryContainer
+                    : theme.onSurface);
+            col.addView(name, new LinearLayout.LayoutParams(-1, -2));
+            final TextView detail = new TextView(this);
+            detail.setText("已拍 " + r.currentCount + "/" + r.size
+                    + " · " + statusText(r.status)
+                    + (isShooting ? " · 拍摄中" : ""));
+            detail.setTextSize(13);
+            detail.setTextColor(selected ? theme.onPrimaryContainer
+                    : theme.onSurfaceVariant);
+            detail.setPadding(0, dp(2), 0, 0);
+            col.addView(detail, new LinearLayout.LayoutParams(-1, -2));
+            row.addView(col, colLp);
+            final TextView mark = new TextView(this);
+            mark.setText(selected ? "✓" : "›");
+            mark.setTextSize(selected ? 16 : 20);
+            mark.setTextColor(selected ? theme.primary
+                    : theme.onSurfaceVariant);
+            row.addView(mark, new LinearLayout.LayoutParams(-2, -2));
+            row.setOnClickListener(v -> {
+                v.performHapticFeedback(
+                        android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+                viewedRollId = r.rollId;
+                refresh();
+            });
+            final LinearLayout.LayoutParams rowLp =
+                    new LinearLayout.LayoutParams(-1, -2);
+            rowLp.setMargins(0, dp(4), 0, dp(4));
+            rollList.addView(row, rowLp);
+        }
     }
 
     /** The roll's header line, derived from the roll itself -- the stored

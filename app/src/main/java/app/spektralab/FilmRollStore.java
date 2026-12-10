@@ -50,6 +50,18 @@ public final class FilmRollStore {
     /** Test-only roll size for a fast full-flow check on device. */
     public static final int SIZE_TEST = 3;
 
+    /** Multi-roll: the roll page holds at most this many rolls. One roll
+     *  shoots at a time; finished rolls (ready / developing / developed)
+     *  stay on the shelf instead of vanishing when the next roll starts.
+     *  Loading a sixth roll retires the oldest DEVELOPED roll (its
+     *  finished photos already live in the album; its latent originals
+     *  go with it, so it can no longer be re-developed). */
+    public static final int MAX_ROLLS = 5;
+
+    /** The roll createRoll just retired to make room, if any (its stored
+     *  display name, for the caller's toast). Reset on every call. */
+    public static String lastAutoDroppedRollName = null;
+
     private static final String PREFS = "film_mode";
     private static final String KEY_REALISTIC = "realistic_mode";
     private static final String KEY_FILM = "film_preset";
@@ -63,10 +75,11 @@ public final class FilmRollStore {
     public static final int ENGINE_FOTUFILM = 1;
     private static final String KEY_ENGINE = "engine";
     private static final String KEY_FILM_FOTU = "film_preset_fotu";
-    /** Linkage: the paper/base the current selection prints on, shared by
-     *  the camera and the home editor (one current selection, not one per
-     *  page). Null means "follow the film": the paper is the film's
-     *  declared paper from the catalogue. */
+    /** The paper/base the camera's shooting selection prints on. The
+     *  home editor never writes this key (camera-owns-shooting): an
+     *  editor pick changes only the photo on screen. Null means
+     *  "follow the film": the paper is the film's declared paper from
+     *  the catalogue. */
     private static final String KEY_PAPER = "paper_preset";
     /** True (default) while the paper follows the film; false once the
      *  user picks a paper by hand on either page. */
@@ -470,12 +483,31 @@ public final class FilmRollStore {
             throws IOException {
         ensureLoaded(ctx);
         synchronized (LOCK) {
+            lastAutoDroppedRollName = null;
+            // Only an unfinished roll blocks a new one: a roll that is
+            // ready to develop (or developing, or developed) stays on the
+            // shelf while the next roll shoots.
             for (FilmRoll r : rolls) {
-                if (isActive(r.status)) {
+                if (STATUS_SHOOTING.equals(r.status)) {
                     throw new IllegalStateException("已有未拍完的胶卷，先拍完或剪片。");
                 }
             }
             if (size <= 0) throw new IllegalStateException("胶卷张数不对。");
+            if (rolls.size() >= MAX_ROLLS) {
+                FilmRoll oldestDeveloped = null;
+                for (int i = rolls.size() - 1; i >= 0; i--) {
+                    if (STATUS_DEVELOPED.equals(rolls.get(i).status)) {
+                        oldestDeveloped = rolls.get(i);
+                        break;
+                    }
+                }
+                if (oldestDeveloped == null) {
+                    throw new IllegalStateException(
+                            "已满 5 卷：先把一卷送去冲洗，冲好后新建时会自动让掉最旧的已出片卷。");
+                }
+                lastAutoDroppedRollName = oldestDeveloped.name;
+                dropRollLocked(ctx, oldestDeveloped);
+            }
             final long now = System.currentTimeMillis();
             final String rollId = "roll-" + now;
             final String name = rollName(ctx, filmStock, size, now);
@@ -489,6 +521,28 @@ public final class FilmRollStore {
             saveLocked(ctx);
             return roll;
         }
+    }
+
+    /** Remove a roll from the index and delete its private directory
+     *  (latent originals). The finished photos already live in the
+     *  album, so nothing the user can see is lost -- but the roll can
+     *  no longer be re-developed. Callers hold LOCK. */
+    private static void dropRollLocked(Context ctx, FilmRoll roll) {
+        rolls.remove(roll);
+        deleteDir(rollDir(ctx, roll.rollId));
+        saveLocked(ctx);
+    }
+
+    private static void deleteDir(File dir) {
+        if (dir == null || !dir.exists()) return;
+        final File[] kids = dir.listFiles();
+        if (kids != null) {
+            for (File kid : kids) {
+                if (kid.isDirectory()) deleteDir(kid);
+                else kid.delete();
+            }
+        }
+        dir.delete();
     }
 
     /** Record one blind shot. Flips the roll to READY_TO_DEVELOP when full. */

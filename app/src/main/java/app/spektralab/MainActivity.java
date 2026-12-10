@@ -15296,7 +15296,16 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 FilmRollStore.init(this);
-                final FilmRollStore.FilmRoll roll = FilmRollStore.getActiveRoll(this);
+                // Multi-roll: a developing roll is no longer necessarily
+                // "the" active roll -- a newer roll may be shooting while
+                // an older one develops. Find the developing roll itself.
+                FilmRollStore.FilmRoll roll = null;
+                for (FilmRollStore.FilmRoll r : FilmRollStore.listRolls(this)) {
+                    if (FilmRollStore.STATUS_DEVELOPING.equals(r.status)) {
+                        roll = r;
+                        break;
+                    }
+                }
                 if (roll == null) return;
                 if (engine == null) {
                     try {

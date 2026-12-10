@@ -95,6 +95,12 @@ public class DarkroomActivity extends Activity {
     private int lastHeaterStep = -1;
 
     private String lastGridSignature = "";
+    /** Multi-roll: the roll this page was opened for (from the roll
+     *  shelf). Null means "the roll in play": the developing roll, else
+     *  a ready one, else the shooting roll, else the newest developed
+     *  roll -- the old behaviour in every single-roll case. */
+    public static final String EXTRA_ROLL_ID = "app.spektralab.extra.ROLL_ID";
+    private String selectedRollId = null;
     /** The Fotufilm catalog, read once per page (the 500 ms poll must not
      *  re-parse catalog.txt twice a second). */
     private List<FotuFilm.Stock> fotuStocks;
@@ -119,6 +125,8 @@ public class DarkroomActivity extends Activity {
             return;
         }
         fotuStocks = FotuFilm.readCatalog(this);
+        final Intent intent = getIntent();
+        if (intent != null) selectedRollId = intent.getStringExtra(EXTRA_ROLL_ID);
         buildUi();
         // Phase 4 (weather-develop): refresh the cached weather in the
         // background. A fresh cache answers at once; any failure falls
@@ -129,19 +137,29 @@ public class DarkroomActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null) {
+            final String rollId = intent.getStringExtra(EXTRA_ROLL_ID);
+            if (rollId != null) selectedRollId = rollId;
+        }
+        refresh();
+    }
+
+    @Override
     public void onBackPressed() {
         // Phase 4 (weather-develop): leaving mid-countdown aborts the
         // develop and rolls the roll back to "待冲洗" (the countdown has
         // produced nothing yet, so nothing is lost). Leaving mid-scan
         // does not abort: frames are already rendering, and the service
         // finishes them in the background.
-        FilmRollStore.FilmRoll active = null;
-        try {
-            active = FilmRollStore.getActiveRoll(this);
-        } catch (IOException ignored) {
-        }
-        if (active != null
-                && FilmRollStore.STATUS_DEVELOPING.equals(active.status)
+        // Multi-roll: only the roll this page is showing can be
+        // cancelled by leaving; another roll's develop keeps running.
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed != null
+                && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
+                && viewed.rollId.equals(DevelopService.currentRollId)
                 && "developing".equals(DevelopService.phase)) {
             cancelDevelop();
             finish();
@@ -546,14 +564,15 @@ public class DarkroomActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void startDevelop() {
-        FilmRollStore.FilmRoll active;
-        try {
-            active = FilmRollStore.getActiveRoll(this);
-        } catch (IOException e) {
-            Toast.makeText(this, "读胶卷失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        // Multi-roll: develop the roll this page is showing, not "the"
+        // active roll -- a ready roll can wait on the shelf while
+        // another roll shoots.
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null) return;
+        if (!FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)
+                && !FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             return;
         }
-        if (active == null) return;
         if ("developing".equals(DevelopService.phase)
                 || "scanning".equals(DevelopService.phase)) {
             Toast.makeText(this, "正在冲洗中…", Toast.LENGTH_SHORT).show();
@@ -564,7 +583,7 @@ public class DarkroomActivity extends Activity {
         // .ensureBound), so a roll must never be refused with "go
         // open the camera first". The Fotufilm path never needed the
         // engine at all (it takes the file by path).
-        DevelopService.start(this, active.rollId);
+        DevelopService.start(this, viewed.rollId);
         refresh();
     }
 
@@ -581,15 +600,34 @@ public class DarkroomActivity extends Activity {
     // cleanup) decides otherwise.
     // ------------------------------------------------------------------
 
-    /** The roll the page is showing: the active one, else the first
-     *  DEVELOPED roll. The same lookup refresh() uses. */
+    /** The roll the page is showing: the shelf's pick when this page
+     *  was opened for one, else the roll being developed, else one
+     *  waiting to develop, else the shooting roll, else the newest
+     *  developed roll. In every single-roll case this is the old
+     *  lookup (the active roll, else the first developed roll). */
     private FilmRollStore.FilmRoll viewedRoll() {
         try {
-            final FilmRollStore.FilmRoll active = FilmRollStore.getActiveRoll(this);
-            if (active != null) return active;
-            for (FilmRollStore.FilmRoll r : FilmRollStore.listRolls(this)) {
-                if (FilmRollStore.STATUS_DEVELOPED.equals(r.status)) return r;
+            if (selectedRollId != null) {
+                final FilmRollStore.FilmRoll picked =
+                        FilmRollStore.getRoll(this, selectedRollId);
+                if (picked != null) return picked;
             }
+            FilmRollStore.FilmRoll shooting = null;
+            FilmRollStore.FilmRoll developed = null;
+            for (FilmRollStore.FilmRoll r : FilmRollStore.listRolls(this)) {
+                if (FilmRollStore.STATUS_DEVELOPING.equals(r.status)) return r;
+                if (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(r.status)) return r;
+                if (shooting == null
+                        && FilmRollStore.STATUS_SHOOTING.equals(r.status)) {
+                    shooting = r;
+                }
+                if (developed == null
+                        && FilmRollStore.STATUS_DEVELOPED.equals(r.status)) {
+                    developed = r;
+                }
+            }
+            if (shooting != null) return shooting;
+            return developed;
         } catch (IOException ignored) {
         }
         return null;
@@ -616,20 +654,15 @@ public class DarkroomActivity extends Activity {
      *  already scanned keep their finished photos, and the next run
      *  starts a fresh countdown. */
     private void cancelDevelop() {
-        FilmRollStore.FilmRoll active;
-        try {
-            active = FilmRollStore.getActiveRoll(this);
-        } catch (IOException e) {
-            Toast.makeText(this, "读胶卷失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+        // Multi-roll: cancel the develop this page is showing.
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null
+                || !FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             return;
         }
-        if (active == null
-                || !FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
-            return;
-        }
-        DevelopService.cancel(this, active.rollId);
+        DevelopService.cancel(this, viewed.rollId);
         try {
-            FilmRollStore.cancelDevelop(this, active.rollId);
+            FilmRollStore.cancelDevelop(this, viewed.rollId);
         } catch (Throwable t) {
             Toast.makeText(this, "取消失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
             return;
@@ -698,24 +731,11 @@ public class DarkroomActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void refresh() {
-        FilmRollStore.FilmRoll active = null;
-        FilmRollStore.FilmRoll viewed = null;
-        try {
-            active = FilmRollStore.getActiveRoll(this);
-            viewed = active;
-            if (viewed == null) {
-                final List<FilmRollStore.FilmRoll> all = FilmRollStore.listRolls(this);
-                for (FilmRollStore.FilmRoll r : all) {
-                    if (FilmRollStore.STATUS_DEVELOPED.equals(r.status)) {
-                        viewed = r;
-                        break;
-                    }
-                }
-            }
-        } catch (IOException e) {
-            rollInfo.setText("胶卷记录读不出来：" + e.getMessage());
-            return;
-        }
+        // Multi-roll: the page shows the shelf's pick when opened for
+        // one, else the roll in play (see viewedRoll). `active` is gone
+        // here on purpose: with several rolls around, "the active roll"
+        // is not necessarily the roll this page is showing.
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
 
         final boolean fast = FilmRollStore.isDevelopFast(this);
         speedSwitch.setSelected(fast ? 1 : 0);
@@ -741,7 +761,7 @@ public class DarkroomActivity extends Activity {
             heaterLabel.setText(heaterLabelText(DevelopTemp.getHeaterTempC(this)));
         }
 
-        if (active == null && viewed == null) {
+        if (viewed == null) {
             rollInfo.setText("没有进行中的胶卷");
             statusDetail.setText("去胶卷页装一卷开始拍。");
             setProgress(0f, "", "");
@@ -754,12 +774,12 @@ public class DarkroomActivity extends Activity {
                     + (viewed.developConfirmed ? " · 已确认出片" : ""));
         }
 
-        final boolean canDevelop = active != null
-                && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)
-                || FilmRollStore.STATUS_DEVELOPING.equals(active.status));
+        final boolean canDevelop = viewed != null
+                && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)
+                || FilmRollStore.STATUS_DEVELOPING.equals(viewed.status));
         developButton.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
         speedSwitch.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
-        if (active != null && FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
+        if (viewed != null && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             developButton.setText("继续冲洗扫描");
         } else {
             developButton.setText("开始冲洗扫描");
@@ -768,8 +788,14 @@ public class DarkroomActivity extends Activity {
         // Phase 4 (weather-develop): cancel while the service is
         // developing or scanning; re-develop / confirm once the roll is
         // DEVELOPED and not yet confirmed.
-        final boolean cancelling = active != null
-                && FilmRollStore.STATUS_DEVELOPING.equals(active.status)
+        // Multi-roll: the live progress numbers belong to the roll the
+        // service is working on (DevelopService.currentRollId). When the
+        // viewed roll is a different one, its countdown is not running
+        // here -- show "interrupted" instead of another roll's numbers.
+        final boolean liveDeveloping = viewed != null
+                && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
+                && viewed.rollId.equals(DevelopService.currentRollId);
+        final boolean cancelling = liveDeveloping
                 && ("developing".equals(DevelopService.phase)
                 || "scanning".equals(DevelopService.phase));
         cancelButton.setVisibility(cancelling ? View.VISIBLE : View.GONE);
@@ -779,26 +805,26 @@ public class DarkroomActivity extends Activity {
         redevelopButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
         confirmButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
 
-        if (active != null && FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
-            if ("developing".equals(DevelopService.phase)) {
+        if (viewed != null && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
+            if (liveDeveloping && "developing".equals(DevelopService.phase)) {
                 final long total = Math.max(1, DevelopService.developTotalMs);
                 final long remaining = Math.max(0, DevelopService.developRemainingMs);
                 final float done = 1f - (float) remaining / (float) total;
                 setProgress(done, developStageName(done, remaining),
                         developStageDesc(done));
-            } else if ("scanning".equals(DevelopService.phase)) {
+            } else if (liveDeveloping && "scanning".equals(DevelopService.phase)) {
                 final int total = Math.max(1, DevelopService.totalCount);
                 final int doneCount = Math.min(DevelopService.scannedCount, total);
                 final int showing = Math.min(doneCount + 1, total);
                 setProgress((float) doneCount / (float) total,
                         "扫描中 · 正在扫描第 " + showing + "/" + total + " 张", "");
-            } else if ("failed".equals(DevelopService.phase)) {
+            } else if (liveDeveloping && "failed".equals(DevelopService.phase)) {
                 setProgress(0f, "冲洗失败",
                         DevelopService.error == null ? "" : DevelopService.error);
             } else {
                 setProgress(0f, "冲洗已中断", "点“继续冲洗扫描”可恢复。");
             }
-        } else if (active != null && FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)) {
+        } else if (viewed != null && FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)) {
             // Phase 4: the wait is the temperature-scaled total, not the
             // flat 10 minutes / 1 minute the old text promised.
             final long totalS = Math.max(1,
@@ -811,7 +837,7 @@ public class DarkroomActivity extends Activity {
                     : "当前为真实时间（" + totalText + "）。"));
         } else if (viewed != null && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
             setProgress(1f, "已出片", "点一张照片查看。原片已存入相册。");
-        } else if (active == null && viewed == null) {
+        } else if (viewed == null) {
             // Already set above.
         } else {
             setProgress(0f, "", "");
