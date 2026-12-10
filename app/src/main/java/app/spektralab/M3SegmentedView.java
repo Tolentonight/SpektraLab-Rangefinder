@@ -32,16 +32,30 @@ public class M3SegmentedView extends View {
         void onSelected(int index);
     }
 
+    /** Fired when the user taps a disabled segment. The selection is
+     *  left untouched; the caller explains why the segment is off. */
+    public interface OnDisabledSelectedListener {
+        void onDisabledSelected(int index);
+    }
+
     private static final float HEIGHT_DP = 40f;
     private static final float TEXT_SP = 13f;
     private static final float STROKE_DP = 1f;
     private static final float TEXT_PAD_DP = 8f;
     private static final float TAP_SLOP_DP = 8f;
+    /** A disabled segment's label alpha, matching View's 0.38 disabled alpha. */
+    private static final int DISABLED_ALPHA = 97;
 
     private M3Theme theme;
     private String[] labels = new String[0];
     private int selected = -1;
     private OnSelectedListener listener;
+    private OnDisabledSelectedListener disabledListener;
+    /** Phase 6: per-segment disable (e.g. the sub-1x zoom ratios on a
+     *  device whose HAL offers no zoom-ratio range). Same length as
+     *  labels; null means nothing is disabled. A disabled segment
+     *  stays visible (greyed) so the layout does not shift. */
+    private boolean[] disabledSegments;
     /** Label size; 13sp default, the 30dp zoom strip uses 11sp. */
     private float textSizeSp = TEXT_SP;
 
@@ -85,8 +99,37 @@ public class M3SegmentedView extends View {
         } else if (selected >= this.labels.length) {
             selected = this.labels.length - 1;
         }
+        // Keep the disabled map the same length as the labels; a
+        // re-label drops disable flags that no longer have a segment.
+        if (disabledSegments != null
+                && disabledSegments.length != this.labels.length) {
+            final boolean[] kept = new boolean[this.labels.length];
+            System.arraycopy(disabledSegments, 0, kept, 0,
+                    Math.min(disabledSegments.length, kept.length));
+            disabledSegments = kept;
+        }
         requestLayout();
         invalidate();
+    }
+
+    /** Disable (grey out) individual segments. A disabled segment stays
+     *  visible and tappable-for-explanation, but never becomes the
+     *  selection. Pass null to clear all disables. */
+    public void setDisabledSegments(boolean[] disabled) {
+        if (disabled == null) {
+            disabledSegments = null;
+        } else {
+            disabledSegments = new boolean[labels.length];
+            System.arraycopy(disabled, 0, disabledSegments, 0,
+                    Math.min(disabled.length, labels.length));
+        }
+        invalidate();
+    }
+
+    /** True when the segment at {@code index} is disabled. */
+    public boolean isSegmentDisabled(int index) {
+        return disabledSegments != null && index >= 0
+                && index < disabledSegments.length && disabledSegments[index];
     }
 
     /** Select without firing the listener. */
@@ -110,6 +153,10 @@ public class M3SegmentedView extends View {
 
     public void setOnSelectedListener(OnSelectedListener l) {
         listener = l;
+    }
+
+    public void setOnDisabledSelectedListener(OnDisabledSelectedListener l) {
+        disabledListener = l;
     }
 
     /** The label size in sp (13 default). The tactile zoom strip sets
@@ -212,6 +259,8 @@ public class M3SegmentedView extends View {
                                 : android.graphics.Typeface.NORMAL);
                 textPaint.setColor(isSel ? t.onPrimaryContainer
                         : t.onSurfaceVariant);
+                // A disabled segment reads as off, not as a choice.
+                textPaint.setAlpha(isSegmentDisabled(i) ? DISABLED_ALPHA : 255);
                 final String label = labels[i] == null ? "" : labels[i];
                 final CharSequence shown = TextUtils.ellipsize(label,
                         textPaint, Math.max(0f, segW - 2f * pad),
@@ -244,6 +293,16 @@ public class M3SegmentedView extends View {
                             * labels.length);
                     final int clamped = Math.max(0,
                             Math.min(index, labels.length - 1));
+                    if (isSegmentDisabled(clamped)) {
+                        // Disabled, not dead: explain, do not select.
+                        performHapticFeedback(
+                                HapticFeedbackConstants.VIRTUAL_KEY);
+                        if (disabledListener != null) {
+                            disabledListener.onDisabledSelected(clamped);
+                        }
+                        performClick();
+                        return true;
+                    }
                     if (clamped != selected) {
                         selected = clamped;
                         invalidate();

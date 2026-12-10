@@ -115,6 +115,62 @@ public final class FilmRenderService {
         return sharedEngine != null;
     }
 
+    /** Clear the binding when the bound engine has been closed (see
+     *  MainActivity.onDestroy / rebuildEngineAndReload). close() does
+     *  not zero the engine handle, so nothing can tell a dead engine
+     *  from a live one afterwards -- a stale binding would be adopted
+     *  again by ensureEngine/ensureBound and render against freed
+     *  native state. Only clears when the given instance is the one
+     *  bound. */
+    public static void unbindIf(SpektraLabEngine engine) {
+        if (engine == null) return;
+        synchronized (ENSURE_LOCK) {
+            if (sharedEngine == engine) sharedEngine = null;
+        }
+    }
+
+    /** The engine bound by {@link #bind}, or null when nothing is bound.
+     *  MainActivity.ensureEngine() reuses this instead of building a
+     *  second Vulkan device when the darkroom has already bound one. */
+    public static SpektraLabEngine boundEngine() {
+        return sharedEngine;
+    }
+
+    /**
+     * Claim the process-wide render gate for a render that does not go
+     * through {@link #render} (the editor's own canvas renders).
+     *
+     * <p>Why a flag, not the lock object: {@code RENDER_GATE} is only
+     * ever held for the instant the flag is checked -- the render
+     * itself runs after it is released -- so synchronizing on the bare
+     * object for a whole render would serialize nothing. The flag is
+     * the gate: at most one render in the process holds it, and a
+     * second render must defer (or fail) instead of interleaving on
+     * the one shared native result buffer. The claim is not re-entrant
+     * and is released by {@link #releaseRender}; a caller that claims
+     * must release on every exit path, including early returns.
+     *
+     * @return true when the gate was free and is now held by the caller
+     */
+    public static boolean tryClaimRender() {
+        synchronized (RENDER_GATE) {
+            if (rendering) return false;
+            rendering = true;
+            return true;
+        }
+    }
+
+    /** Release a claim taken by {@link #tryClaimRender} (or by
+     *  {@link #render}). Safe to call when nothing is claimed: it
+     *  only clears the flag. Callers that release twice for one claim
+     *  must guard against clearing a newer claim -- see
+     *  MainActivity's ownership flag. */
+    public static void releaseRender() {
+        synchronized (RENDER_GATE) {
+            rendering = false;
+        }
+    }
+
     // ------------------------------------------------------------------ self-healing bind
 
     /** Guards engine creation: at most one thread in this process ever
@@ -382,9 +438,13 @@ public final class FilmRenderService {
         if (!fotu && engine == null) {
             throw new IllegalStateException("渲染引擎未就绪：请从主界面重新进入相机。");
         }
-        synchronized (RENDER_GATE) {
-            if (rendering) throw new IllegalStateException("已有渲染在进行，请等它完成。");
-            rendering = true;
+        // The process-wide gate (see tryClaimRender): at most one render
+        // in flight, whatever path it came from. A second call fails
+        // loudly instead of queueing -- the camera and the develop
+        // service are one shot at a time, and a silent wait would look
+        // like a hung shutter.
+        if (!tryClaimRender()) {
+            throw new IllegalStateException("已有渲染在进行，请等它完成。");
         }
         try {
             if (fotu) {
@@ -394,9 +454,7 @@ public final class FilmRenderService {
             return renderLocked(context, engine, source, film, paper, profile,
                     defectSeed, frameIndex, frameCount, defects);
         } finally {
-            synchronized (RENDER_GATE) {
-                rendering = false;
-            }
+            releaseRender();
         }
     }
 
@@ -416,7 +474,8 @@ public final class FilmRenderService {
      * returns 4 and is reported as out-of-memory, exactly as the editor
      * reports it.
      *
-     * <p>Locking: the caller already holds RENDER_GATE, and process() takes
+     * <p>Locking: the caller already holds the process render gate (see
+     * {@link #tryClaimRender}), and process() takes
      * FotuFilm.RENDER_LOCK itself, so no two renders in this process can
      * overlap. MainActivity's private FOTU_HOST_LOCK is the editor's own
      * outer lock for its canvas-vs-shelf overlap and is not reachable (or
@@ -483,7 +542,8 @@ public final class FilmRenderService {
     /** MainActivity.ensureFotuRoot, verbatim except for the version key:
      *  the unpack is keyed by versionCode + "-e" there, and the same key
      *  here, so one install unpacks once and both callers share the tree.
-     *  Called only under RENDER_GATE, so no second lock is needed. */
+     *  Called only while the process render gate is held (see
+     * {@link #tryClaimRender}), so no second lock is needed. */
     private static String ensureFotuRoot(Context context) throws IOException {
         final File dir = new File(context.getFilesDir(), "fotufilm");
         final String version;
@@ -708,6 +768,11 @@ public final class FilmRenderService {
                 v.clear();
                 v.put(MediaStore.Images.Media.IS_PENDING, 0);
                 resolver.update(uri, v, null, null);
+                // Phase 6: the staging file has served its purpose --
+                // the album holds the bytes now. A render a frame used
+                // to leave its tmp behind (phase1-*.jpg / fotu-*.jpg),
+                // one per shot, until the launch sweep caught it.
+                tmp.delete();
                 return uri;
             } catch (Throwable t) {
                 lastError = t;
@@ -733,6 +798,8 @@ public final class FilmRenderService {
                     v.clear();
                     v.put(MediaStore.MediaColumns.IS_PENDING, 0);
                     resolver.update(uri, v, null, null);
+                    // Phase 6: same staging cleanup as the album path.
+                    tmp.delete();
                     return uri;
                 }
             } catch (Throwable t) {

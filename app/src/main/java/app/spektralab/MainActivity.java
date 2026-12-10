@@ -43,7 +43,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 public class MainActivity extends Activity {
-    private SpektraLabEngine engine;
+    private volatile SpektraLabEngine engine;
+    /** Guards engine creation (see ensureEngine): at most one thread in
+     *  this process ever builds the engine, and a bound engine adopted
+     *  from FilmRenderService is published under this lock. */
+    private final Object engineLock = new Object();
     /** This GPU's limits, read once per engine. Drives the import cap and the export tiers. */
     private DeviceProbe probe = DeviceProbe.parse("{}");
     /** The canary runs once per process, on its own thread. */
@@ -77,6 +81,58 @@ public class MainActivity extends Activity {
     private boolean e1001Offered = false;
     /** A render is in flight: one native result buffer, one renderer. */
     private volatile boolean rendering = false;
+    /**
+     * Phase 6: whether this activity currently holds the process-wide
+     * render gate (FilmRenderService.tryClaimRender). The gate is the
+     * one thing the editor's renders and the service's renders (camera
+     * still, darkroom scan) share: the native result buffer is one per
+     * process, and the per-call Session.RENDER_LOCK does not make a
+     * whole renderBegin/copy sequence atomic. Every claim site is on
+     * the UI thread and every release site runs next to a
+     * `rendering = false`, so this flag is only ever touched on the UI
+     * thread. It makes the release idempotent: one render can hit two
+     * `rendering = false` sites on a single path (the flat-frame retry
+     * releases and then falls through to the success path), and the
+     * second release must not clear a newer claim taken in between.
+     */
+    private boolean processRenderClaimed = false;
+
+    /**
+     * Phase 6: claim the process-wide render gate for an editor render.
+     * False when the camera still or the darkroom scan already holds
+     * it -- the caller must defer (pendingRender), not render anyway.
+     */
+    private boolean claimProcessRender() {
+        if (processRenderClaimed) return true;
+        if (!FilmRenderService.tryClaimRender()) return false;
+        processRenderClaimed = true;
+        return true;
+    }
+
+    /** Phase 6: release the process-wide claim, if this render holds one. */
+    private void releaseProcessRender() {
+        if (!processRenderClaimed) return;
+        processRenderClaimed = false;
+        FilmRenderService.releaseRender();
+    }
+
+    /**
+     * Phase 6: retry a render deferred by the process gate, once a
+     * second, until it runs. The re-invocation re-checks the gate (and
+     * the scan guard) and re-posts itself while still deferred, so a
+     * long scan just delays the redraw instead of dropping it. The
+     * flag check stops the chain the moment a render consumes the
+     * pending request, and the uiReady check stops it after the
+     * activity is gone.
+     */
+    private void retryDeferredRenderDelayed() {
+        uiHandler.postDelayed(() -> {
+            if (!uiReady) return;
+            if (pendingRender && !rendering) renderImage();
+            else if (fotuPending && !fotuRendering
+                    && isFotuStock(filmStock)) renderFotu();
+        }, 1000);
+    }
     /**
      * Which canvas a render belongs to.
      *
@@ -198,9 +254,50 @@ public class MainActivity extends Activity {
     private String lastExportMime = null;
     /** Shown only after a TIFF export: the one format the picker hides. */
     private TextView sharePill = null;
+    /** Phase 6: the top-bar camera button, so openCamera can disable it
+     *  while a launch is in flight (a double tap used to start two
+     *  open-camera threads). */
+    private android.widget.ImageView cameraPill = null;
+    /** Phase 6: true from the tap on the camera button until the camera
+     *  page is launched (or the launch fails). Checked and set on the
+     *  UI thread, so a double tap cannot start two threads. */
+    private volatile boolean openingCamera = false;
     private Bitmap sourceBitmap;
     private Uri sourceUri;
     private Bitmap lastRenderedBitmap;
+
+    /**
+     * Phase 6: recycle a "before" bitmap a write point is about to drop.
+     * The dropped bitmap must be unreferenced by then: every call site
+     * either hands CompareView the replacement in the same UI-thread
+     * sequence (setBefore) or has already cleared it, so no draw can
+     * still be using it. The replacement is never recycled, and a null
+     * or already-recycled bitmap is a no-op.
+     */
+    private static void recycleDroppedBefore(Bitmap old, Bitmap replacement) {
+        if (old == null || old == replacement || old.isRecycled()) return;
+        old.recycle();
+    }
+
+    /**
+     * Phase 6: recycle an "after" bitmap a write point is about to drop.
+     * Same rule as {@link #recycleDroppedBefore}, plus one alias the
+     * before side does not have: the dropped frame may still be the
+     * plain fotufilm frame {@code lastFotuPlain} (the two fields alias
+     * when the rebate is off), and recomposeFotu() composes from that
+     * field later -- recycling it here would put a dead bitmap back on
+     * the canvas. That case is left for the GC (or for the next fotu
+     * render's own recycle guard); correctness first.
+     *
+     * <p>Never call this on the export path's temporary null (see the
+     * savedBefore/savedAfter restore): those bitmaps are put back, not
+     * dropped, and recycling them would restore a dead frame.
+     */
+    private void recycleDroppedAfter(Bitmap old, Bitmap replacement) {
+        if (old == null || old == replacement || old.isRecycled()) return;
+        if (old == lastFotuPlain) return;
+        old.recycle();
+    }
     /** A chip whose grant was revoked and is waiting for the user to re-pick
      *  the same file: the index that will be repaired, -1 for a normal import. */
     private int repickFrame = -1;
@@ -15270,19 +15367,61 @@ public class MainActivity extends Activity {
     public static final String EXTRA_OPEN_PHOTO_PAPER = "open_photo_paper";
 
     private void openCamera() {
+        // Phase 6: one launch at a time. The button is disabled for the
+        // whole open sequence, so a double tap cannot start two threads
+        // that both build (or adopt) the engine and both launch the
+        // camera page -- the race behind the editor-page crash on the
+        // top-right camera button.
+        if (openingCamera) return;
+        openingCamera = true;
+        if (cameraPill != null) {
+            cameraPill.setEnabled(false);
+            cameraPill.setAlpha(0.4f);
+        }
         new Thread(() -> {
+            CrashTrail.markNow(this, "camera:open-thread");
+            // Phase 6: light guard before opening the camera. Trimming
+            // the pool gives the camera's readers headroom, and it does
+            // not wait for an in-flight render to land -- the shutter
+            // path is separate, and blocking here would stall the tap.
+            final SpektraLabEngine existing = engine;
+            if (existing != null) {
+                try { existing.trimPool(); } catch (Throwable ignored) { }
+            }
             final SpektraLabEngine engine;
             try {
                 engine = ensureEngine();
             } catch (Throwable t) {
-                runOnUiThread(() -> showInAppToast(
-                        "相机打不开：渲染引擎没起来（" + t.getMessage() + "）"));
+                runOnUiThread(() -> {
+                    resetCameraOpening();
+                    showInAppToast(
+                            "相机打不开：渲染引擎没起来（" + t.getMessage() + "）");
+                });
                 return;
             }
+            CrashTrail.markNow(this, "camera:engine-ready");
             FilmRenderService.bind(engine, maxImportPixels(), IMPORT_LONG_EDGE);
-            runOnUiThread(() -> startActivityForResult(
-                    new Intent(this, CameraActivity.class), REQUEST_CAMERA));
+            CrashTrail.markNow(this, "camera:bound");
+            runOnUiThread(() -> {
+                try {
+                    CrashTrail.markNow(this, "camera:launch");
+                    startActivityForResult(
+                            new Intent(this, CameraActivity.class), REQUEST_CAMERA);
+                    CrashTrail.markNow(this, "camera:launched");
+                } finally {
+                    resetCameraOpening();
+                }
+            });
         }, "phase1-open-camera").start();
+    }
+
+    /** Clear the open-camera guard and re-arm the button (UI thread). */
+    private void resetCameraOpening() {
+        openingCamera = false;
+        if (cameraPill != null) {
+            cameraPill.setEnabled(true);
+            cameraPill.setAlpha(1f);
+        }
     }
 
     /** Phase 2: if film work is pending (a roll shooting / ready /
@@ -15435,6 +15574,7 @@ public class MainActivity extends Activity {
 
         // Phase 1: the camera entry. Same 26 dp glyph as the export button.
         final android.widget.ImageView camera = new android.widget.ImageView(this);
+        cameraPill = camera;
         camera.setImageResource(getResources().getIdentifier(
                 "ic_camera_white", "drawable", getPackageName()));
         camera.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
@@ -17572,6 +17712,7 @@ public class MainActivity extends Activity {
         if (frames.isEmpty()) stopPrefetch();
         if (index == currentFrame) {
             currentFrame = -1;
+            recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             // **The border described the picture that just went away.**
             clearBorderLook();
@@ -17596,6 +17737,7 @@ public class MainActivity extends Activity {
         // photograph, because they fall back to `beforeBitmap`.
         if (frames.isEmpty()) {
             currentFrame = -1;
+            recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             clearShelfCache();
             if (compare != null) { compare.clear(); compare.resetView(); }
@@ -17604,6 +17746,7 @@ public class MainActivity extends Activity {
             synchronized (renderMutex) {
                 if (session != null) { session.close(); session = null; }
             }
+            recycleDroppedBefore(beforeBitmap, null);
             beforeBitmap = null;
             showingOriginal = false;
             setStage(0, null);
@@ -22336,6 +22479,7 @@ public class MainActivity extends Activity {
                 wbDecoding = false;
                 runOnUiThread(() -> {
                     if (src != null) {
+                        recycleDroppedBefore(beforeBitmap, src);
                         beforeBitmap = src;
                         if (compare != null) compare.setBefore(src);
                     }
@@ -29349,6 +29493,7 @@ public class MainActivity extends Activity {
         refreshMeterChip();
         brandFilter = "all";
         showingOriginal = true;
+        recycleDroppedAfter(lastRenderedBitmap, null);
         lastRenderedBitmap = null;
         cancelLivePreview();
         rebuildBrandRow();
@@ -30136,7 +30281,13 @@ public class MainActivity extends Activity {
         // Both engines are CPU work on one phone, and a shelf pass started
         // during a canvas render is what turned a two-second render into a
         // stalled one.
-        if (rendering || fotuRendering || prefetchSpkRunning || prefetchFotuRunning) return;
+        // Phase 6: and a pass started during a darkroom scan would fight
+        // it for the same engine -- the scan holds the process render
+        // gate per frame, so the shelf simply waits. A pass is cheap to
+        // restart (startPrefetch is called after every render), and a
+        // scan is not.
+        if (rendering || fotuRendering || prefetchSpkRunning || prefetchFotuRunning
+                || DevelopService.isScanning()) return;
         stopPrefetch();
         if (appPaused) return;
         // **A batch export is not a browsing session.** Reopening each frame
@@ -35028,7 +35179,14 @@ public class MainActivity extends Activity {
                     final String n = f.getName();
                     // Both writers: a TIFF left behind is thirty megabytes,
                     // not three, so a crash mid-export is worth sweeping.
-                    if (n.startsWith("fotu-") && (n.endsWith(".jpg") || n.endsWith(".tif")))
+                    // Phase 6: the same for the render service's staging
+                    // files (phase1-*.jpg) and the defect re-encode temps
+                    // (defects-*.jpg) -- saveToAlbum deletes its tmp on
+                    // success, but a kill between export and album write
+                    // still leaves one behind per frame.
+                    if ((n.startsWith("fotu-") || n.startsWith("phase1-")
+                            || n.startsWith("defects-"))
+                            && (n.endsWith(".jpg") || n.endsWith(".tif")))
                         f.delete();
                 }
             }
@@ -35738,6 +35896,7 @@ public class MainActivity extends Activity {
             // E-1003 even though the frame alone would have fit. The export
             // path already trims for exactly this reason.
             try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+            recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             refreshPanelLocks();
             // The plate on the canvas belongs to the frame we just left.
@@ -35930,6 +36089,7 @@ public class MainActivity extends Activity {
                 preview = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false);
                 if (preview == null) preview = sourceBitmap;
             }
+            recycleDroppedBefore(beforeBitmap, preview);
             beforeBitmap = preview;
             compare.setBefore(beforeBitmap);
             if (sourceBitmap != beforeBitmap) sourceBitmap.recycle();
@@ -35983,6 +36143,7 @@ public class MainActivity extends Activity {
             // An import is not a look. The frame lands unrendered with no film
             // chosen; the first render happens when the user picks a stock.
             showingOriginal = true;
+            recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             setOriginalVisual(true);
             // **A new photograph has not chosen an engine.** Only a chip coming
@@ -36066,7 +36227,30 @@ public class MainActivity extends Activity {
     private static final int IMPORT_PIXEL_FALLBACK = 16490040;
 
     private SpektraLabEngine ensureEngine() throws Exception {
-        if (engine == null) {
+        // Phase 6: reuse first. The darkroom can already have bound an
+        // engine built by FilmRenderService.ensureBound() (process
+        // restored without MainActivity, or a warm-up still running);
+        // building a second Vulkan device next to it would upload every
+        // LUT twice and hold a second full working set on an 8 GB phone.
+        // Adopting the bound one is safe: the device probe is filled
+        // lazily by probeNow() (maxImportPixels calls it), so a reused
+        // engine still gets its caps read before anything renders. The
+        // adoption is published under engineLock, and the creation below
+        // is double-checked under the same lock, so two threads racing
+        // here still build at most one engine.
+        SpektraLabEngine e = engine;
+        if (e == null && FilmRenderService.isBound()) {
+            final SpektraLabEngine shared = FilmRenderService.boundEngine();
+            if (shared != null) {
+                synchronized (engineLock) {
+                    if (engine == null) engine = shared;
+                    e = engine;
+                }
+            }
+        }
+        if (e != null) return e;
+        synchronized (engineLock) {
+            if (engine != null) return engine;
             vkLogFile().delete();
             // **Before the device exists** -- `vulkan_gpu.cpp` reads this once,
             // when it creates the VkDevice. "0" means off (the engine ignores a
@@ -36148,6 +36332,8 @@ public class MainActivity extends Activity {
             // create the engine without opening the camera.
             // maxImportPixels() calls ensureEngine() again, but the
             // engine is non-null by now, so it returns immediately.
+            // (synchronized is re-entrant: the nested call takes the
+            // same lock on this thread.)
             FilmRenderService.bind(engine, maxImportPixels(),
                     IMPORT_LONG_EDGE);
         }
@@ -36242,8 +36428,13 @@ public class MainActivity extends Activity {
             synchronized (renderMutex) {
                 try { if (session != null) session.close(); } catch (Throwable ignored) { }
                 session = null;
-                try { if (engine != null) engine.close(); } catch (Throwable ignored) { }
+                // Phase 6: the binding must go down with the engine,
+                // or ensureEngine() below would adopt the corpse it
+                // just closed instead of building a fresh one.
+                final SpektraLabEngine dead = engine;
+                try { if (dead != null) dead.close(); } catch (Throwable ignored) { }
                 engine = null;
+                FilmRenderService.unbindIf(dead);
                 deltaSent.clear();
                 deltaSession = null;
             }
@@ -36440,6 +36631,7 @@ public class MainActivity extends Activity {
                 // The frame has to be kept even while the developed side is on
                 // screen: the switch is a property of the canvas, and flipping
                 // it must not leave a stale "before" behind the film.
+                recycleDroppedBefore(beforeBitmap, shown);
                 beforeBitmap = shown;
                 compare.setBefore(shown);
                 if (showingOriginal) setStage(1, null);
@@ -36534,6 +36726,7 @@ public class MainActivity extends Activity {
             ++fotuGeneration;
             fotuPending = false;
             lastFotuPlain = null;
+            recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             refreshPanelLocks();
             // **Not `clearBusyPlate()`.** That emptied the canvas for the
@@ -36708,6 +36901,7 @@ public class MainActivity extends Activity {
                     }
                     if (hasPreview) {
                         runOnUiThread(() -> {
+                            recycleDroppedBefore(beforeBitmap, preview);
                             beforeBitmap = preview;
                             compare.setBefore(preview);
                             setStage(1, getFileName(uri));
@@ -36763,6 +36957,7 @@ public class MainActivity extends Activity {
                             if (lifted != null) {
                                 final double shownEv = solvedEv;
                                 runOnUiThread(() -> {
+                                    recycleDroppedBefore(beforeBitmap, lifted);
                                     beforeBitmap = lifted;
                                     if (compare != null) compare.setBefore(lifted);
                                     if (currentFrame >= 0 && currentFrame < frames.size()) {
@@ -36786,6 +36981,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         if (session == null) return;
                         showingOriginal = true;
+                        recycleDroppedAfter(lastRenderedBitmap, null);
                         lastRenderedBitmap = null;
                         setOriginalVisual(true);
                         rebuildFilmCards();
@@ -38584,6 +38780,7 @@ public class MainActivity extends Activity {
                 liveLog("drop: no session/canvas");
                 return;
             }
+            recycleDroppedAfter(lastRenderedBitmap, out);
             lastRenderedBitmap = out;
             compare.setAfter(out);
             setStage(1, null);
@@ -39555,6 +39752,16 @@ public class MainActivity extends Activity {
         // `renderEpoch` is bumped by every import, and this is what checks it.
         final int epoch = renderEpoch;
         stopPrefetch();
+        // Phase 6: same process-wide gate as renderImage (see there).
+        // A scan in progress is deferred, not stolen from; the retry
+        // chain in retryDeferredRenderDelayed picks it up when the
+        // scan ends.
+        if (DevelopService.isScanning() || !claimProcessRender()) {
+            fotuPending = true;
+            statusText.setText("正在冲洗胶卷，冲完自动再画一次…");
+            retryDeferredRenderDelayed();
+            return;
+        }
         fotuRendering = true;
         rendering = true;
         // Captured here, on the thread that owns the edit: the render thread
@@ -39577,6 +39784,7 @@ public class MainActivity extends Activity {
             markFile("fotu timeout " + id + "/" + medium);
             fotuRendering = false;
             rendering = false;
+            releaseProcessRender();
             clearBusyPlate();
             statusText.setText("fotufilm 超时 · 请再点一次，或换一张胶片");
             CrashTrail.markNow(this, "fotu:timeout " + id);
@@ -39601,6 +39809,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 fotuRendering = false;
                 rendering = false;
+                releaseProcessRender();
                 clearBusyPlate();
                 if (gen != fotuGeneration) return;
                 if (epoch != renderEpoch) {
@@ -39676,6 +39885,7 @@ public class MainActivity extends Activity {
                 lastFotuPlain = bmp;
                 fotuGateHealed = false;
                 final Bitmap shown = frameApply(fotuWithRebate(bmp));
+                recycleDroppedAfter(lastRenderedBitmap, shown);
                 lastRenderedBitmap = shown;
                 // 胶片强度, same as the first engine's: keep the pair, then let
                 // the mix decide what the canvas shows. The source here is the
@@ -39884,6 +40094,7 @@ public class MainActivity extends Activity {
         if (lastFotuPlain == null) return;
         final Bitmap shown = frameApply(fotuWithRebate(lastFotuPlain));
         if (shown == lastRenderedBitmap) return;
+        recycleDroppedAfter(lastRenderedBitmap, shown);
         lastRenderedBitmap = shown;
         if (compare != null) compare.setAfter(shown);
         if (histogram != null) histogram.setBitmap(shown);
@@ -41213,6 +41424,22 @@ public class MainActivity extends Activity {
             showInAppToast("正在渲染，完成后按新选择再画一次…");
             return;
         }
+        // Phase 6: the process-wide gate. The editor's own `rendering`
+        // flag only stops a second editor render; the camera still and
+        // the darkroom scan render through FilmRenderService, which
+        // holds the same one native result buffer. Claim the shared
+        // gate here and release it next to every `rendering = false`
+        // below -- including the SelfHeal retry paths, which re-invoke
+        // renderImage after releasing, so they claim fresh. A scan in
+        // progress is never stolen from: it holds the gate per frame,
+        // and claiming it between two frames would fail the whole run,
+        // so the editor defers and retries once a second instead.
+        if (DevelopService.isScanning() || !claimProcessRender()) {
+            pendingRender = true;
+            showInAppToast("正在冲洗胶卷，冲完自动再画一次…");
+            retryDeferredRenderDelayed();
+            return;
+        }
         scheduleUndo();          // one entry per settled edit
         final String renderedStock = filmStock;
         // **The frame this render belongs to.** Deleting the chips (or opening
@@ -41252,6 +41479,7 @@ public class MainActivity extends Activity {
                     CrashTrail.mark(this, "render:session-gone");
                     runOnUiThread(() -> {
                         rendering = false;
+                        releaseProcessRender();
                         if (progressBar != null) progressBar.setVisibility(View.GONE);
                         if (busyLabel != null) hideBusy();
                     });
@@ -41411,6 +41639,7 @@ public class MainActivity extends Activity {
                         // had queued up (`pendingRender`) never ran either,
                         // because `renderImage` bailed at the same flag.
                         rendering = false;
+                        releaseProcessRender();
                         clearBusyPlate();
                         if (pendingRender) {
                             pendingRender = false;
@@ -41438,12 +41667,14 @@ public class MainActivity extends Activity {
                                 + " at " + fw + "x" + fh + " (attempt " + flatStreak + ")");
                         if (flatStreak == 1 && SelfHeal.budget("render-redraw", 2)) {
                             rendering = false;
+                            releaseProcessRender();
                             hideBusy();
                             renderImage(longEdge);
                             return;
                         }
                         if (flatStreak == 2 && SelfHeal.budget("engine-rebuild", 2)) {
                             rendering = false;
+                            releaseProcessRender();
                             hideBusy();
                             if (rebuildEngineAndReload(look.describe() + " twice at " + fw + "x" + fh)) {
                                 return;
@@ -41490,6 +41721,7 @@ public class MainActivity extends Activity {
                     // trimming destroys buffers and waits on the device.
                     new Thread(MainActivity.this::trimPoolIfBloated, "pool-trim").start();
                     setStep(2);
+                    recycleDroppedAfter(lastRenderedBitmap, framed);
                     lastRenderedBitmap = framed;
                     // The histogram describes what the canvas shows, so it moves
                     // with the render, not with the tab that displays it.
@@ -41516,6 +41748,7 @@ public class MainActivity extends Activity {
                     progressBar.setVisibility(View.GONE);
                     hideBusy();
                     rendering = false;
+                    releaseProcessRender();
                     // The canvas now shows this look; it is also the version
                     // that has to survive a kill from recents.
                     schedulePersist();
@@ -41528,6 +41761,7 @@ public class MainActivity extends Activity {
                 if (healCanvasFromError(msg)) {
                     runOnUiThread(() -> {
                         rendering = false;
+                        releaseProcessRender();
                         progressBar.setVisibility(View.GONE);
                         hideBusy();
                         pendingRender = false;
@@ -41539,6 +41773,7 @@ public class MainActivity extends Activity {
                 if (healGateFromError(msg)) {
                     runOnUiThread(() -> {
                         rendering = false;
+                        releaseProcessRender();
                         progressBar.setVisibility(View.GONE);
                         hideBusy();
                         pendingRender = false;
@@ -41571,6 +41806,7 @@ public class MainActivity extends Activity {
                             msg.substring(0, Math.min(90, msg.length())));
                     runOnUiThread(() -> {
                         rendering = false;
+                        releaseProcessRender();
                         progressBar.setVisibility(View.GONE);
                         hideBusy();
                         pendingRender = false;
@@ -41603,6 +41839,7 @@ public class MainActivity extends Activity {
                     progressBar.setVisibility(View.GONE);
                     hideBusy();
                     rendering = false;
+                    releaseProcessRender();
                     // The foot is one 7 sp line: a failure has to be readable,
                     // and it has to arrive with enough context to be reported.
                     showErrorDialog("渲染失败", SpkError.format(msg)
@@ -46100,7 +46337,16 @@ public class MainActivity extends Activity {
         // is the same destroyed-buffer SIGSEGV one layer up.
         synchronized (renderMutex) {
             if (session != null) { session.close(); session = null; }
-            if (engine != null) { engine.close(); engine = null; }
+            if (engine != null) {
+                // Phase 6: the binding must go down with the engine.
+                // close() does not zero the handle, so a stale
+                // FilmRenderService binding would be adopted again by
+                // the next MainActivity as a live engine.
+                final SpektraLabEngine dead = engine;
+                engine.close();
+                engine = null;
+                FilmRenderService.unbindIf(dead);
+            }
             // The source block is the app's largest allocation and has no
             // cleaner behind it; the engine took its own copy at `spk_open`.
             if (sourcePixels != 0) { SpektraLabEngine.freePixels(sourcePixels); sourcePixels = 0; }

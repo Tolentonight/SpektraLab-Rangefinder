@@ -158,9 +158,43 @@ public final class FilmDefects {
         Bitmap bitmap = null;
         File reencoded = null;
         try {
+            // Phase 6: size guard before the decode. The defect bitmap is
+            // one more whole frame in ARGB_8888, and a 50 MP finished
+            // JPEG decoded at full size is what the OOM killer is
+            // waiting for. The budget is DeviceProbe's own math --
+            // (available memory - 1.5 GiB reserve) / 100 B per pixel --
+            // read from /proc/meminfo so this method needs no Context.
+            // Over budget: draw at half size (inSampleSize 2, a quarter
+            // of the pixels). Still over: skip the overlay and ship the
+            // clean file -- losing a picture over a cosmetic layer would
+            // be worse than shipping it clean, and an OOM here would
+            // lose the whole develop run, not just the defects.
+            final BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(jpeg.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                Log.w(TAG, "defect overlay: cannot read size, shipping clean");
+                return false;
+            }
+            final long area = (long) bounds.outWidth * bounds.outHeight;
+            final long budget = pixelBudget();
+            int sample = 1;
+            if (budget > 0 && area > budget) {
+                if (area / 4 > budget) {
+                    Log.w(TAG, "defect overlay: frame " + bounds.outWidth + "x"
+                            + bounds.outHeight + " over pixel budget " + budget
+                            + ", shipping clean");
+                    return false;
+                }
+                sample = 2;
+                Log.w(TAG, "defect overlay: frame " + bounds.outWidth + "x"
+                        + bounds.outHeight + " over pixel budget " + budget
+                        + ", drawing at half size");
+            }
             final BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             opts.inMutable = true;
+            opts.inSampleSize = sample;
             bitmap = BitmapFactory.decodeFile(jpeg.getAbsolutePath(), opts);
             if (bitmap == null) {
                 Log.w(TAG, "defect overlay: decode failed, shipping clean");
@@ -197,6 +231,30 @@ public final class FilmDefects {
             bitmap = null;
             if (reencoded != null) reencoded.delete();
         }
+    }
+
+    /** The pixel budget for the defect bitmap (see applyToFile), from
+     *  /proc/meminfo's MemAvailable. 0 when it cannot be read: the
+     *  caller then decodes as before (the guard is best-effort, and a
+     *  missing meminfo file must not block a render). */
+    private static long pixelBudget() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.FileReader("/proc/meminfo"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.startsWith("MemAvailable:")) {
+                    final String[] parts = line.split("\\s+");
+                    if (parts.length >= 2) {
+                        final long kb = Long.parseLong(parts[1]);
+                        return DeviceProbe.maxPixelsByMemory(kb * 1024L);
+                    }
+                    return 0;
+                }
+            }
+        } catch (Throwable ignored) {
+            Log.w(TAG, "defect overlay: /proc/meminfo unreadable, size guard skipped");
+        }
+        return 0;
     }
 
     /** The roll part of a frame seed ("rollId_frameIndex" -> "rollId").

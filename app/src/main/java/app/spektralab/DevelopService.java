@@ -81,6 +81,16 @@ public class DevelopService extends Service {
     // UI polling state, read by FilmRollActivity on the main thread.
     public static volatile String currentRollId;
     public static volatile String phase = ""; // "developing" | "scanning" | "done" | "failed"
+
+    /** Phase 6: true while a roll's serial scan is running (frames are
+     *  being rendered one by one). The editor's prefetch and its own
+     *  renders yield while this is true: the scan holds the process
+     *  render gate per frame, and stealing it between two frames would
+     *  fail the whole run. Every exit from the scan loop resets the
+     *  phase, so this cannot stick. */
+    public static boolean isScanning() {
+        return "scanning".equals(phase);
+    }
     public static volatile long developTotalMs;
     public static volatile long developRemainingMs;
     public static volatile int scannedCount;

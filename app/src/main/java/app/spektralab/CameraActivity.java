@@ -282,6 +282,21 @@ public class CameraActivity extends Activity {
     private float[] zoomRatios = {1f};
     private String[] zoomLabels = {"1×"};
     private float zoomFactor = 1f;
+    /** Phase 6: resolveZoomLenses failed once already -- the retry in
+     *  its catch runs a single second attempt, never a loop. */
+    private boolean zoomResolveRetried = false;
+    /** Phase 6 lens diagnosis (step 0 -- no switching logic reads
+     *  any of this): the 35 mm reference focal the zoom table was
+     *  built against (the equiv focal closest to 24 mm), one equiv
+     *  focal per rear/physical camera id for the target-lens lookup,
+     *  and a flag asking the next preview result for a log line. */
+    private float lensDiagRefFocal = 24f;
+    private final java.util.LinkedHashMap<String, Float> lensDiagEquivById =
+            new java.util.LinkedHashMap<>();
+    private boolean lensDiagPendingZoom = true;
+    /** Phase 6: serialises lens-diag file writes (main thread for the
+     *  header, camera thread for the switch/still lines). */
+    private static final Object LENS_DIAG_LOCK = new Object();
     private Surface previewSurface;
     /** Detail pass: the Fotufilm catalog, read once per page, for the
      *  engine-2 film button and its display names. */
@@ -315,6 +330,13 @@ public class CameraActivity extends Activity {
     private boolean permissionGranted = false;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
+    /** Phase 6: main-thread handler for the zoom throttle (see
+     *  scheduleZoomRefresh). The camera handler is a background
+     *  thread; a delayed preview refresh belongs on the main thread. */
+    private final android.os.Handler mainHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    /** Phase 6: a zoom refresh is already queued (see setZoomRatio). */
+    private boolean zoomRefreshPending = false;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader captureReader;
@@ -328,6 +350,17 @@ public class CameraActivity extends Activity {
     /** True when this shot's still is a DNG: only at 1x with RAW
      *  support. Set per shot in takePicture, read in doStillCapture. */
     private boolean captureStillRaw = true;
+    /** Phase 6: the still already retried once at a fallback size
+     *  (see doStillCapture) -- a second refusal is reported, never
+     *  retried again. Reset per shot in takePicture. */
+    private boolean stillRetried = false;
+    /** Phase 6: the preview-size JPEG reader of a fallback session
+     *  (see rebuildSessionForFallbackStill). Null on the normal
+     *  session; stillReader() returns this while it is set. */
+    private ImageReader fallbackStillReader = null;
+    /** Phase 6: the fallback still shoots at 1x with no zoom control
+     *  -- the size and the lens switch are both suspects, so both go. */
+    private boolean fallbackStillNoZoom = false;
     /** The shutter-speed button next to the zoom strip: it cycles the
      *  prototype's speeds (AUTO, 1/2000, 1/500, 1/125, 1/30, 1/8) on
      *  tap. */
@@ -430,7 +463,11 @@ public class CameraActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (permissionGranted && !rendering && cameraDevice == null) {
+        // Phase 6: do not re-open while an open is already in flight --
+        // the permission result and onResume can both fire for one
+        // resume, and the second startCamera used to race the first
+        // open callback.
+        if (permissionGranted && !rendering && cameraDevice == null && !cameraOpening) {
             startCameraWhenReady();
         }
         syncAllControls();
@@ -675,6 +712,10 @@ public class CameraActivity extends Activity {
         zoomSwitch.setTextSizeSp(11);
         zoomSwitch.setLabels(zoomLabels);
         zoomSwitch.setOnSelectedListener(i -> setZoomRatio(zoomRatios[i]));
+        zoomSwitch.setOnDisabledSelectedListener(i -> Toast.makeText(
+                getApplicationContext(), "此设备超广角需系统变焦支持",
+                Toast.LENGTH_SHORT).show());
+        syncZoomDisabledSegments();
         zoomRow.addView(zoomSwitch,
                 new LinearLayout.LayoutParams(0, dp(30), 1f));
         shutterSpeedButton = new TextView(this);
@@ -1622,11 +1663,17 @@ public class CameraActivity extends Activity {
         if (zoomSwitch != null) {
             zoomSwitch.setLabels(zoomLabels);
             int at = -1;
-            final float stored = CameraSettings.getZoomRatio(this);
+            // Phase 6: search the clamped value, not the raw stored one.
+            // A legacy stored ratio the table no longer has (clipped
+            // away, or sub-1x with no range) can never be found, and the
+            // switch used to fall back to segment 0 -- the wrong lens.
+            // clampZoom snaps to the table, so this always finds.
+            final float stored = clampZoom(CameraSettings.getZoomRatio(this));
             for (int i = 0; i < zoomRatios.length; i++) {
                 if (Math.abs(zoomRatios[i] - stored) < 0.05f) at = i;
             }
             zoomSwitch.setSelected(at < 0 ? 0 : at);
+            syncZoomDisabledSegments();
         }
         // Shutter-speed button: label from the stored speed.
         if (shutterSpeedButton != null) {
@@ -1642,6 +1689,21 @@ public class CameraActivity extends Activity {
         filmInfos = filmInfosForEngine();
         updateLevelSensor();
         syncSettingsSheet();
+    }
+
+    /** Phase 6: grey out the sub-1x segments on a device whose HAL
+     *  offers no zoom-ratio range. Without the range the HAL cannot
+     *  switch to the ultra-wide lens, so a 0.6x tap silently did
+     *  nothing -- the switch showed 0.6x while the shot stayed 1x.
+     *  The segments stay visible (never hidden) so the layout does not
+     *  shift, and a tap explains instead of selecting. */
+    private void syncZoomDisabledSegments() {
+        if (zoomSwitch == null) return;
+        final boolean[] disabled = new boolean[zoomRatios.length];
+        for (int i = 0; i < zoomRatios.length; i++) {
+            disabled[i] = zoomRatios[i] < 1f && zoomRatioRange == null;
+        }
+        zoomSwitch.setDisabledSegments(disabled);
     }
 
     /** The dial's steps, clipped to the device's EV range so it never
@@ -1811,6 +1873,9 @@ public class CameraActivity extends Activity {
         final float clamped = clampZoom(ratio);
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
+        // Phase 6 lens diagnosis: the next preview result logs which
+        // physical lens the HAL actually switched to for this segment.
+        lensDiagPendingZoom = true;
         // The tap-focus lock was computed inside the old zoom crop; a
         // new zoom makes it stale, so it is dropped (continuous AF
         // resumes) and the box goes away.
@@ -1820,27 +1885,67 @@ public class CameraActivity extends Activity {
         if (overlayView != null) overlayView.hideFocusBox();
         buzz(15);
         syncAllControls();
-        refreshPreview();
+        scheduleZoomRefresh();
+    }
+
+    /** Phase 6: zoom throttle. A fast swipe across the segments fires
+     *  setZoomRatio once per segment, and each one used to re-issue
+     *  the preview request -- the HAL queued them and the viewfinder
+     *  lagged a segment behind the finger. Coalesce to the last one
+     *  inside 80 ms: the scheduled refresh reads the current settings
+     *  when it runs, so it is always the latest ratio. */
+    private void scheduleZoomRefresh() {
+        if (zoomRefreshPending) return;
+        zoomRefreshPending = true;
+        mainHandler.postDelayed(() -> {
+            zoomRefreshPending = false;
+            refreshPreview();
+        }, 80);
     }
 
     /** Clamp a zoom ratio to the available lenses and the device's
      *  zoom limits (the CONTROL_ZOOM_RATIO range when offered,
-     *  otherwise the max digital zoom). */
+     *  otherwise the max digital zoom).
+     *
+     * <p>Phase 6: the result is always a table entry. A stored ratio
+     *  the table no longer has (a 5x the HAL range clipped away, a
+     *  0.6x on a device with no zoom-ratio range) used to survive the
+     *  clamp and then miss syncAllControls' 0.05-tolerance search, so
+     *  the switch showed the wrong segment -- or, below 1x with no
+     *  range, silently did nothing at all. Snapping to the nearest
+     *  in-range table entry makes the UI segment, the persisted value,
+     *  zoomFactor and currentMinFocus one table. Without a zoom-ratio
+     *  range there is no sub-1x: the HAL cannot switch lenses, and a
+     *  crop can only zoom in. */
     private float clampZoom(float ratio) {
-        float min = 1f;
-        float max = maxZoom;
-        if (zoomRatios != null && zoomRatios.length > 0) {
-            min = zoomRatios[0];
-            max = Math.max(zoomRatios[zoomRatios.length - 1], min);
-        }
+        float lo = 1f;
+        float hi = maxZoom > 1f ? maxZoom : 1f;
         if (zoomRatioRange != null) {
-            min = Math.max(min, zoomRatioRange.getLower());
-            max = Math.min(max, zoomRatioRange.getUpper());
-        } else if (maxZoom > 1f) {
-            max = Math.min(max, maxZoom);
+            lo = zoomRatioRange.getLower();
+            hi = zoomRatioRange.getUpper();
         }
-        if (max < min) max = min;
-        return Math.max(min, Math.min(max, ratio));
+        if (hi < lo) hi = lo;
+        final float clamped = Math.max(lo, Math.min(hi, ratio));
+        if (zoomRatios != null && zoomRatios.length > 0) {
+            float best = -1f;
+            float bestDiff = Float.MAX_VALUE;
+            for (float r : zoomRatios) {
+                // Same 0.05 window as clipZoomRatiosToRange: a segment
+                // the clip kept must snap to itself here, or the tap
+                // would land on a different segment than the one
+                // pressed. applyCaptureSettings clamps the request to
+                // the HAL range anyway, so a kept segment a hair over
+                // the cap is still a legal request.
+                if (r < lo - 0.05f || r > hi + 0.05f) continue;
+                final float d = Math.abs(r - clamped);
+                if (d < bestDiff) {
+                    bestDiff = d;
+                    best = r;
+                }
+            }
+            if (best > 0f) return best;
+        }
+        return clamped;
     }
 
     private void setEngine(int engine) {
@@ -2588,8 +2693,14 @@ public class CameraActivity extends Activity {
                 final java.util.HashSet<String> seen =
                         new java.util.HashSet<>();
                 collectEquivFocals(manager, mainId, equivs, seen);
+                // Physical-camera characteristics need API 29+:
+                // getCameraCharacteristics on a physical id is not
+                // legal on 28 (the call throws), so the guard is Q,
+                // not P. The P check used to silently drop every
+                // physical lens on API 28, and the zoom table lost the
+                // ultra-wide and tele segments there.
                 if (android.os.Build.VERSION.SDK_INT
-                        >= android.os.Build.VERSION_CODES.P) {
+                        >= android.os.Build.VERSION_CODES.Q) {
                     try {
                         final CameraCharacteristics mainChars =
                                 manager.getCameraCharacteristics(mainId);
@@ -2628,6 +2739,9 @@ public class CameraActivity extends Activity {
                             ref = e;
                         }
                     }
+                    // Phase 6 lens diagnosis: the reference the target
+                    // lookup measures ratios against.
+                    lensDiagRefFocal = ref;
                     final java.util.TreeSet<Float> ratios =
                             new java.util.TreeSet<>();
                     for (float e : equivs) {
@@ -2664,10 +2778,352 @@ public class CameraActivity extends Activity {
                 }
             }
             readCaps(manager, mainId);
+            // Phase 6: clip the zoom table to the HAL's zoom-ratio range
+            // (see clipZoomRatiosToRange).
+            clipZoomRatiosToRange();
+            // Phase 6 lens diagnosis: the startup enumeration (see
+            // logLensDiagHeader). Read-only; it cannot throw out of
+            // here (its own try/catch), so a diagnosis failure never
+            // costs the zoom table.
+            logLensDiagHeader(manager, ids);
         } catch (Throwable ignored) {
             // The open path reports the same failure loudly; here the
             // controls just stay in their defaults (caps null = hidden).
+            // Phase 6: one retry, not a death sentence -- a transient
+            // camera-service hiccup at launch used to leave the page
+            // with a lone 1x and no main camera at all.
+            if (!zoomResolveRetried) {
+                zoomResolveRetried = true;
+                resolveZoomLenses();
+                return;
+            }
+            android.util.Log.w("CameraActivity",
+                    "resolveZoomLenses failed twice, mainId=null");
             mainId = null;
+        }
+    }
+
+    /**
+     * Phase 6: clip the zoom table to the HAL's zoom-ratio range, so the
+     * UI segments, the persisted ratio, zoomFactor and currentMinFocus
+     * all read from one table. A HAL whose range tops out below the
+     * longest lens (a 5x lens behind a 4x range) used to leave the 5x
+     * segment in the UI while clampZoom silently pressed the request to
+     * 4x -- the switch looked dead and the stored value disagreed with
+     * the shot. Segments outside the range never reach the UI. The
+     * segment nearest 1x is always kept, so the table is never empty
+     * and syncAllControls' 0.05-tolerance search always finds the
+     * stored value (clampZoom snaps to the table; see there).
+     */
+    private void clipZoomRatiosToRange() {
+        if (zoomRatioRange == null || zoomRatios == null
+                || zoomRatios.length <= 1) return;
+        final float lo = zoomRatioRange.getLower();
+        final float hi = zoomRatioRange.getUpper();
+        final java.util.ArrayList<Float> keptRatios =
+                new java.util.ArrayList<>();
+        final java.util.ArrayList<String> keptLabels =
+                new java.util.ArrayList<>();
+        final java.util.ArrayList<Float> keptFocus =
+                new java.util.ArrayList<>();
+        for (int i = 0; i < zoomRatios.length; i++) {
+            final float r = zoomRatios[i];
+            if (r < lo - 0.05f || r > hi + 0.05f) continue;
+            keptRatios.add(r);
+            keptLabels.add(zoomLabels[i]);
+            keptFocus.add(zoomMinFocus != null && i < zoomMinFocus.length
+                    ? zoomMinFocus[i] : 0f);
+        }
+        if (keptRatios.isEmpty()) {
+            // Nothing in range (a HAL that starts above 1x): keep the
+            // segment nearest 1x so the switch still has an anchor.
+            int best = 0;
+            for (int i = 1; i < zoomRatios.length; i++) {
+                if (Math.abs(zoomRatios[i] - 1f)
+                        < Math.abs(zoomRatios[best] - 1f)) best = i;
+            }
+            keptRatios.add(zoomRatios[best]);
+            keptLabels.add(zoomLabels[best]);
+            keptFocus.add(zoomMinFocus != null && best < zoomMinFocus.length
+                    ? zoomMinFocus[best] : 0f);
+        }
+        if (keptRatios.size() == zoomRatios.length) return;
+        zoomRatios = new float[keptRatios.size()];
+        zoomLabels = new String[keptLabels.size()];
+        zoomMinFocus = new float[keptFocus.size()];
+        for (int i = 0; i < keptRatios.size(); i++) {
+            zoomRatios[i] = keptRatios.get(i);
+            zoomLabels[i] = keptLabels.get(i);
+            zoomMinFocus[i] = keptFocus.get(i);
+        }
+    }
+
+    /**
+     * Phase 6 lens diagnosis, step 0: one line to Logcat and to
+     * lens-diag.txt. The file lives in filesDir (append) with a copy
+     * at /sdcard/Android/media/app.spektralab/lens-diag.txt -- the
+     * same route java-crash.txt takes, so the user can pull it with a
+     * file manager and send it back. Never throws and never touches
+     * the UI or the switching logic: a diagnosis failure must not
+     * cost a shot. Lines carry their own timestamp, so they still
+     * read in order when the file was capped and restarted.
+     */
+    private void lensDiag(String line) {
+        final String stamped = System.currentTimeMillis() + " " + line;
+        android.util.Log.d("LensDiag", stamped);
+        synchronized (LENS_DIAG_LOCK) {
+            try {
+                final java.io.File f =
+                        new java.io.File(getFilesDir(), "lens-diag.txt");
+                if (f.length() > 128 * 1024) f.delete();
+                try (java.io.FileOutputStream out =
+                        new java.io.FileOutputStream(f, true)) {
+                    out.write((stamped + "\n").getBytes(
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+            } catch (Throwable ignored) {
+                return;
+            }
+            try {
+                final java.io.File dir =
+                        new java.io.File("/sdcard/Android/media/app.spektralab");
+                if (!dir.isDirectory()) dir.mkdirs();
+                final java.io.File src =
+                        new java.io.File(getFilesDir(), "lens-diag.txt");
+                final java.io.File dst = new java.io.File(dir, "lens-diag.txt");
+                try (java.io.FileInputStream in = new java.io.FileInputStream(src);
+                     java.io.FileOutputStream out =
+                             new java.io.FileOutputStream(dst, false)) {
+                    final byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = in.read(chunk)) > 0) out.write(chunk, 0, n);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Phase 6 lens diagnosis: the startup enumeration. Logs mainId,
+     * whether it is a logical camera, every camera id with its 35 mm
+     * equivalent focals, the physical ids of mainId with theirs, the
+     * HAL zoom-ratio range, and the zoom table the UI was built from.
+     * The three 2.6x hypotheses turn on exactly these facts -- H1:
+     * mainId is not the logical camera at all; H2: the still size the
+     * telephoto cannot take; H3: the HAL's own switch threshold.
+     * Read-only: it re-reads characteristics and writes nothing but
+     * the diag file. The model string is logged as data only (which
+     * phone sent the file back); no decision anywhere branches on it.
+     */
+    private void logLensDiagHeader(CameraManager manager, String[] ids) {
+        try {
+            lensDiag("=== lens diag session model=" + android.os.Build.MODEL
+                    + " sdk=" + android.os.Build.VERSION.SDK_INT + " ===");
+            final StringBuilder all = new StringBuilder("cameras=[");
+            if (ids != null) {
+                for (int i = 0; i < ids.length; i++) {
+                    if (i > 0) all.append(',');
+                    all.append(ids[i]);
+                }
+            }
+            all.append(']');
+            lensDiag(all.toString());
+            lensDiag("mainId=" + mainId);
+            if (manager != null && ids != null) {
+                for (String id : ids) {
+                    try {
+                        final CameraCharacteristics c =
+                                manager.getCameraCharacteristics(id);
+                        final Integer facing =
+                                c.get(CameraCharacteristics.LENS_FACING);
+                        final String facingStr = facing == null ? "?"
+                                : facing == CameraCharacteristics.LENS_FACING_BACK
+                                ? "BACK"
+                                : facing == CameraCharacteristics.LENS_FACING_FRONT
+                                ? "FRONT" : "EXT";
+                        final StringBuilder sb = new StringBuilder(
+                                "cam id=" + id + " facing=" + facingStr);
+                        final float firstEquiv = lensDiagNoteEquiv(id, c);
+                        if (firstEquiv > 0f) {
+                            sb.append(" equiv=[");
+                            final float[] focals = c.get(
+                                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                            final android.util.SizeF sensor = c.get(
+                                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                            final float crop = 43.27f / (float) Math.hypot(
+                                    sensor.getWidth(), sensor.getHeight());
+                            boolean first = true;
+                            for (float f : focals) {
+                                if (f <= 0f) continue;
+                                if (!first) sb.append(',');
+                                first = false;
+                                sb.append(String.format(java.util.Locale.US,
+                                        "%.1f", f * crop));
+                            }
+                            sb.append(']');
+                        } else {
+                            sb.append(" equiv=?");
+                        }
+                        lensDiag(sb.toString());
+                    } catch (Throwable ignored) {
+                        lensDiag("cam id=" + id + " unreadable");
+                    }
+                }
+            }
+            if (manager != null && mainId != null) {
+                try {
+                    final CameraCharacteristics mc =
+                            manager.getCameraCharacteristics(mainId);
+                    boolean logical = false;
+                    if (android.os.Build.VERSION.SDK_INT
+                            >= android.os.Build.VERSION_CODES.P) {
+                        final int[] caps = mc.get(
+                                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+                        if (caps != null) {
+                            for (int cap : caps) {
+                                if (cap == CameraCharacteristics
+                                        .REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) {
+                                    logical = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    lensDiag("mainId=" + mainId + " logical="
+                            + (logical ? "yes" : "no"));
+                    if (android.os.Build.VERSION.SDK_INT
+                            >= android.os.Build.VERSION_CODES.Q) {
+                        final java.util.Set<String> physical =
+                                mc.getPhysicalCameraIds();
+                        final StringBuilder sb =
+                                new StringBuilder("physicalIds=[");
+                        if (physical != null) {
+                            boolean first = true;
+                            for (String pid : physical) {
+                                if (!first) sb.append(',');
+                                first = false;
+                                sb.append(pid);
+                                try {
+                                    final CameraCharacteristics pc =
+                                            manager.getCameraCharacteristics(pid);
+                                    final float e = lensDiagNoteEquiv(pid, pc);
+                                    if (e > 0f) {
+                                        sb.append("~").append(String.format(
+                                                java.util.Locale.US, "%.1f", e));
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                        sb.append(']');
+                        lensDiag(sb.toString());
+                    }
+                } catch (Throwable ignored) {
+                    lensDiag("mainId=" + mainId + " logical=?");
+                }
+            }
+            lensDiag("zoomRatioRange=" + (zoomRatioRange == null ? "null"
+                    : zoomRatioRange.getLower() + ".."
+                    + zoomRatioRange.getUpper()));
+            final StringBuilder tb = new StringBuilder("zoomTable=[");
+            for (int i = 0; i < zoomRatios.length; i++) {
+                if (i > 0) tb.append(',');
+                tb.append(zoomLabels != null && i < zoomLabels.length
+                        ? zoomLabels[i] : String.valueOf(zoomRatios[i]));
+            }
+            tb.append("] refFocal=").append(String.format(
+                    java.util.Locale.US, "%.1f", lensDiagRefFocal));
+            lensDiag(tb.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Phase 6 lens diagnosis: the first 35 mm equivalent focal of one
+     * camera (same 43.27 mm / sensor-diagonal math as
+     * collectEquivFocals), recorded for the target-lens lookup. 0 when
+     * the camera cannot be read. First write wins; the same id read
+     * twice (a physical id that is also a standalone id) yields the
+     * same value either way.
+     */
+    private float lensDiagNoteEquiv(String id, CameraCharacteristics c) {
+        try {
+            final float[] focals = c.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            final android.util.SizeF sensor = c.get(
+                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (focals == null || focals.length == 0 || sensor == null
+                    || sensor.getWidth() <= 0 || sensor.getHeight() <= 0) {
+                return 0f;
+            }
+            final float crop = 43.27f / (float) Math.hypot(
+                    sensor.getWidth(), sensor.getHeight());
+            for (float f : focals) {
+                if (f > 0f) {
+                    final float equiv = f * crop;
+                    if (!lensDiagEquivById.containsKey(id)) {
+                        lensDiagEquivById.put(id, equiv);
+                    }
+                    return equiv;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0f;
+    }
+
+    /** Phase 6 lens diagnosis: the segment label for a ratio, or the
+     *  ratio itself when the table has no such segment. */
+    private String lensDiagZoomLabel(float ratio) {
+        if (zoomLabels != null && zoomRatios != null) {
+            for (int i = 0; i < zoomRatios.length
+                    && i < zoomLabels.length; i++) {
+                if (Math.abs(zoomRatios[i] - ratio) < 0.05f) {
+                    return zoomLabels[i];
+                }
+            }
+        }
+        return String.format(java.util.Locale.US, "%.2fx", ratio);
+    }
+
+    /**
+     * Phase 6 lens diagnosis: the camera id whose equiv focal is
+     * nearest to {@code ratio} x the reference focal, or "?" when
+     * nothing is within the 5% merge window. Diagnostic only; the
+     * switching logic never reads this.
+     */
+    private String lensDiagTargetId(float ratio) {
+        String best = "?";
+        float bestDiff = Float.MAX_VALUE;
+        for (java.util.Map.Entry<String, Float> e
+                : lensDiagEquivById.entrySet()) {
+            final float r = e.getValue() / lensDiagRefFocal;
+            final float d = Math.abs(r - ratio);
+            if (d < bestDiff) {
+                bestDiff = d;
+                best = e.getKey();
+            }
+        }
+        if (bestDiff > 0.05f * ratio) return "?";
+        return best;
+    }
+
+    /**
+     * Phase 6 lens diagnosis: the physical lens the HAL is actually
+     * using for this result, or "无此key" when the session is not a
+     * logical-camera session -- which is itself H1 evidence -- or
+     * "API<28" below API 28.
+     */
+    private String lensDiagActiveId(TotalCaptureResult result) {
+        if (android.os.Build.VERSION.SDK_INT
+                < android.os.Build.VERSION_CODES.P) return "API<28";
+        if (result == null) return "无此key";
+        try {
+            final String id = result.get(
+                    CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+            return id == null ? "无此key" : id;
+        } catch (Throwable ignored) {
+            return "无此key";
         }
     }
 
@@ -2717,9 +3173,11 @@ public class CameraActivity extends Activity {
             }
         }
         // Physical lenses of the logical camera: their ids are not in
-        // getCameraIdList on some devices, so scan them too.
+        // getCameraIdList on some devices, so scan them too. API 29+
+        // (see resolveZoomLenses): reading a physical id below that
+        // throws, so the guard is Q, not P.
         if (android.os.Build.VERSION.SDK_INT
-                >= android.os.Build.VERSION_CODES.P && mainId != null) {
+                >= android.os.Build.VERSION_CODES.Q && mainId != null) {
             try {
                 final CameraCharacteristics mainChars =
                         manager.getCameraCharacteristics(mainId);
@@ -2829,11 +3287,6 @@ public class CameraActivity extends Activity {
             isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
             final Float zoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
             if (zoom != null && zoom > 1f) maxZoom = zoom;
-            // API 30+: the zoom-ratio range for CONTROL_ZOOM_RATIO. The
-            // constant is inlined at compile time and get() returns null
-            // on devices that do not offer it, so this is safe on all
-            // API levels this app supports.
-            zoomRatioRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
             // Manual focus: the lens's minimum focus distance in
             // diopters. Null (or 0) means a fixed-focus lens -- MF is
             // unavailable on this camera.
@@ -2842,6 +3295,24 @@ public class CameraActivity extends Activity {
             if (minFocus != null) minFocusDistance = minFocus.floatValue();
         } catch (Throwable ignored) {
             // Caps stay null/false; the buttons hide themselves.
+        }
+        // Phase 6: CONTROL_ZOOM_RATIO_RANGE is an API 30+ key. It used
+        // to be read inside the big try above, so a throw there (a HAL
+        // that rejects the key below API 30) also dropped the manual
+        // focus read that follows it. Read it in its own version-gated
+        // block, after the caps: no range, no lens switching, and the
+        // minFocus value survives regardless.
+        if (android.os.Build.VERSION.SDK_INT
+                >= android.os.Build.VERSION_CODES.R
+                && manager != null && cameraId != null) {
+            try {
+                final CameraCharacteristics c2 =
+                        manager.getCameraCharacteristics(cameraId);
+                zoomRatioRange =
+                        c2.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            } catch (Throwable ignored) {
+                zoomRatioRange = null;
+            }
         }
         if (!hasFlash) {
             // A logical multi-camera sometimes reports no flash while
@@ -2882,7 +3353,10 @@ public class CameraActivity extends Activity {
      *  logical camera's value when the ratio table is unavailable. */
     private float currentMinFocus() {
         if (zoomMinFocus != null && zoomRatios != null) {
-            final float stored = CameraSettings.getZoomRatio(this);
+            // Phase 6: the clamped value (see syncAllControls) -- a
+            // legacy stored ratio the table no longer has must still
+            // resolve to the lens that is actually behind the shot.
+            final float stored = clampZoom(CameraSettings.getZoomRatio(this));
             for (int i = 0; i < zoomRatios.length
                     && i < zoomMinFocus.length; i++) {
                 if (Math.abs(zoomRatios[i] - stored) < 0.05f) {
@@ -2967,6 +3441,10 @@ public class CameraActivity extends Activity {
             // "拍摄失败 (0)"), and a crop would throw away the sensor
             // data RAW exists to keep. Zoomed shots go out as JPEG
             // (see stillReader), where the zoom below applies.
+        } else if (forStill && fallbackStillNoZoom) {
+            // Phase 6: the fallback still shoots at 1x with no zoom
+            // control at all -- the HAL refused the full-size still,
+            // and the size and the lens switch are both suspects.
         } else if (zoomRatioRange != null) {
             // API 30+: let the HAL do the zoom, including below 1x --
             // it switches to the ultra-wide physical lens itself. A crop
@@ -3295,6 +3773,19 @@ public class CameraActivity extends Activity {
                     if (meteredExposure != null) {
                         lastMeteredExposureNs = meteredExposure;
                     }
+                    // Phase 6 lens diagnosis: one line per zoom change
+                    // (the flag is set by setZoomRatio, and once at
+                    // start for the initial lens) -- the segment, the
+                    // physical lens it should be, and the one the HAL
+                    // is actually using. A "无此key" here is itself H1
+                    // evidence: the session is not a logical camera's.
+                    if (lensDiagPendingZoom) {
+                        lensDiagPendingZoom = false;
+                        lensDiag("switch zoom=" + lensDiagZoomLabel(zoomFactor)
+                                + " ratio=" + zoomFactor
+                                + " target=" + lensDiagTargetId(zoomFactor)
+                                + " active=" + lensDiagActiveId(result));
+                    }
                     if (!focusTapInFlight) return;
                     // The trigger needs a frame or two to take effect; a
                     // lock observed sooner is the stale state of the
@@ -3448,7 +3939,16 @@ public class CameraActivity extends Activity {
             captureSession.setRepeatingRequest(
                     buildPreviewRequest(previewSurface), previewCaptureCallback,
                     cameraHandler);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            // Phase 6: a failed re-issue used to leave the old repeating
+            // request running with no word at all -- the viewfinder sat
+            // on the previous zoom while the switch said otherwise. Say
+            // so; the still capture applies the same settings, so the
+            // photo is still right. The catch stays: a dead session
+            // must not take the page down with it.
+            runOnUiThread(() -> Toast.makeText(getApplicationContext(),
+                    "预览刷新失败，画面可能停在上一档。",
+                    Toast.LENGTH_SHORT).show());
         }
     }
 
@@ -3720,6 +4220,11 @@ public class CameraActivity extends Activity {
                 return;
             }
             zoomFactor = clampZoom(CameraSettings.getZoomRatio(this));
+            // Phase 6: write the clamped value back. The stored ratio
+            // used to keep a value the HAL never applied (a 5x the
+            // range clipped to 4x, a 0.6x with no range), so the next
+            // launch, the editor and the shot disagreed about the lens.
+            CameraSettings.setZoomRatio(this, zoomFactor);
             characteristics = manager.getCameraCharacteristics(cameraId);
             final Integer sensor =
                     characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
@@ -3917,6 +4422,17 @@ public class CameraActivity extends Activity {
             new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    // Phase 6: the open callback can land after the
+                    // activity is already finishing (a fast back-press
+                    // while the HAL was still opening). Building a
+                    // session for a dead page used to crash on the
+                    // editor-return path -- close the camera and walk
+                    // away instead.
+                    if (isFinishing() || isDestroyed()) {
+                        cameraOpening = false;
+                        try { camera.close(); } catch (Throwable ignored) { }
+                        return;
+                    }
                     cameraOpening = false;
                     cameraDevice = camera;
                     createSession();
@@ -3958,7 +4474,10 @@ public class CameraActivity extends Activity {
             previewSurface = new Surface(texture);
             final List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
-            targets.add(captureReader.getSurface());
+            // Phase 6: closeCamera (onPause, or a disconnect) nulls the
+            // readers; a session built from a null reader's surface used
+            // to throw here instead of degrading to preview-only.
+            if (captureReader != null) targets.add(captureReader.getSurface());
             if (jpegReader != null) targets.add(jpegReader.getSurface());
             cameraDevice.createCaptureSession(targets,
                     new CameraCaptureSession.StateCallback() {
@@ -4085,7 +4604,12 @@ public class CameraActivity extends Activity {
         // still is a JPEG (see stillReader) -- a zoomed RAW still is
         // rejected by the HAL, and only a JPEG still can switch to the
         // ultra-wide/tele lens for the zoomed field of view.
-        captureStillRaw = captureRaw && Math.abs(zoomFactor - 1f) < 0.01f;
+        // Phase 6: a fallback session only carries a JPEG reader, so a
+        // shot on it is JPEG whatever the zoom says.
+        captureStillRaw = captureRaw && Math.abs(zoomFactor - 1f) < 0.01f
+                && fallbackStillReader == null;
+        stillRetried = false;
+        fallbackStillNoZoom = false;
         buzz(25);
         try {
             // Phase 2: where the still goes. In realistic mode it goes to
@@ -4167,8 +4691,10 @@ public class CameraActivity extends Activity {
     }
 
     /** The still's ImageReader: the RAW reader at 1x (a DNG is a
-     *  full-sensor frame), the JPEG reader whenever zoomed. */
+     *  full-sensor frame), the JPEG reader whenever zoomed. Phase 6: a
+     *  fallback session's preview-size JPEG reader while one is set. */
     private ImageReader stillReader() {
+        if (fallbackStillReader != null) return fallbackStillReader;
         if (captureStillRaw) return captureReader;
         return jpegReader != null ? jpegReader : captureReader;
     }
@@ -4199,10 +4725,160 @@ public class CameraActivity extends Activity {
             }
             session.capture(builder.build(), stillCallback, cameraHandler);
         } catch (CameraAccessException e) {
+            if (!tryFallbackStillCapture()) {
+                reportCaptureFailure("拍摄失败：" + e.getMessage());
+            }
+        } catch (Throwable t) {
+            if (!tryFallbackStillCapture()) {
+                reportCaptureFailure("拍摄失败：" + t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Phase 6: one retry after the HAL refuses a still. The full-size
+     * capture is refused -- usually a size the HAL will not take with
+     * the current lens, or a zoom the HAL cannot do at that size -- so
+     * the retry rebuilds the session once with a smaller JPEG reader
+     * (see rebuildSessionForFallbackStill) and shoots again. Returns
+     * true when a retry was started; a second refusal is reported,
+     * never retried again.
+     */
+    private boolean tryFallbackStillCapture() {
+        if (stillRetried) return false;
+        stillRetried = true;
+        rebuildSessionForFallbackStill();
+        return true;
+    }
+
+    /**
+     * Phase 6: rebuild the session for one fallback still. The camera
+     * stays open; only the session is rebuilt, with a JPEG reader at
+     * the fallback size instead of the full-size readers. The retry
+     * shoots JPEG at 1x with no zoom control, and the capture target
+     * is renamed to .jpg when it was .dng (the darkroom picks RAW vs
+     * JPEG by extension).
+     *
+     * <p>Open end, flagged for the revised lens plan: the normal
+     * session is NOT restored after the still lands yet --
+     * restoreNormalSessionAfterFallback() exists but nothing calls it
+     * (B group paused 2026-12-10, pending the revised plan). Until the
+     * camera page is reopened, later shots in the same visit stay on
+     * the preview-size JPEG reader; takePicture forces them to JPEG,
+     * so no DNG/JPEG mismatch can happen, only a smaller file.
+     */
+    private void rebuildSessionForFallbackStill() {
+        if (captureSession != null) {
+            try { captureSession.close(); } catch (Throwable ignored) { }
+            captureSession = null;
+        }
+        if (fallbackStillReader != null) {
+            try { fallbackStillReader.close(); } catch (Throwable ignored) { }
+            fallbackStillReader = null;
+        }
+        final Size size = fallbackStillSize();
+        if (size == null || cameraDevice == null) {
+            reportCaptureFailure("拍摄失败：没有可用的成片尺寸。");
+            return;
+        }
+        fallbackStillReader = ImageReader.newInstance(
+                size.getWidth(), size.getHeight(), ImageFormat.JPEG, 2);
+        fallbackStillReader.setOnImageAvailableListener(readerListener, cameraHandler);
+        captureStillRaw = false;
+        fallbackStillNoZoom = true;
+        if (captureTarget != null
+                && captureTarget.getName().toLowerCase(java.util.Locale.US)
+                        .endsWith(".dng")) {
+            final String name = captureTarget.getName();
+            captureTarget = new File(captureTarget.getParentFile(),
+                    name.substring(0, name.length() - 4) + ".jpg");
+        }
+        final List<Surface> targets = new ArrayList<>();
+        if (previewSurface != null) targets.add(previewSurface);
+        targets.add(fallbackStillReader.getSurface());
+        try {
+            cameraDevice.createCaptureSession(targets,
+                    new CameraCaptureSession.StateCallback() {
+                        @Override
+                        public void onConfigured(CameraCaptureSession session) {
+                            captureSession = session;
+                            if (previewSurface != null) startPreview(previewSurface);
+                            doStillCapture(session);
+                        }
+
+                        @Override
+                        public void onConfigureFailed(CameraCaptureSession session) {
+                            reportCaptureFailure("拍摄失败：预览尺寸重试也未通过。");
+                        }
+                    }, cameraHandler);
+        } catch (CameraAccessException e) {
             reportCaptureFailure("拍摄失败：" + e.getMessage());
         } catch (Throwable t) {
             reportCaptureFailure("拍摄失败：" + t.getMessage());
         }
+    }
+
+    /**
+     * Phase 6: the fallback still size -- the largest JPEG output at
+     * or below the preview size (a size the HAL has already accepted
+     * for this lens), else the preview size itself.
+     */
+    private Size fallbackStillSize() {
+        if (previewSize == null) return null;
+        try {
+            if (characteristics != null) {
+                final StreamConfigurationMap map = characteristics.get(
+                        CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                if (map != null) {
+                    final Size[] jpegSizes =
+                            map.getOutputSizes(ImageFormat.JPEG);
+                    final long cap = (long) previewSize.getWidth()
+                            * previewSize.getHeight();
+                    Size best = null;
+                    if (jpegSizes != null) {
+                        for (Size s : jpegSizes) {
+                            final long a = (long) s.getWidth() * s.getHeight();
+                            if (a > cap) continue;
+                            if (best == null || a > (long) best.getWidth()
+                                    * best.getHeight()) best = s;
+                        }
+                    }
+                    if (best != null) return best;
+                }
+            }
+        } catch (Throwable ignored) {
+            // The map could not be read; the preview size is the
+            // documented fallback, and it is a size the HAL has already
+            // accepted for this lens.
+            android.util.Log.w("CameraActivity",
+                    "fallback still size: JPEG sizes unreadable, using preview size");
+        }
+        return previewSize;
+    }
+
+    /**
+     * Phase 6: restore the normal session after a fallback still. The
+     * fallback session only carries the preview and a preview-size
+     * JPEG reader, so leaving it in place would silently cost the
+     * next shot its RAW and its full size. Runs on the UI thread
+     * (createSession touches the preview view). A no-op when no
+     * fallback session exists.
+     */
+    private void restoreNormalSessionAfterFallback() {
+        if (fallbackStillReader == null) return;
+        try { fallbackStillReader.close(); } catch (Throwable ignored) { }
+        fallbackStillReader = null;
+        fallbackStillNoZoom = false;
+        if (cameraDevice == null) return;
+        if (captureSession != null) {
+            try { captureSession.close(); } catch (Throwable ignored) { }
+            captureSession = null;
+        }
+        if (previewSurface != null) {
+            try { previewSurface.release(); } catch (Throwable ignored) { }
+            previewSurface = null;
+        }
+        createSession();
     }
 
     private int jpegOrientation() {
@@ -4216,6 +4892,19 @@ public class CameraActivity extends Activity {
                 public void onCaptureCompleted(CameraCaptureSession session,
                                                CaptureRequest request,
                                                TotalCaptureResult result) {
+                    // Phase 6 lens diagnosis: which physical lens the
+                    // still actually used, at which size and format --
+                    // H2 is a still at the logical camera's max size
+                    // silently staying on the main lens because the
+                    // telephoto cannot take that size.
+                    final ImageReader sr = stillReader();
+                    lensDiag("still zoom=" + lensDiagZoomLabel(zoomFactor)
+                            + " ratio=" + zoomFactor
+                            + " target=" + lensDiagTargetId(zoomFactor)
+                            + " active=" + lensDiagActiveId(result)
+                            + " raw=" + captureStillRaw
+                            + " size=" + (sr == null ? "?"
+                            : sr.getWidth() + "x" + sr.getHeight()));
                     pendingResult = result;
                     if (pendingRawImage != null) {
                         final Image image = pendingRawImage;
@@ -4254,6 +4943,22 @@ public class CameraActivity extends Activity {
                         }
                     } else {
                         writeJpeg(image);
+                        // Phase 6: the fallback still is consumed -- the
+                        // preview-size session has served its purpose.
+                        // Rebuild the normal session before the next
+                        // shot, or every later shot in this visit stays
+                        // a small JPEG. The image is already closed by
+                        // writeJpeg, so closing the fallback reader now
+                        // cannot lose it. Skipped when the page is going
+                        // away (finish() is coming in the non-realistic
+                        // path) -- createSession on a dead page is waste.
+                        if (reader == fallbackStillReader) {
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    restoreNormalSessionAfterFallback();
+                                }
+                            });
+                        }
                     }
                 }
             };
@@ -4367,6 +5072,12 @@ public class CameraActivity extends Activity {
 
     private void reportCaptureFailure(final String message) {
         runOnUiThread(() -> {
+            // Phase 6: a failed shot on the fallback session must not
+            // leave the preview-size session in place for the next
+            // shot. A no-op when no fallback session exists.
+            if (!isFinishing() && !isDestroyed()) {
+                restoreNormalSessionAfterFallback();
+            }
             setStatus(message);
             Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
             rendering = false;
