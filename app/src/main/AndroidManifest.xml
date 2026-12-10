@@ -113,6 +113,15 @@
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:launchMode="singleTop"
             android:screenOrientation="portrait"/>
+        <!-- Negatives manager: preview a DEVELOPED roll's finished photos,
+             multi-select frames, and delete their latent originals in one
+             batch. Launched internally only, from the roll page; same
+             portrait lock as the darkroom. -->
+        <activity android:name=".NegativesActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait"/>
         <!-- Phase 2: the develop + scan worker (foreground service, dataSync).
              Started by the roll page and by MainActivity's startup warm-up
              (resume after a kill); never exported, never bound. -->

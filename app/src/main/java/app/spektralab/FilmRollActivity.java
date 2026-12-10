@@ -65,6 +65,11 @@ public class FilmRollActivity extends Activity {
     private M3SegmentedView engineSwitch;
     private TextView cutButton;
     private TextView darkroomButton;
+    private TextView negativesButton;
+    /** The roll the status card is currently showing, resolved on every
+     *  refresh -- the id the action buttons (darkroom, negatives) open,
+     *  even when viewedRollId is null and the card follows the default. */
+    private String currentViewedRollId = null;
     private M3SheetView filmSheet;
 
     /** Multi-roll: the roll the status card is showing. Null means
@@ -324,6 +329,26 @@ public class FilmRollActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, -2);
         darkLp.setMargins(0, dp(12), 0, 0);
         content.addView(darkroomButton, darkLp);
+
+        // Negatives manager: preview a DEVELOPED roll's finished photos,
+        // multi-select frames, and delete their latent originals in one
+        // batch. Only a developed roll has finished photos to preview and
+        // originals that are safe to delete.
+        negativesButton = actionButton("管理底片",
+                theme.secondaryContainer, theme.onSecondaryContainer);
+        negativesButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            final Intent intent = new Intent(this, NegativesActivity.class);
+            if (currentViewedRollId != null) {
+                intent.putExtra(NegativesActivity.EXTRA_ROLL_ID, currentViewedRollId);
+            }
+            startActivity(intent);
+        });
+        final LinearLayout.LayoutParams negLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        negLp.setMargins(0, dp(12), 0, 0);
+        content.addView(negativesButton, negLp);
 
         // The film list sheet (empty until first opened).
         filmSheet = new M3SheetView(this);
@@ -695,6 +720,13 @@ public class FilmRollActivity extends Activity {
                 || FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
                 || FilmRollStore.STATUS_DEVELOPED.equals(viewed.status));
         darkroomButton.setVisibility(canDarkroom ? View.VISIBLE : View.GONE);
+        // The negatives manager opens the viewed roll, but only once it is
+        // developed: only then are there finished photos to preview and
+        // originals that are safe to delete.
+        currentViewedRollId = viewed == null ? null : viewed.rollId;
+        negativesButton.setVisibility(viewed != null
+                && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)
+                ? View.VISIBLE : View.GONE);
     }
 
     /** Rebuild the roll shelf: one row per roll, newest first, at most
@@ -742,9 +774,19 @@ public class FilmRollActivity extends Activity {
                     : theme.onSurface);
             col.addView(name, new LinearLayout.LayoutParams(-1, -2));
             final TextView detail = new TextView(this);
-            detail.setText("已拍 " + r.currentCount + "/" + r.size
+            String detailText = "已拍 " + r.currentCount + "/" + r.size
                     + " · " + statusText(r.status)
-                    + (isShooting ? " · 拍摄中" : ""));
+                    + (isShooting ? " · 拍摄中" : "");
+            // Negatives manager: show what the roll's originals cost, so
+            // the shelf itself answers "what is filling my storage".
+            try {
+                final long bytes = FilmRollStore.rollOriginalsBytes(this, r.rollId);
+                if (bytes > 0) {
+                    detailText += " · 底片 " + FilmRollStore.formatSize(bytes);
+                }
+            } catch (IOException ignored) {
+            }
+            detail.setText(detailText);
             detail.setTextSize(13);
             detail.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurfaceVariant);

@@ -186,6 +186,10 @@ public final class FilmRollStore {
         /** Album Uri of the finished photo, null until this frame is scanned. */
         public String finishedUri;
         public final String seed;
+        /** True once this frame's latent original has been deleted by the
+         *  negatives manager. The finished photo in the album is untouched,
+         *  but the frame can no longer be re-developed. */
+        public boolean originalCleared;
 
         public ShotFrame(String frameId, String rollId, int frameIndex,
                          String originalPath, String finishedUri, String seed) {
@@ -195,6 +199,7 @@ public final class FilmRollStore {
             this.originalPath = originalPath;
             this.finishedUri = finishedUri;
             this.seed = seed;
+            this.originalCleared = false;
         }
 
         JSONObject toJson() throws JSONException {
@@ -205,17 +210,20 @@ public final class FilmRollStore {
             j.put("originalPath", originalPath);
             j.put("finishedUri", finishedUri == null ? JSONObject.NULL : finishedUri);
             j.put("seed", seed);
+            j.put("originalCleared", originalCleared);
             return j;
         }
 
         static ShotFrame fromJson(JSONObject j) throws JSONException {
-            return new ShotFrame(
+            final ShotFrame f = new ShotFrame(
                     j.getString("frameId"),
                     j.optString("rollId", ""),
                     j.optInt("frameIndex", 0),
                     j.optString("originalPath", ""),
                     j.isNull("finishedUri") ? null : j.optString("finishedUri", null),
                     j.optString("seed", ""));
+            f.originalCleared = j.optBoolean("originalCleared", false);
+            return f;
         }
     }
 
@@ -748,6 +756,14 @@ public final class FilmRollStore {
             if (!STATUS_DEVELOPED.equals(roll.status)) {
                 throw new IllegalStateException("本卷还没出片，不能重冲。");
             }
+            // Negatives manager: a frame whose original is gone cannot be
+            // rendered again, so a roll with any cleared original cannot
+            // be re-developed as a whole. Check before mutating anything.
+            for (ShotFrame f : roll.frames) {
+                if (f.originalCleared) {
+                    throw new IllegalStateException("这卷有底片已被清理，不能重新冲洗。");
+                }
+            }
             roll.status = STATUS_READY_TO_DEVELOP;
             roll.developEndsAt = 0;
             roll.developTotalMs = 0;
@@ -755,6 +771,103 @@ public final class FilmRollStore {
             roll.developConfirmed = false;
             for (ShotFrame f : roll.frames) f.finishedUri = null;
             saveLocked(ctx);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Negatives manager: preview and clean up latent originals.
+    // ------------------------------------------------------------------
+
+    /** Human-readable byte count ("312 MB", "1.2 GB") for the UI. */
+    public static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) {
+            return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        if (bytes < 1024L * 1024 * 1024) {
+            return String.format(java.util.Locale.US, "%.1f MB",
+                    bytes / (1024.0 * 1024));
+        }
+        return String.format(java.util.Locale.US, "%.2f GB",
+                bytes / (1024.0 * 1024 * 1024));
+    }
+
+    /** Bytes of latent originals a roll still holds. Cleared frames and
+     *  missing files count 0. Only file metadata is read, never pixels. */
+    public static long rollOriginalsBytes(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) return 0;
+            long total = 0;
+            for (ShotFrame f : roll.frames) {
+                if (f.originalCleared) continue;
+                if (f.originalPath == null || f.originalPath.isEmpty()) continue;
+                final File file = new File(f.originalPath);
+                if (file.exists()) total += file.length();
+            }
+            return total;
+        }
+    }
+
+    /** Result of clearing originals: frames cleared, bytes freed, failures. */
+    public static final class ClearResult {
+        public final int cleared;
+        public final long freedBytes;
+        public final int failed;
+
+        public ClearResult(int cleared, long freedBytes, int failed) {
+            this.cleared = cleared;
+            this.freedBytes = freedBytes;
+            this.failed = failed;
+        }
+    }
+
+    /** Delete the latent originals of the given frames of a DEVELOPED roll.
+     *  Only frames that already have a finished photo may be cleared --
+     *  an undeveloped frame's original IS the photo, and deleting it
+     *  would lose it. The finished photos in the album are untouched;
+     *  cleared frames can no longer be re-developed (see
+     *  resetForRedevelop). Callers pass frame indexes, not ids. A file
+     *  that is already gone still counts as cleared; a file that refuses
+     *  to delete counts as failed and stays marked. */
+    public static ClearResult clearFrameOriginals(Context ctx, String rollId,
+            java.util.Set<Integer> frameIndexes) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (!STATUS_DEVELOPED.equals(roll.status)) {
+                throw new IllegalStateException("这卷还没出片，不能清理底片。");
+            }
+            int cleared = 0;
+            long freed = 0;
+            int failed = 0;
+            for (ShotFrame f : roll.frames) {
+                if (!frameIndexes.contains(f.frameIndex)) continue;
+                if (f.originalCleared) continue;
+                if (f.finishedUri == null) {
+                    failed++;
+                    continue;
+                }
+                final File file = (f.originalPath == null || f.originalPath.isEmpty())
+                        ? null : new File(f.originalPath);
+                if (file == null || !file.exists()) {
+                    f.originalCleared = true;
+                    cleared++;
+                    continue;
+                }
+                final long size = file.length();
+                if (file.delete()) {
+                    f.originalCleared = true;
+                    cleared++;
+                    freed += size;
+                } else {
+                    failed++;
+                }
+            }
+            saveLocked(ctx);
+            return new ClearResult(cleared, freed, failed);
         }
     }
 

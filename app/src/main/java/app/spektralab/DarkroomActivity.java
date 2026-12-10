@@ -799,11 +799,28 @@ public class DarkroomActivity extends Activity {
                 && ("developing".equals(DevelopService.phase)
                 || "scanning".equals(DevelopService.phase));
         cancelButton.setVisibility(cancelling ? View.VISIBLE : View.GONE);
+        // Negatives manager: a frame whose original is cleared cannot be
+        // rendered again, so a roll with any cleared original cannot be
+        // re-developed. Confirming is still fine -- the finished photos
+        // stand either way.
+        boolean anyCleared = false;
+        if (viewed != null) {
+            for (FilmRollStore.ShotFrame f : viewed.frames) {
+                if (f.originalCleared) {
+                    anyCleared = true;
+                    break;
+                }
+            }
+        }
         final boolean canRewash = viewed != null
+                && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)
+                && !viewed.developConfirmed
+                && !anyCleared;
+        final boolean canConfirm = viewed != null
                 && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)
                 && !viewed.developConfirmed;
         redevelopButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
-        confirmButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
+        confirmButton.setVisibility(canConfirm ? View.VISIBLE : View.GONE);
 
         if (viewed != null && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             if (liveDeveloping && "developing".equals(DevelopService.phase)) {
