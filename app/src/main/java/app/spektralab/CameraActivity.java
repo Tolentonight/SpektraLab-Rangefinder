@@ -93,6 +93,17 @@ public class CameraActivity extends Activity {
      *  Uri back to MainActivity, which opens it in the editor. Realistic
      *  mode sets no result (nothing is developed yet). */
     public static final String EXTRA_FINISHED_URI = "finishedUri";
+    /** The film the shot was taken on (a SpektraLab id or a "fotu:" id),
+     *  returned with the finished photo so the home editor can adopt
+     *  the same film instead of filing the shot as a fresh original. */
+    public static final String EXTRA_FILM = "film";
+    /** The paper/base (SpektraLab) or medium (Fotufilm) the shot was
+     *  rendered on, returned with the finished photo. */
+    public static final String EXTRA_PAPER = "paper";
+    /** True when the returned paper followed the film (auto); false
+     *  when the user picked it by hand. The home editor needs this so
+     *  an auto paper does not turn into a manual pick on arrival. */
+    public static final String EXTRA_PAPER_AUTO = "paper_auto";
 
     private static final SparseIntArray ORIENTATIONS = new SparseIntArray();
 
@@ -144,6 +155,8 @@ public class CameraActivity extends Activity {
     private View flashView;
     private M3SheetView settingsSheet;
     private M3SheetView filmSheet;
+    /** The paper/base sheet, opened from the film sheet's paper row. */
+    private M3SheetView paperSheet;
     private View rootView;
     private LinearLayout deckView;
     private boolean resumed = false;
@@ -350,7 +363,7 @@ public class CameraActivity extends Activity {
         final String fotuFallback = fotuStocks.isEmpty() ? null
                 : FotuFilm.PREFIX + fotuStocks.get(0).id;
         selectedFilm = FilmRollStore.getActiveFilmPreset(this, fotuFallback);
-        selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        selectedPaper = paperForFilm(selectedFilm);
         // Detail pass: resolve the three lenses and read the chosen
         // camera's caps before anything opens, so the control buttons are
         // correct from the first frame.
@@ -743,6 +756,8 @@ public class CameraActivity extends Activity {
         settingsSheet.setTheme(theme);
         filmSheet = new M3SheetView(this);
         filmSheet.setTheme(theme);
+        paperSheet = new M3SheetView(this);
+        paperSheet.setTheme(theme);
 
         applySystemBars();
         root.requestApplyInsets();
@@ -1069,15 +1084,18 @@ public class CameraActivity extends Activity {
         try {
             if (FotuFilm.isFotu(stock)) {
                 selectedFilm = stock;
-                // The Fotufilm render path ignores printStock (it uses the
-                // stock's default medium); the paper stays the default.
-                selectedPaper = FilmRenderService.DEFAULT_PAPER;
+                selectedPaper = fotuMediumFor(stock);
                 FilmRollStore.setFotuFilmPreset(this, stock);
             } else {
                 final FilmPresets.Preset preset = FilmPresets.byFilm(stock);
                 selectedFilm = preset.filmStock;
-                selectedPaper = preset.printStock;
                 FilmRollStore.setFilmPreset(this, stock);
+                // The paper follows the film while auto; a hand-picked
+                // paper survives when it still fits (the home editor's
+                // rule). The shared store holds the one current
+                // selection, so the home page reads the same film and
+                // paper instead of filing the shot as a fresh original.
+                selectedPaper = FilmRollStore.effectivePaper(this, selectedFilm);
             }
             // A shooting (or ready) roll takes the new film: the film is a
             // render-time parameter, so it can change until developing.
@@ -1101,6 +1119,267 @@ public class CameraActivity extends Activity {
             Toast.makeText(getApplicationContext(), "换片失败：" + t.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** The paper/base the current selection prints on: the Fotufilm
+     *  medium for a fotu stock, else the shared effective paper. */
+    private String paperForFilm(String film) {
+        if (FotuFilm.isFotu(film)) return fotuMediumFor(film);
+        return FilmRollStore.effectivePaper(this, film);
+    }
+
+    /** The Fotufilm medium for a stock: the stored medium when the stock
+     *  ships it, else the stock's default medium. */
+    private String fotuMediumFor(String film) {
+        final String id = FotuFilm.idOf(film);
+        final String stored = FilmRollStore.getPaperPreset(this);
+        if (stored != null && fotuStocks != null) {
+            for (FotuFilm.Stock s : fotuStocks) {
+                if (s.id.equals(id)) {
+                    final java.util.List<String> media = FotuFilm.mediaFor(s);
+                    if (media != null && media.contains(stored)) return stored;
+                    break;
+                }
+            }
+        }
+        return FotuFilm.defaultMedium(id);
+    }
+
+    /** Apply a paper/base choice from the paper sheet. `auto` follows
+     *  the film's declared paper; a hand-picked paper sticks until it
+     *  stops fitting the film. A shooting (or ready) roll takes the new
+     *  paper, like a film change. */
+    private void selectPaper(String paper, boolean auto) {
+        if (FotuFilm.isFotu(selectedFilm)) return;
+        FilmRollStore.setPaperAuto(this, auto);
+        if (!auto && paper != null) FilmRollStore.setPaperPreset(this, paper);
+        selectedPaper = FilmRollStore.effectivePaper(this, selectedFilm);
+        if (currentRoll != null
+                && (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)
+                || FilmRollStore.STATUS_READY_TO_DEVELOP.equals(
+                        currentRoll.status))) {
+            FilmRollStore.setRollFilm(this, currentRoll.rollId,
+                    selectedFilm, selectedPaper);
+            currentRoll = FilmRollStore.getActiveRoll(this);
+        }
+        Toast.makeText(getApplicationContext(),
+                "相纸：" + FilmPresets.paperLabel(this, selectedPaper)
+                        + (FilmRollStore.isPaperAuto(this) ? "（随胶片）" : ""),
+                Toast.LENGTH_SHORT).show();
+        refreshRollUi();
+        if (paperSheet != null) paperSheet.hide();
+        if (filmSheet != null && filmSheet.isShowing()) buildFilmSheetContent();
+    }
+
+    /** Apply a Fotufilm output medium from the medium sheet. The medium
+     *  rides the same shared paper slot the home editor's medium picker
+     *  writes, so both pages agree. */
+    private void selectMedium(String medium) {
+        if (medium == null || !FotuFilm.isFotu(selectedFilm)) return;
+        FilmRollStore.setPaperAuto(this, false);
+        FilmRollStore.setPaperPreset(this, medium);
+        selectedPaper = medium;
+        if (currentRoll != null
+                && (FilmRollStore.STATUS_SHOOTING.equals(currentRoll.status)
+                || FilmRollStore.STATUS_READY_TO_DEVELOP.equals(
+                        currentRoll.status))) {
+            FilmRollStore.setRollFilm(this, currentRoll.rollId,
+                    selectedFilm, selectedPaper);
+            currentRoll = FilmRollStore.getActiveRoll(this);
+        }
+        Toast.makeText(getApplicationContext(),
+                "介质：" + FotuFilm.mediumLabel(medium),
+                Toast.LENGTH_SHORT).show();
+        refreshRollUi();
+        if (paperSheet != null) paperSheet.hide();
+        if (filmSheet != null && filmSheet.isShowing()) buildFilmSheetContent();
+    }
+
+    /** The paper/base sheet (SpektraLab) or the medium sheet (Fotufilm),
+     *  opened from the film sheet's paper row. The film sheet hides
+     *  first: two bottom sheets do not stack. */
+    private void showPaperSheet() {
+        if (paperSheet == null) return;
+        if (filmSheet != null) filmSheet.hide();
+        if (FotuFilm.isFotu(selectedFilm)) buildMediumSheetContent();
+        else buildPaperSheetContent();
+        paperSheet.show((android.view.ViewGroup) rootView);
+    }
+
+    private void buildPaperSheetContent() {
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+        final TextView title = new TextView(this);
+        title.setText("选择相纸 / 拷贝片");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        final LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        titleLp.bottomMargin = dp(4);
+        content.addView(title, titleLp);
+        final TextView sub = new TextView(this);
+        sub.setText(filmDisplayName(selectedFilm));
+        sub.setTextSize(11);
+        sub.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams subLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        subLp.bottomMargin = dp(12);
+        content.addView(sub, subLp);
+        final boolean auto = FilmRollStore.isPaperAuto(this);
+        final String declared = FilmPresets.declaredPaper(this, selectedFilm);
+        content.addView(paperRow("随胶卷自动匹配",
+                declared == null ? "反转片直接扫描"
+                        : "当前：" + FilmPresets.paperLabel(this, declared),
+                auto, true, v -> selectPaper(null, true)));
+        for (final FilmPresets.Paper p : FilmPresets.papers(this)) {
+            final boolean fits = FilmPresets.paperFitsFilm(p.id,
+                    FilmPresets.isMonochrome(selectedFilm));
+            content.addView(paperRow(p.label, p.note,
+                    !auto && p.id.equals(selectedPaper), fits,
+                    v -> selectPaper(p.id, false)));
+        }
+        content.addView(paperRow("无相纸 · 直接看胶片",
+                "胶片本身 · 橙片基 · 反相不还原",
+                !auto && FilmPresets.PAPER_SCAN.equals(selectedPaper), true,
+                v -> selectPaper(FilmPresets.PAPER_SCAN, false)));
+        AppFonts.applyTo(scroll);
+        paperSheet.setContent(scroll);
+    }
+
+    private void buildMediumSheetContent() {
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+        final TextView title = new TextView(this);
+        title.setText("fotufilm · 相纸 / 输出介质");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        final LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        titleLp.bottomMargin = dp(4);
+        content.addView(title, titleLp);
+        final TextView sub = new TextView(this);
+        sub.setText(filmDisplayName(selectedFilm));
+        sub.setTextSize(11);
+        sub.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams subLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        subLp.bottomMargin = dp(12);
+        content.addView(sub, subLp);
+        FotuFilm.Stock stock = null;
+        if (fotuStocks != null) {
+            for (FotuFilm.Stock s : fotuStocks) {
+                if (s.id.equals(FotuFilm.idOf(selectedFilm))) { stock = s; break; }
+            }
+        }
+        if (stock != null) {
+            for (final String medium : FotuFilm.mediaFor(stock)) {
+                content.addView(paperRow(FotuFilm.mediumLabel(medium), null,
+                        medium.equals(selectedPaper), true,
+                        v -> selectMedium(medium)));
+            }
+        }
+        AppFonts.applyTo(scroll);
+        paperSheet.setContent(scroll);
+    }
+
+    /** One row of the paper/medium sheet: label, optional note, and a
+     *  check on the current choice. A row that cannot apply to the film
+     *  is dimmed and refuses with a toast instead of looking broken. */
+    private LinearLayout paperRow(String label, String note,
+            boolean checked, boolean enabled,
+            android.view.View.OnClickListener onClick) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(10), dp(4), dp(10));
+        row.setAlpha(enabled ? 1f : 0.38f);
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        final TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextSize(14);
+        name.setTextColor(theme.onSurface);
+        col.addView(name);
+        if (note != null) {
+            final TextView sub = new TextView(this);
+            sub.setText(note);
+            sub.setTextSize(11);
+            sub.setTextColor(theme.onSurfaceVariant);
+            col.addView(sub);
+        }
+        row.addView(col);
+        final TextView mark = new TextView(this);
+        mark.setText(checked ? "✓" : "");
+        mark.setTextSize(16);
+        mark.setTextColor(theme.primary);
+        row.addView(mark);
+        row.setOnClickListener(v -> {
+            if (!enabled) {
+                Toast.makeText(getApplicationContext(),
+                        "这张相纸不适用这支胶片。",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            onClick.onClick(v);
+        });
+        return row;
+    }
+
+    /** The paper/base row at the top of the film sheet, next to the film
+     *  thumbnails: the current paper (or medium), with a button to
+     *  change it. A slide film is scanned, not printed, so its row is
+     *  a fixed note instead of a button. */
+    private LinearLayout buildPaperRow() {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(10));
+        row.setBackground(bg);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        final boolean fotu = FotuFilm.isFotu(selectedFilm);
+        final boolean slide = !fotu
+                && FilmPresets.isPositive(this, selectedFilm);
+        final TextView caption = new TextView(this);
+        caption.setText(fotu ? "介质" : "相纸");
+        caption.setTextSize(10);
+        caption.setTextColor(theme.onSurfaceVariant);
+        col.addView(caption);
+        final TextView value = new TextView(this);
+        value.setText(slide ? "直接扫描（反转片）"
+                : fotu ? FotuFilm.mediumLabel(selectedPaper)
+                : FilmPresets.paperLabel(this, selectedPaper)
+                        + (FilmRollStore.isPaperAuto(this) ? " · 随胶片" : ""));
+        value.setTextSize(13);
+        value.setTextColor(theme.onSurface);
+        col.addView(value);
+        row.addView(col);
+        if (!slide) {
+            final TextView change = tonalPill("更换");
+            change.setOnClickListener(v -> showPaperSheet());
+            row.addView(change);
+            row.setOnClickListener(v -> showPaperSheet());
+        }
+        return row;
     }
 
     /** Step one film in the active engine's list (+1 next, -1 previous),
@@ -1414,7 +1693,7 @@ public class CameraActivity extends Activity {
         filmInfos = filmInfosForEngine();
         final String fallback = fotuFallback();
         selectedFilm = FilmRollStore.getActiveFilmPreset(this, fallback);
-        selectedPaper = FilmPresets.byFilm(selectedFilm).printStock;
+        selectedPaper = paperForFilm(selectedFilm);
         buzz(15);
         Toast.makeText(getApplicationContext(),
                 engine == FilmRollStore.ENGINE_FOTUFILM
@@ -1872,6 +2151,12 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, -2);
         headerLp.bottomMargin = dp(12);
         content.addView(header, headerLp);
+
+        final LinearLayout paperRow = buildPaperRow();
+        final LinearLayout.LayoutParams paperLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        paperLp.bottomMargin = dp(12);
+        content.addView(paperRow, paperLp);
 
         filmInfos = filmInfosForEngine();
         final GridLayout grid = new GridLayout(this);
@@ -3670,10 +3955,15 @@ public class CameraActivity extends Activity {
                 runOnUiThread(() -> {
                     Toast.makeText(getApplicationContext(),
                             "成片已保存到相册", Toast.LENGTH_LONG).show();
-                    // Phase 2 linkage: hand the finished photo back so the
-                    // home editor opens it instead of showing the old frame.
+                    // Linkage: hand the finished photo back with the film
+                    // and paper it was shot on, so the home editor adopts
+                    // them instead of filing the shot as a fresh original.
                     final Intent result = new Intent();
                     result.putExtra(EXTRA_FINISHED_URI, finished.toString());
+                    result.putExtra(EXTRA_FILM, selectedFilm);
+                    result.putExtra(EXTRA_PAPER, selectedPaper);
+                    result.putExtra(EXTRA_PAPER_AUTO,
+                            FilmRollStore.isPaperAuto(this));
                     setResult(RESULT_OK, result);
                     finish();
                 });

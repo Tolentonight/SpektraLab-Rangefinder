@@ -1,0 +1,110 @@
+# Camera / home editor / darkroom linkage
+
+One current selection — film + paper/base + engine — shared by the three
+pages, instead of one selection per page.
+
+## State model
+
+`FilmRollStore` (`film_mode` prefs) holds the one current selection:
+
+- film: `KEY_FILM` (SpektraLab) / `KEY_FILM_FOTU` (Fotufilm), engine:
+  `KEY_ENGINE` — both already existed; the home editor already wrote
+  them through `onStockChanged`, the camera already read them.
+- paper: `KEY_PAPER` (new) + `KEY_PAPER_AUTO` (new, default true).
+  `effectivePaper(ctx, film)` resolves the paper the selection actually
+  prints on: the hand-picked paper while it still fits the film, else
+  the film's declared paper, else no paper (`__scan__`) for a slide.
+- `FilmPresets` is the paper catalogue for the camera side: it reads the
+  same `assets/resources/stock_catalog.json` the home editor reads
+  (`prints` for the 9 papers, `films[].targetPrint` for each film's
+  declared paper), with the known stocks as fallback. The old
+  hard-coded "Portra Endura for every film" is gone: Fuji defaults to
+  Crystal Archive, black-and-white to Ilford, Vision3 to 2383, slides
+  to direct scan.
+
+## What changed where
+
+- **Camera (`CameraActivity`)**: the film sheet (`buildFilmSheetContent`)
+  has a paper row above the film grid, next to the thumbnails: the
+  current paper (or Fotufilm medium), with a "更换" button. The paper
+  sheet lists "随胶卷自动匹配", the 9 papers with notes, and
+  "无相纸 · 直接看胶片"; a paper that cannot apply to the film is
+  dimmed. Fotufilm shows a medium sheet instead (the medium rides the
+  same shared paper slot the home medium picker writes). A slide film
+  shows a fixed "直接扫描" note. `selectFilm`/`selectPaper`/
+  `selectMedium` write the shared store and the shooting roll; the
+  camera result now returns `EXTRA_FILM`, `EXTRA_PAPER` and
+  `EXTRA_PAPER_AUTO` with the finished photo.
+- **Home editor (`MainActivity`)**: the camera result is opened through
+  `openFinishedPhoto`, which files the film/paper with the new frame in
+  `rememberFrame` — before the session is built, so the first render
+  already uses them — instead of the old "fresh import with no film".
+  `onResume` syncs the shared selection when the camera changed it
+  without shooting (skipped with no frame, and while a photo is in
+  flight). Home film/paper/medium picks write the shared store back
+  (including the session-null gap `onStockChanged` cannot cover).
+  `onNewIntent` keeps darkroom taps for `onResume`, which consumes the
+  extras once.
+- **Darkroom (`DarkroomActivity`)**: tapping a developed frame no longer
+  fires implicit `ACTION_VIEW` (the system "open with" chooser). It
+  sends an explicit intent to `MainActivity`
+  (`CLEAR_TOP | SINGLE_TOP`) with the frame Uri and the roll's
+  film/paper; the home editor loads it into its canvas. `MainActivity`
+  is `singleTop`, so the existing editor instance receives it.
+- **Render (`FilmRenderService`)**: the Fotufilm branch now honours a
+  picked medium when the stock ships its cfg, else the stock's default
+  medium. Rolls are unaffected: a Fotufilm roll's stored paper is a
+  SpektraLab paper id, which has no cfg and falls back.
+
+## Root causes (what was actually broken)
+
+1. The selection lived in three places with no shared paper: the
+   camera kept `selectedFilm`/`selectedPaper` in memory only, the home
+   editor kept `filmStock`/`printStock` in its own fields, and the only
+   shared store (`film_mode`) held the film but no paper — and the home
+   editor never wrote the paper anywhere.
+2. The camera result carried a single Uri. The home editor treated it
+   as a fresh import (`loadImage` → `applyLook(defaultLook())`, "a pick
+   from ＋ starts with no film at all"; new frame filed with
+   `frame.original = true`), so the shot presented as an unprocessed
+   original and the shelf never located its film — even though the
+   file itself was rendered with the film in the camera.
+3. The camera could not pick a paper at all: `FilmPresets` hard-coded
+   Portra Endura for all 22 films, and `CameraSettings` had no paper
+   key. The baked render used the wrong paper for most films.
+4. The darkroom cell fired `Intent.ACTION_VIEW` with the finished Uri
+   (`DarkroomActivity:564`), so Android offered other apps.
+
+## Device acceptance
+
+1. Open the camera film sheet: the paper row shows the current paper
+   ("Portra Endura · 随胶片" by default); "更换" opens the paper sheet
+   (9 papers + auto + no-paper); pick Crystal Archive for Portra 400,
+   shoot — the render uses it and the home editor locates Portra 400
+   with Crystal Archive on the paper row.
+2. Pick a Fuji film in the camera: the paper row follows to Crystal
+   Archive automatically; pick Ilford by hand, switch to a colour
+   film: the hand pick is replaced by that film's declared paper.
+3. Shoot with Portra 400 in the camera: the home editor opens the
+   photo with Portra 400 highlighted on the shelf and the paper row
+   showing the shot's paper — not a fresh original.
+4. Change film/paper in the camera without shooting, press back: the
+   home editor switches to the same film and paper.
+5. Pick a film/paper on the home editor, open the camera: the camera
+   starts on the same pair.
+6. In the darkroom, tap a developed frame: it opens in the home editor
+   directly (no system chooser), with the roll's film and paper
+   located.
+7. Fotufilm: the film sheet's row shows the medium; changing it changes
+   the render's medium; a roll still develops on the default medium.
+
+## Known limits
+
+- A 2383/2393 shot (print stocks the camera lists as films) has no
+  card on the home shelf, so the film is adopted but nothing is
+  highlighted; the paper row still shows the shot's paper.
+- If a camera/darkroom photo fails to load (unreadable Uri), its
+  film/paper pair is dropped when the next, different photo loads
+  instead of landing on an unrelated picture.
+- The paper catalogue duplicates `MainActivity.paperNote`'s strings in
+  `FilmPresets` (camera side); the two lists must be kept in step.

@@ -341,6 +341,15 @@ public class MainActivity extends Activity {
     // there was a question. 无相纸 is the honest answer: the paper bar says so,
     // and one tap opens the shelf.
     private String printStock = "__scan__";   // == PAPER_SCAN
+    /** Linkage: a film/paper arriving with a photo (camera result,
+     *  darkroom tap) that loadImage has not filed yet. Applied to the
+     *  new frame in rememberFrame, then cleared. Guarded by
+     *  pendingExternalUri so an abandoned import cannot land them on
+     *  an unrelated picture. */
+    private String pendingExternalFilm;
+    private String pendingExternalPaper;
+    private boolean pendingExternalPaperAuto;
+    private String pendingExternalUri;
     private float printExposure = 1.0f;
     /**
      * The engine's `camera.auto_exposure`, which is also the "As Shot" switch.
@@ -15251,6 +15260,14 @@ public class MainActivity extends Activity {
     /** Phase 2 linkage: the camera hands its finished photo back through
      *  onActivityResult (the gallery picker uses requestCode 1). */
     private static final int REQUEST_CAMERA = 2;
+    /** Darkroom/camera -> home: open this finished photo in the editor. */
+    public static final String EXTRA_OPEN_PHOTO_URI = "open_photo_uri";
+    /** The film the photo was shot/developed on (a SpektraLab id or a
+     *  "fotu:" id). */
+    public static final String EXTRA_OPEN_PHOTO_FILM = "open_photo_film";
+    /** The paper/base (SpektraLab) or medium (Fotufilm) it was
+     *  rendered on. */
+    public static final String EXTRA_OPEN_PHOTO_PAPER = "open_photo_paper";
 
     private void openCamera() {
         new Thread(() -> {
@@ -17408,6 +17425,25 @@ public class MainActivity extends Activity {
         }
         frames.add(frame);
         currentFrame = frames.size() - 1;
+        // Linkage: a photo that arrived from the camera or the darkroom
+        // carries its film and paper; adopt them as this frame's look
+        // instead of the default no-film look, and locate them on the
+        // shelf and the paper row. The look captured above is the
+        // default, so the frame's own look is corrected here too --
+        // before the session is built and the first render runs.
+        if (pendingExternalFilm != null && pendingExternalUri != null
+                && pendingExternalUri.equals(uri.toString())) {
+            final String film = pendingExternalFilm;
+            final String paper = pendingExternalPaper;
+            final boolean paperAuto = pendingExternalPaperAuto;
+            pendingExternalFilm = null;
+            pendingExternalPaper = null;
+            pendingExternalPaperAuto = false;
+            pendingExternalUri = null;
+            applyExternalFilmPaper(film, paper, paperAuto);
+            frame.look.filmStock = filmStock;
+            frame.look.printStock = printStock;
+        }
         resetUndo();             // a new photograph starts its own history
         persistThumb(frame);
         rebuildFrameChips();
@@ -19688,6 +19724,11 @@ public class MainActivity extends Activity {
      *  render or the skeleton lookup fails. */
     private void selectFotuStock(String id) {
         filmStock = id;
+        // Linkage: same session-null gap as selectSpkStock (see there).
+        try {
+            FilmRollStore.setEngine(this, FilmRollStore.ENGINE_FOTUFILM);
+            FilmRollStore.setFotuFilmPreset(this, filmStock);
+        } catch (Throwable ignored) { }
         // **The film is the gauge.** Official `FilmFormat.nativeID(forStockID:)`:
         // picking a stock picks the cut it is coated on (35 mm, Super 35, an
         // Instax sheet), and a border already on is re-cut to that gate's shape.
@@ -19732,6 +19773,13 @@ public class MainActivity extends Activity {
             if (index < 0) return;
         }
         filmStock = filmIds.get(index);
+        // Linkage: onStockChanged below only writes the shared preset
+        // once a session exists; a pick made with no photo loaded would
+        // otherwise never reach the camera.
+        try {
+            FilmRollStore.setEngine(this, FilmRollStore.ENGINE_SPEKTRALAB);
+            FilmRollStore.setFilmPreset(this, filmStock);
+        } catch (Throwable ignored) { }
         // **A fotufilm medium is not a SpektraLab paper.** Switching back left
         // `print_stock = "crystal-archive"` in the delta, and the engine
         // refuses a paper it does not know -- which reads as E-9000 on the
@@ -20387,6 +20435,12 @@ public class MainActivity extends Activity {
                     final int i = names.indexOf(picked);
                     if (i < 0 || printStock.equals(ids.get(i))) return;
                     printStock = ids.get(i);
+                    // Linkage: a hand-picked paper is a manual choice;
+                    // share it so the camera reads the same paper.
+                    try {
+                        FilmRollStore.setPaperPreset(this, printStock);
+                        FilmRollStore.setPaperAuto(this, false);
+                    } catch (Throwable ignored) { }
                     refreshPaperLabel();
                     showingOriginal = false;
                     onStockChanged();
@@ -35179,7 +35233,12 @@ public class MainActivity extends Activity {
             // on the roll page after developing.
             if (resultCode == RESULT_OK && data != null) {
                 final String u = data.getStringExtra(CameraActivity.EXTRA_FINISHED_URI);
-                if (u != null) loadImage(Uri.parse(u));
+                if (u != null) {
+                    openFinishedPhoto(Uri.parse(u),
+                            data.getStringExtra(CameraActivity.EXTRA_FILM),
+                            data.getStringExtra(CameraActivity.EXTRA_PAPER),
+                            data.getBooleanExtra(CameraActivity.EXTRA_PAPER_AUTO, false));
+                }
             }
             return;
         }
@@ -35358,6 +35417,130 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Linkage: camera <-> home editor <-> darkroom. One current
+    // selection (film + paper/base + engine) lives in FilmRollStore's
+    // "film_mode" prefs; the camera and the darkroom hand a photo to
+    // this page with the selection it was shot/developed on, and this
+    // page adopts it instead of filing the photo as a fresh original.
+    // ------------------------------------------------------------------
+
+    /** Open a finished photo from the camera or the darkroom in the
+     *  editor, with the film and paper it carries. The film/paper are
+     *  filed with the new frame in rememberFrame (the load resets the
+     *  look first, so they cannot be applied before it). */
+    private void openFinishedPhoto(Uri uri, String film, String paper,
+            boolean paperAuto) {
+        if (uri == null) return;
+        pendingExternalFilm = film;
+        pendingExternalPaper = paper;
+        pendingExternalPaperAuto = paperAuto;
+        pendingExternalUri = uri.toString();
+        loadImage(uri);
+    }
+
+    /** Adopt an arriving film/paper as the editor's selection: the shelf
+     *  locates the film, the paper row shows the paper, and the shared
+     *  store is updated so the camera reads the same pair next time.
+     *  The paper the shot was rendered on wins over the survivor rule:
+     *  this is the selection arriving, not a film pick keeping a sheet. */
+    private void applyExternalFilmPaper(String film, String paper,
+            boolean paperAuto) {
+        if (film == null || film.isEmpty()) return;
+        if (film.startsWith("fotu:")) {
+            selectFotuStock(film);
+            if (paper != null && FotuFilm.indexOfMedium(paper) >= 0) {
+                printStock = paper;
+                refreshPaperLabel();
+            }
+            try {
+                FilmRollStore.setPaperPreset(this, printStock);
+                FilmRollStore.setPaperAuto(this, false);
+            } catch (Throwable ignored) { }
+            return;
+        }
+        if (paper != null && !paper.isEmpty()
+                && (FilmPresets.PAPER_SCAN.equals(paper) || printIds.contains(paper))
+                && FilmPresets.paperFitsFilm(paper, FilmPresets.isMonochrome(film))) {
+            printStock = paper;
+        }
+        if (filmIds.contains(film)) {
+            selectSpkStock(film, filmIds.indexOf(film));
+        } else {
+            // A camera film with no shelf card (the 2383/2393 print
+            // stocks, shot as films): the engine still renders the id,
+            // so adopt it directly instead of dropping the selection.
+            filmStock = film;
+            showingOriginal = false;
+            updateFilmSelection();
+            refreshPaperLabel();
+            onStockChanged();
+        }
+        try {
+            FilmRollStore.setFilmPreset(this, filmStock);
+            if (paperAuto) {
+                FilmRollStore.setPaperAuto(this, true);
+            } else {
+                FilmRollStore.setPaperPreset(this, printStock);
+                FilmRollStore.setPaperAuto(this, false);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** A darkroom tap arrives as intent extras (see onNewIntent). The
+     *  extras are consumed here, so a later onResume does not open the
+     *  same photo again -- while a fresh tap always carries fresh
+     *  extras and is handled again. */
+    private void handleExternalPhotoIntent() {
+        final Intent intent = getIntent();
+        if (intent == null) return;
+        final String uri = intent.getStringExtra(EXTRA_OPEN_PHOTO_URI);
+        if (uri == null) return;
+        final String film = intent.getStringExtra(EXTRA_OPEN_PHOTO_FILM);
+        final String paper = intent.getStringExtra(EXTRA_OPEN_PHOTO_PAPER);
+        intent.removeExtra(EXTRA_OPEN_PHOTO_URI);
+        intent.removeExtra(EXTRA_OPEN_PHOTO_FILM);
+        intent.removeExtra(EXTRA_OPEN_PHOTO_PAPER);
+        openFinishedPhoto(Uri.parse(uri), film, paper, false);
+    }
+
+    /** The paper the shared selection prints on, resolved per engine:
+     *  a SpektraLab film takes the shared effective paper; a Fotufilm
+     *  stock takes the stored medium when the stock ships it, else its
+     *  default medium. */
+    private String effectiveExternalPaper(String film) {
+        if (film == null) return null;
+        if (film.startsWith("fotu:")) {
+            final String stored = FilmRollStore.getPaperPreset(this);
+            if (stored != null && FotuFilm.indexOfMedium(stored) >= 0) return stored;
+            return FotuFilm.defaultMedium(FotuFilm.idOf(film));
+        }
+        return FilmRollStore.effectivePaper(this, film);
+    }
+
+    /** The camera changed the selection without shooting (or this page
+     *  was never told): adopt the shared film/paper when they differ
+     *  from the editor's, so a bare return from the camera still lands
+     *  on the same film and paper. Skipped with no frame on screen, so
+     *  a fresh launch never invents a selection, and skipped while a
+     *  photo is on its way in -- the frame hook applies that one. */
+    private void syncExternalSelection() {
+        if (pendingExternalFilm != null) return;
+        if (frames == null || frames.isEmpty()
+                || currentFrame < 0 || currentFrame >= frames.size()) return;
+        final int engine = FilmRollStore.getEngine(this);
+        final String sharedFilm = engine == FilmRollStore.ENGINE_FOTUFILM
+                ? FilmRollStore.getFotuFilmPreset(this)
+                : FilmRollStore.getFilmPreset(this);
+        if (sharedFilm == null || sharedFilm.isEmpty()) return;
+        final String paper = effectiveExternalPaper(sharedFilm);
+        final boolean paperDiffers = paper != null && !paper.equals(printStock);
+        if (!sharedFilm.equals(filmStock) || paperDiffers) {
+            applyExternalFilmPaper(sharedFilm, paper,
+                    FilmRollStore.isPaperAuto(this));
+        }
+    }
+
     private void loadImage(Uri uri) {
         loadImage(uri, -1);
     }
@@ -35375,6 +35558,18 @@ public class MainActivity extends Activity {
      * decoding the same RAF).
      */
     private void loadImage(Uri uri, int reopenIndex) {
+        // Linkage: a pending film/paper belongs to the photo it arrived
+        // with. A different photo means that import was abandoned; drop
+        // the stale pair instead of letting it land on an unrelated
+        // picture. (A retried import carries the same Uri, so its pair
+        // survives the budget question.)
+        if (pendingExternalFilm != null && uri != null
+                && !uri.toString().equals(pendingExternalUri)) {
+            pendingExternalFilm = null;
+            pendingExternalPaper = null;
+            pendingExternalPaperAuto = false;
+            pendingExternalUri = null;
+        }
         CrashTrail.mark(this, "import:load " + uri);
         // **The plate waits for the decode, not for the picker.** It used to go
         // up here, before the two questions this method can ask -- the size
@@ -40328,6 +40523,11 @@ public class MainActivity extends Activity {
                     final String want = media.get(i);
                     if (want.equals(fotuMedium())) return;
                     printStock = want;
+                    // Linkage: the medium rides the shared paper slot.
+                    try {
+                        FilmRollStore.setPaperPreset(this, printStock);
+                        FilmRollStore.setPaperAuto(this, false);
+                    } catch (Throwable ignored) { }
                     refreshPaperLabel();
                     showingOriginal = false;
                     onStockChanged();
@@ -45774,6 +45974,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // Linkage: a darkroom tap arrives here when the home editor
+        // already exists (singleTop); keep the new intent so onResume
+        // can open the photo it carries.
+        setIntent(intent);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         // Coming back is the only place this clears; `startPrefetch` refuses to
@@ -45803,6 +46012,13 @@ public class MainActivity extends Activity {
         // Same reason, for the shelf: coming back is a moment when a pass may
         // have been retired by an import that landed while we were away.
         ensureShelfQueue();
+        // Linkage: a darkroom tap arrives as intent extras (see
+        // onNewIntent), and a film/paper change made on the camera page
+        // without shooting arrives as shared prefs. Both land here, on
+        // every return, so the editor never keeps showing the selection
+        // the camera left behind.
+        handleExternalPhotoIntent();
+        syncExternalSelection();
     }
 
     /**

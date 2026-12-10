@@ -315,9 +315,10 @@ public final class FilmRenderService {
      *                   (bitmap path). Anything else is rejected loudly.
      * @param filmStock  a SpektraLab film id, or a {@code fotu:} stock id
      *                   for the Fotufilm engine; null for the Phase 1 default
-     * @param printStock paper id (SpektraLab path only), or null for the
-     *                   Phase 1 default; ignored on the Fotufilm path, which
-     *                   uses the stock's default medium
+     * @param printStock paper id (SpektraLab path), or the Fotufilm medium
+     *                   when the caller picked one; null for the Phase 1
+     *                   default. A medium the stock does not ship falls
+     *                   back to the stock's default medium.
      * @return the album Uri of the finished picture
      * @throws IOException on any failure: missing file, engine refusal,
      *                     export failure, or album write failure
@@ -342,7 +343,7 @@ public final class FilmRenderService {
             rendering = true;
         }
         try {
-            if (fotu) return renderFotuLocked(context, source, film);
+            if (fotu) return renderFotuLocked(context, source, film, paper);
             return renderLocked(context, engine, source, film, paper);
         } finally {
             synchronized (RENDER_GATE) {
@@ -356,8 +357,9 @@ public final class FilmRenderService {
      * the SpektraLab path.
      *
      * <p>Mirrors MainActivity.fotuDevelopFrom, with the editor's state
-     * replaced by its at-rest defaults: the stock's default medium
-     * (FotuFilm.defaultMedium: the screen for a direct-read stock, else
+     * replaced by its at-rest defaults: the caller's medium when the
+     * stock ships it (else the stock's default medium --
+     * FotuFilm.defaultMedium: the screen for a direct-read stock, else
      * crystal-archive), every adjustment at 0, FOTU_JPEG_Q, and an empty
      * slots string. The cfg skeleton must exist for that stock+medium, or
      * the failure says so instead of dying inside the native call.
@@ -374,14 +376,24 @@ public final class FilmRenderService {
      * callers, and both go through this gate.
      */
     private static Uri renderFotuLocked(Context context, File source,
-                                        String filmStock) throws IOException {
+                                        String filmStock, String paper) throws IOException {
         final String id = FotuFilm.idOf(filmStock);
-        final String medium = FotuFilm.defaultMedium(id);
         final String root;
         try {
             root = ensureFotuRoot(context);
         } catch (IOException e) {
             throw new IOException("fotufilm 资源解不开：" + e.getMessage(), e);
+        }
+        // Linkage: the paper slot carries the Fotufilm medium when the
+        // caller picked one (camera medium sheet, home medium picker);
+        // anything else (a SpektraLab paper id, a stale pick) falls back
+        // to the stock's default medium. The cfg skeleton's existence is
+        // the validation: a medium the stock does not ship has no cfg.
+        String medium = FotuFilm.defaultMedium(id);
+        if (paper != null && !paper.isEmpty() && !paper.equals(medium)
+                && new File(root + "/cfg/" + id + "/" + paper
+                        + "/config.f32").isFile()) {
+            medium = paper;
         }
         final String prefix = root + "/cfg/" + id + "/" + medium + "/";
         if (!new File(prefix, "config.f32").isFile()) {

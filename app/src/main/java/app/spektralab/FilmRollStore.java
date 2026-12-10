@@ -63,6 +63,14 @@ public final class FilmRollStore {
     public static final int ENGINE_FOTUFILM = 1;
     private static final String KEY_ENGINE = "engine";
     private static final String KEY_FILM_FOTU = "film_preset_fotu";
+    /** Linkage: the paper/base the current selection prints on, shared by
+     *  the camera and the home editor (one current selection, not one per
+     *  page). Null means "follow the film": the paper is the film's
+     *  declared paper from the catalogue. */
+    private static final String KEY_PAPER = "paper_preset";
+    /** True (default) while the paper follows the film; false once the
+     *  user picks a paper by hand on either page. */
+    private static final String KEY_PAPER_AUTO = "paper_auto";
 
     private static final String DIR = "filmrolls";
     private static final String INDEX = "rolls.json";
@@ -234,6 +242,48 @@ public final class FilmRollStore {
 
     public static void setFotuFilmPreset(Context ctx, String film) {
         prefs(ctx).edit().putString(KEY_FILM_FOTU, film).apply();
+    }
+
+    /** The hand-picked paper/base id, or null while the paper follows the
+     *  film (see {@link #isPaperAuto}). */
+    public static String getPaperPreset(Context ctx) {
+        return prefs(ctx).getString(KEY_PAPER, null);
+    }
+
+    public static void setPaperPreset(Context ctx, String paper) {
+        prefs(ctx).edit().putString(KEY_PAPER, paper).apply();
+    }
+
+    /** True while the paper follows the film's declared paper. */
+    public static boolean isPaperAuto(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_PAPER_AUTO, true);
+    }
+
+    public static void setPaperAuto(Context ctx, boolean auto) {
+        prefs(ctx).edit().putBoolean(KEY_PAPER_AUTO, auto).apply();
+    }
+
+    /** The paper the current selection actually prints on: the hand-picked
+     *  paper when the user chose one and it still fits the film, else the
+     *  film's declared paper. A slide film (no declared paper) resolves to
+     *  {@link app.spektralab.FilmPresets#PAPER_SCAN}: it is scanned, not
+     *  printed. Never null. */
+    public static String effectivePaper(Context ctx, String filmStock) {
+        final String declared = app.spektralab.FilmPresets.declaredPaper(ctx, filmStock);
+        if (!isPaperAuto(ctx)) {
+            final String picked = getPaperPreset(ctx);
+            if (picked != null && !picked.isEmpty()
+                    && app.spektralab.FilmPresets.paperExists(ctx, picked)
+                    && app.spektralab.FilmPresets.paperFitsFilm(picked,
+                            app.spektralab.FilmPresets.isMonochrome(filmStock))) {
+                return picked;
+            }
+        }
+        if (declared != null) return declared;
+        if (app.spektralab.FilmPresets.isPositive(ctx, filmStock)) {
+            return app.spektralab.FilmPresets.PAPER_SCAN;
+        }
+        return app.spektralab.FilmPresets.DEFAULT_PAPER;
     }
 
     /** The film the next shot (or the next roll) uses, for the active

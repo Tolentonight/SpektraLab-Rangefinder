@@ -534,7 +534,8 @@ public class DarkroomActivity extends Activity {
         for (int i = 0; i < roll.size; i++) {
             final FilmRollStore.ShotFrame frame =
                     i < roll.frames.size() ? roll.frames.get(i) : null;
-            final View cellView = buildCell(i, frame, cell);
+            final View cellView = buildCell(i, frame, cell,
+                    roll.filmStock, roll.printStock);
             final GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
                     GridLayout.spec(i / 6), GridLayout.spec(i % 6));
             lp.width = cell;
@@ -547,7 +548,8 @@ public class DarkroomActivity extends Activity {
         AppFonts.applyTo(frameGrid);
     }
 
-    private View buildCell(int index, FilmRollStore.ShotFrame frame, int cell) {
+    private View buildCell(int index, FilmRollStore.ShotFrame frame, int cell,
+            String film, String paper) {
         final LinearLayout cellView = new LinearLayout(this);
         cellView.setOrientation(LinearLayout.VERTICAL);
         cellView.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -560,10 +562,19 @@ public class DarkroomActivity extends Activity {
             loadThumbnail(thumb, frame.finishedUri);
             final String uri = frame.finishedUri;
             cellView.setOnClickListener(v -> {
+                // Linkage: an explicit jump back to the home editor, not
+                // the system's "open with" chooser. MainActivity loads
+                // the photo into its canvas and adopts the roll's film
+                // and paper, so the user keeps editing in this app.
+                final Intent intent = new Intent(DarkroomActivity.this,
+                        MainActivity.class);
+                intent.putExtra(MainActivity.EXTRA_OPEN_PHOTO_URI, uri);
+                intent.putExtra(MainActivity.EXTRA_OPEN_PHOTO_FILM, film);
+                intent.putExtra(MainActivity.EXTRA_OPEN_PHOTO_PAPER, paper);
+                intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 try {
-                    final Intent intent = new Intent(Intent.ACTION_VIEW);
-                    intent.setDataAndType(Uri.parse(uri), "image/jpeg");
-                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     startActivity(intent);
                 } catch (Throwable t) {
                     Toast.makeText(DarkroomActivity.this,

@@ -1,8 +1,13 @@
 package app.spektralab;
 
+import android.content.Context;
+
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The film presets the camera page can switch between (Phase 2).
@@ -85,5 +90,241 @@ public final class FilmPresets {
             }
         }
         return PRESETS.get(0);
+    }
+
+    // ------------------------------------------------------------------
+    // Paper / base catalogue (linkage): the same stock_catalog.json the
+    // home editor reads (assets/resources/stock_catalog.json, "prints"
+    // for the papers, "films" for each film's declared paper). The camera
+    // used to hard-code Portra Endura for every film; the catalogue says
+    // otherwise (Fuji -> Crystal Archive, black-and-white -> Ilford,
+    // Vision3 -> 2383, slides -> no paper at all).
+    // ------------------------------------------------------------------
+
+    /** "No paper": scan the film directly. Must match MainActivity.PAPER_SCAN. */
+    public static final String PAPER_SCAN = "__scan__";
+    /** The paper the old hard-coded path used for every film. Must match
+     *  FilmRenderService.DEFAULT_PAPER. */
+    public static final String DEFAULT_PAPER = "kodak_portra_endura";
+    /** The only black-and-white paper in the catalogue. Must match the
+     *  mono side of MainActivity.paperFitsFilm. */
+    public static final String MONO_PAPER = "ilford_multigrade_iv_rc";
+
+    /** One paper/base entry: the id the render takes, the label the sheets
+     *  show, and the one-line note. */
+    public static final class Paper {
+        public final String id;
+        public final String label;
+        public final String note;
+
+        public Paper(String id, String label, String note) {
+            this.id = id;
+            this.label = label;
+            this.note = note;
+        }
+    }
+
+    private static final Object CATALOG_LOCK = new Object();
+    private static boolean catalogLoaded = false;
+    private static List<Paper> papersCache = Collections.emptyList();
+    private static Map<String, String> declaredCache = Collections.emptyMap();
+    private static Map<String, String> typeCache = Collections.emptyMap();
+
+    /** All papers in catalogue order. Never empty: a missing asset falls
+     *  back to the nine known print stocks. */
+    public static List<Paper> papers(Context ctx) {
+        ensureCatalog(ctx);
+        return papersCache;
+    }
+
+    /** True when the id is a paper in the catalogue, or the no-paper mark. */
+    public static boolean paperExists(Context ctx, String id) {
+        if (PAPER_SCAN.equals(id)) return true;
+        if (id == null) return false;
+        for (Paper p : papers(ctx)) {
+            if (p.id.equals(id)) return true;
+        }
+        return false;
+    }
+
+    /** The sheet label for a paper id, or the id itself when unknown. */
+    public static String paperLabel(Context ctx, String id) {
+        if (PAPER_SCAN.equals(id)) return "无相纸 · 直接看胶片";
+        if (id == null) return "";
+        for (Paper p : papers(ctx)) {
+            if (p.id.equals(id)) return p.label;
+        }
+        return id;
+    }
+
+    /** The film's declared paper from the catalogue ("targetPrint"), or
+     *  null when the film declares none (a slide) or is not in the
+     *  catalogue. */
+    public static String declaredPaper(Context ctx, String filmStock) {
+        if (filmStock == null) return null;
+        ensureCatalog(ctx);
+        return declaredCache.get(filmStock);
+    }
+
+    /** True when the catalogue types the film as a slide ("positive"). */
+    public static boolean isPositive(Context ctx, String filmStock) {
+        if (filmStock == null) return false;
+        ensureCatalog(ctx);
+        if ("positive".equals(typeCache.get(filmStock))) return true;
+        switch (filmStock) {
+            case "fujifilm_provia_100f":
+            case "fujifilm_velvia_100":
+            case "kodak_ektachrome_100":
+            case "kodak_kodachrome_64":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** The four black-and-white stocks the catalogue carries. Same list
+     *  as MainActivity.isMonochromeStock. */
+    public static boolean isMonochrome(String filmStock) {
+        if (filmStock == null) return false;
+        switch (filmStock) {
+            case "kodak_tri_x_400":
+            case "ilford_hp5_plus_400":
+            case "kodak_tmax_100":
+            case "fujifilm_neopan_acros_100_ii":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** A silver paper takes a silver film and nothing else; a colour
+     *  paper takes a colour film. Same rule as MainActivity.paperFitsFilm. */
+    public static boolean paperFitsFilm(String paper, boolean filmIsMonochrome) {
+        if (PAPER_SCAN.equals(paper)) return true;
+        return filmIsMonochrome == MONO_PAPER.equals(paper);
+    }
+
+    /** One line on what a paper does. Same strings as
+     *  MainActivity.paperNote. */
+    public static String paperNote(String id) {
+        if (id == null) return null;
+        switch (id) {
+            case "kodak_portra_endura":  return "中性 · 黑位偏亮 · 人像常用";
+            case "kodak_endura_premier": return "更亮 · 深黑 · 对比高";
+            case "kodak_supra_endura":   return "中性 · 对比适中";
+            case "kodak_ultra_endura":   return "中性偏冷 · 对比适中";
+            case "kodak_ektacolor_edge": return "低饱和 · 柔和";
+            case "fujifilm_crystal_archive_typeii": return "偏青 · 富士色调";
+            case "ilford_multigrade_iv_rc": return "可变反差 · 高光留细节";
+            case "kodak_2383":  return "偏暖 · 深黑 · 电影感";
+            case "kodak_2393":  return "最深黑 · 高饱和";
+            default: return null;
+        }
+    }
+
+    /** The label a sheet shows for one catalogue entry. Same rules as
+     *  MainActivity.readStocks: name, then the type suffix, then the
+     *  cinema mark. */
+    private static String stockLabel(String name, String type, String use, String id) {
+        final StringBuilder label = new StringBuilder(name);
+        if ("positive".equals(type)) label.append(" · 反转");
+        else if (isMonochrome(id)) label.append(" · 黑白");
+        else if ("negative".equals(type)) label.append(" · 负片");
+        if ("cine".equals(use)) label.append(" · 电影");
+        return label.toString();
+    }
+
+    private static void ensureCatalog(Context ctx) {
+        synchronized (CATALOG_LOCK) {
+            if (catalogLoaded) return;
+            catalogLoaded = true;
+            final List<Paper> papers = new ArrayList<>();
+            final Map<String, String> declared = new HashMap<>();
+            final Map<String, String> types = new HashMap<>();
+            try {
+                final InputStream in = ctx.getAssets().open("resources/stock_catalog.json");
+                final byte[] buf = new byte[in.available()];
+                int off = 0, n;
+                while (off < buf.length && (n = in.read(buf, off, buf.length - off)) > 0) off += n;
+                in.close();
+                final org.json.JSONObject root = new org.json.JSONObject(
+                        new String(buf, java.nio.charset.StandardCharsets.UTF_8));
+                final org.json.JSONArray prints = root.optJSONArray("prints");
+                if (prints != null) {
+                    for (int i = 0; i < prints.length(); i++) {
+                        final org.json.JSONObject o = prints.optJSONObject(i);
+                        if (o == null) continue;
+                        final String id = o.optString("id");
+                        if (id.isEmpty()) continue;
+                        papers.add(new Paper(id,
+                                stockLabel(o.optString("name", id),
+                                        o.optString("type", ""),
+                                        o.optString("use", ""), id),
+                                paperNote(id)));
+                    }
+                }
+                final org.json.JSONArray films = root.optJSONArray("films");
+                if (films != null) {
+                    for (int i = 0; i < films.length(); i++) {
+                        final org.json.JSONObject o = films.optJSONObject(i);
+                        if (o == null) continue;
+                        final String id = o.optString("id");
+                        if (id.isEmpty()) continue;
+                        types.put(id, o.optString("type", ""));
+                        final String target = o.optString("targetPrint", "");
+                        if (!target.isEmpty()) declared.put(id, target);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // The catalogue is an extracted asset; a missing or broken
+                // one falls back to the known stocks below instead of
+                // leaving the camera with no paper to pick.
+            }
+            if (papers.isEmpty()) {
+                papers.add(new Paper("fujifilm_crystal_archive_typeii",
+                        "Fujifilm Crystal Archive Type II · 负片",
+                        paperNote("fujifilm_crystal_archive_typeii")));
+                papers.add(new Paper("ilford_multigrade_iv_rc",
+                        "Ilford Multigrade IV RC · 负片",
+                        paperNote("ilford_multigrade_iv_rc")));
+                papers.add(new Paper("kodak_ektacolor_edge",
+                        "Kodak Ektacolor Edge · 负片",
+                        paperNote("kodak_ektacolor_edge")));
+                papers.add(new Paper("kodak_endura_premier",
+                        "Kodak Professional Endura Premier · 负片",
+                        paperNote("kodak_endura_premier")));
+                papers.add(new Paper("kodak_portra_endura",
+                        "Kodak Professional Portra Endura · 负片",
+                        paperNote("kodak_portra_endura")));
+                papers.add(new Paper("kodak_supra_endura",
+                        "Kodak Professional Supra Endura · 负片",
+                        paperNote("kodak_supra_endura")));
+                papers.add(new Paper("kodak_ultra_endura",
+                        "Kodak Professional Ultra Endura · 负片",
+                        paperNote("kodak_ultra_endura")));
+                papers.add(new Paper("kodak_2383",
+                        "Kodak 2383 · 负片", paperNote("kodak_2383")));
+                papers.add(new Paper("kodak_2393",
+                        "Kodak 2393 · 负片", paperNote("kodak_2393")));
+            }
+            if (declared.isEmpty()) {
+                declared.put("fujifilm_c200", "fujifilm_crystal_archive_typeii");
+                declared.put("fujifilm_pro_400h", "fujifilm_crystal_archive_typeii");
+                declared.put("fujifilm_xtra_400", "fujifilm_crystal_archive_typeii");
+                declared.put("fujifilm_neopan_acros_100_ii", "ilford_multigrade_iv_rc");
+                declared.put("ilford_hp5_plus_400", "ilford_multigrade_iv_rc");
+                declared.put("kodak_tmax_100", "ilford_multigrade_iv_rc");
+                declared.put("kodak_tri_x_400", "ilford_multigrade_iv_rc");
+                declared.put("kodak_vision3_50d", "kodak_2383");
+                declared.put("kodak_vision3_250d", "kodak_2383");
+                declared.put("kodak_vision3_200t", "kodak_2383");
+                declared.put("kodak_vision3_500t", "kodak_2383");
+                declared.put("kodak_verita_200d", "kodak_2383");
+                declared.put("cinestill_800t", "kodak_2383");
+            }
+            papersCache = Collections.unmodifiableList(papers);
+            declaredCache = declared;
+            typeCache = types;
+        }
     }
 }
