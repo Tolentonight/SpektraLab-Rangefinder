@@ -52,6 +52,19 @@ public final class CameraSettings {
     /** Phase 4: the mechanical shutter sound (on/off + timbre). */
     private static final String KEY_SHUTTER_SOUND = "shutter_sound";
     private static final String KEY_SHUTTER_TIMBRE = "shutter_timbre";
+    /** Focus: AF (continuous/auto) or MF (manual distance). */
+    private static final String KEY_FOCUS_MODE = "focus_mode";
+    /** Manual-focus distance in diopters (0 = infinity). */
+    private static final String KEY_FOCUS_DIOPTERS = "focus_diopters";
+
+    /** Focus modes. */
+    public static final int FOCUS_AUTO = 0;
+    public static final int FOCUS_MANUAL = 1;
+
+    /** Manual-focus detents: 9 stops from nearest to infinity, spaced
+     *  evenly in diopters (1/distance), so the lens moves evenly and
+     *  the distance labels spread naturally (0.25m, 0.5m, 1m, 2m, ∞). */
+    public static final int FOCUS_DETENTS = 9;
 
     /** Shutter-sound timbres, in the settings sheet's order: 0 = 清脆
      *  (roachpowder's click), 1 = 单反 (cabled_mess's film SLR), 2 =
@@ -262,6 +275,51 @@ public final class CameraSettings {
 
     public static void setShutterTimbre(Context context, int timbre) {
         prefs(context).edit().putInt(KEY_SHUTTER_TIMBRE, timbre).apply();
+    }
+
+    /** Focus mode: AF (continuous/auto) or MF (manual distance). */
+    public static int getFocusMode(Context context) {
+        return prefs(context).getInt(KEY_FOCUS_MODE, FOCUS_AUTO);
+    }
+
+    public static void setFocusMode(Context context, int mode) {
+        prefs(context).edit().putInt(KEY_FOCUS_MODE, mode).apply();
+    }
+
+    /** Stored manual-focus distance in diopters (0 = infinity). */
+    public static float getFocusDiopters(Context context) {
+        return prefs(context).getFloat(KEY_FOCUS_DIOPTERS, 0f);
+    }
+
+    public static void setFocusDiopters(Context context, float diopters) {
+        prefs(context).edit().putFloat(KEY_FOCUS_DIOPTERS, diopters).apply();
+    }
+
+    /** Diopters for a detent index: 0 = nearest (minFocus), last =
+     *  infinity (0). Returns 0 when the lens cannot focus manually. */
+    public static float focusDioptersForIndex(int index, float minFocus) {
+        if (minFocus <= 0f) return 0f;
+        final int last = FOCUS_DETENTS - 1;
+        final int clamped = Math.max(0, Math.min(last, index));
+        return minFocus * (last - clamped) / (float) last;
+    }
+
+    /** Detent index for a diopter value (nearest stop). */
+    public static int focusIndexForDiopters(float diopters, float minFocus) {
+        if (minFocus <= 0f) return FOCUS_DETENTS - 1;
+        final float clamped = Math.max(0f, Math.min(minFocus, diopters));
+        final int last = FOCUS_DETENTS - 1;
+        return last - Math.round(clamped / minFocus * last);
+    }
+
+    /** "∞" / "0.25m" / "2.0m": the manual-focus distance label. */
+    public static String focusDistanceLabel(float diopters) {
+        if (diopters <= 0.01f) return "∞";
+        final float meters = 1f / diopters;
+        if (meters < 1f) {
+            return String.format(java.util.Locale.US, "%.2fm", meters);
+        }
+        return String.format(java.util.Locale.US, "%.1fm", meters);
     }
 
     /** Phase 3: the last finished photo's album Uri (string), or null. */

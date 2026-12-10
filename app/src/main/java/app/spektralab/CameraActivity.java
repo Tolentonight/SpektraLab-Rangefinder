@@ -47,6 +47,7 @@ import android.util.Rational;
 import android.util.Size;
 import android.util.SparseIntArray;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -184,6 +185,48 @@ public class CameraActivity extends Activity {
      *  HAL switches to the ultra-wide physical lens. Without it only
      *  the crop-region path exists, which cannot go below 1x. */
     private Range<Float> zoomRatioRange;
+    /** Tap-to-focus + manual focus: the logical camera's minimum focus
+     *  distance in diopters (LENS_INFO_MINIMUM_FOCUS_DISTANCE), -1 when
+     *  unknown. > 0 means the lens can focus manually; <= 0 (a
+     *  fixed-focus lens) means MF is unavailable. Read in readCaps. */
+    private float minFocusDistance = -1f;
+    /** The minimum focus distance per zoom ratio, aligned with
+     *  zoomRatios: the smallest LENS_INFO_MINIMUM_FOCUS_DISTANCE among
+     *  the physical lenses that can produce that ratio (a merged ratio
+     *  takes the minimum, so a fixed-focus lens in the merge disables
+     *  MF for that ratio rather than promising what it cannot do).
+     *  Null until resolveZoomLenses fills it; the logical camera's
+     *  value is the fallback. */
+    private float[] zoomMinFocus;
+    /** The tap-focus lock: the AF/AE metering rectangles of the last
+     *  successful tap, in active-array coordinates, or null when no
+     *  lock is held. While set, the still and preview requests keep
+     *  AF_MODE_AUTO on these regions instead of continuous AF, so the
+     *  shot keeps the tapped focus. Cleared by a new tap, a zoom
+     *  change, the MF switch, or the camera closing. */
+    private volatile MeteringRectangle[] tapFocusRegions;
+    /** The regions of the tap currently in flight (the repeating
+     *  request does not carry them yet, so the callback reads this
+     *  field instead of the request). */
+    private volatile MeteringRectangle[] focusTapRegions;
+    /** True while a tap-focus AF trigger is in flight (waiting for
+     *  the AF state). The generation guards the timeout: a newer tap
+     *  makes an older timeout a no-op. */
+    private volatile boolean focusTapInFlight = false;
+    private volatile int focusTapGeneration = 0;
+    /** When the in-flight trigger was fired (ms): the AF state
+     *  observed sooner than ~200 ms later is the stale state of the
+     *  previous lock, not this tap's result. */
+    private volatile long focusTriggerAtMs = 0;
+    /** The AF/MF toggle + the manual-focus row (slider + distance). */
+    private TextView focusButton;
+    private LinearLayout mfRow;
+    private MfSliderView mfSlider;
+    private TextView mfDistanceLabel;
+    /** The viewfinder tap's down point, for the tap-vs-drag test. */
+    private float tapDownX;
+    private float tapDownY;
+    private long tapDownMs;
     /** Material You: zoom ratios on the one logical rear camera (Google
      *  Camera style). mainId is the CDD primary rear camera (lowest
      *  numeric rear id); zoomRatios are the physical lenses behind it
@@ -511,6 +554,11 @@ public class CameraActivity extends Activity {
         flashView.setAlpha(0f);
         screen.addView(flashView, new FrameLayout.LayoutParams(-1, -1));
 
+        // Tap-to-focus: the screen (which fills the housing exactly)
+        // claims taps; the overlay and the preview underneath never
+        // consume touches, so every tap in the viewfinder arrives here.
+        screen.setOnTouchListener((v, e) -> onViewfinderTouch(e));
+
         finderHousing.post(() -> layoutHousing());
 
         // --- EV row: stylized EV badge + tick dial (prototype) ---
@@ -589,10 +637,58 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(-2, dp(30));
         speedLp.leftMargin = dp(8);
         zoomRow.addView(shutterSpeedButton, speedLp);
+        // AF/MF toggle: the same 30dp tonal button as the shutter-speed
+        // button, at the row's right end. Hidden when the current lens
+        // cannot focus manually (see syncFocusControls).
+        focusButton = new TextView(this);
+        focusButton.setText("AF");
+        focusButton.setTextSize(11);
+        focusButton.setTypeface(null, android.graphics.Typeface.BOLD);
+        focusButton.setGravity(Gravity.CENTER);
+        focusButton.setPadding(dp(11), 0, dp(11), 0);
+        focusButton.setTextColor(theme.onSurface);
+        final GradientDrawable focusBg = new GradientDrawable();
+        focusBg.setColor(theme.surfaceContainer);
+        focusBg.setCornerRadius(dp(10));
+        focusButton.setBackground(focusBg);
+        focusButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleFocusMode();
+        });
+        final LinearLayout.LayoutParams focusLp =
+                new LinearLayout.LayoutParams(-2, dp(30));
+        focusLp.leftMargin = dp(8);
+        zoomRow.addView(focusButton, focusLp);
         final LinearLayout.LayoutParams zoomRowLp =
                 new LinearLayout.LayoutParams(-1, dp(30));
         zoomRowLp.topMargin = dp(8);
         mainCol.addView(zoomRow, zoomRowLp);
+
+        // --- manual-focus row: tick slider + distance, only in MF ---
+        mfRow = new LinearLayout(this);
+        mfRow.setOrientation(LinearLayout.HORIZONTAL);
+        mfRow.setGravity(Gravity.CENTER_VERTICAL);
+        mfSlider = new MfSliderView(this);
+        mfSlider.setTheme(theme);
+        mfSlider.setOnValueChangeListener((i, d) -> setFocusDiopters(d));
+        mfRow.addView(mfSlider, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        mfDistanceLabel = new TextView(this);
+        mfDistanceLabel.setText(CameraSettings.focusDistanceLabel(
+                CameraSettings.getFocusDiopters(this)));
+        mfDistanceLabel.setTextSize(12);
+        mfDistanceLabel.setTypeface(null, android.graphics.Typeface.BOLD);
+        mfDistanceLabel.setTextColor(theme.onSurfaceVariant);
+        mfDistanceLabel.setFontFeatureSettings("tnum");
+        final LinearLayout.LayoutParams mfLabelLp =
+                new LinearLayout.LayoutParams(-2, -2);
+        mfLabelLp.leftMargin = dp(10);
+        mfRow.addView(mfDistanceLabel, mfLabelLp);
+        mfRow.setVisibility(View.GONE);
+        final LinearLayout.LayoutParams mfRowLp =
+                new LinearLayout.LayoutParams(-1, dp(36));
+        mfRowLp.topMargin = dp(8);
+        mainCol.addView(mfRow, mfRowLp);
 
         // --- bottom deck: preview window | shutter | film window ---
         deckView = new LinearLayout(this);
@@ -1091,6 +1187,9 @@ public class CameraActivity extends Activity {
             shutterSpeedButton.setText(shutterSpeedText());
             shutterSpeedButton.setAlpha(manualSensor ? 1f : 0.45f);
         }
+        // Focus: the AF/MF toggle + the MF slider row (hidden when the
+        // current lens cannot focus manually).
+        syncFocusControls();
         // Overlay: grid + level.
         overlayView.setGridMode(CameraSettings.getGrid(this));
         overlayView.setLevelEnabled(CameraSettings.getLevel(this));
@@ -1269,6 +1368,13 @@ public class CameraActivity extends Activity {
         final float clamped = clampZoom(ratio);
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
+        // The tap-focus lock was computed inside the old zoom crop; a
+        // new zoom makes it stale, so it is dropped (continuous AF
+        // resumes) and the box goes away.
+        tapFocusRegions = null;
+        focusTapRegions = null;
+        focusTapInFlight = false;
+        if (overlayView != null) overlayView.hideFocusBox();
         buzz(15);
         syncAllControls();
         refreshPreview();
@@ -1356,6 +1462,10 @@ public class CameraActivity extends Activity {
             speedBg.setColor(theme.surfaceContainer);
             speedBg.setCornerRadius(dp(10));
             shutterSpeedButton.setBackground(speedBg);
+        }
+        if (mfSlider != null) mfSlider.setTheme(theme);
+        if (mfDistanceLabel != null) {
+            mfDistanceLabel.setTextColor(theme.onSurfaceVariant);
         }
         if (overlayView != null) overlayView.setTheme(theme);
         if (previewWindow != null) previewWindow.setTheme(theme);
@@ -1958,6 +2068,16 @@ public class CameraActivity extends Activity {
                             zoomRatios[i] = merged.get(i);
                             zoomLabels[i] = CameraSettings.zoomLabel(merged.get(i));
                         }
+                        // Per-ratio MF support: the smallest minimum-focus
+                        // distance among the rear cameras that can produce
+                        // each ratio (see minFocusForRatio). A fixed-focus
+                        // lens in a merged ratio reports 0 and disables MF
+                        // for that ratio.
+                        zoomMinFocus = new float[merged.size()];
+                        for (int i = 0; i < merged.size(); i++) {
+                            zoomMinFocus[i] = minFocusForRatio(
+                                    manager, ids, merged.get(i), ref);
+                        }
                     }
                 }
             }
@@ -1994,6 +2114,97 @@ public class CameraActivity extends Activity {
         }
     }
 
+    /** The smallest LENS_INFO_MINIMUM_FOCUS_DISTANCE (diopters) among
+     *  the rear cameras whose 35 mm equivalent focal gives {@code ratio}
+     *  (within the same 5% merge window as the zoom list), or 0 when
+     *  none of them can focus manually. The logical camera and its
+     *  physical lenses are all scanned, so the main lens's own value
+     *  is included. Each camera is read in its own try, so one bad
+     *  characteristic cannot hide the rest. */
+    private float minFocusForRatio(CameraManager manager, String[] ids,
+            float ratio, float ref) {
+        float best = Float.MAX_VALUE;
+        boolean any = false;
+        if (manager != null && ids != null) {
+            for (String id : ids) {
+                final Float v = minFocusForCamera(manager, id, ratio, ref, true);
+                if (v != null) {
+                    if (v < best) best = v;
+                    any = true;
+                }
+            }
+        }
+        // Physical lenses of the logical camera: their ids are not in
+        // getCameraIdList on some devices, so scan them too.
+        if (android.os.Build.VERSION.SDK_INT
+                >= android.os.Build.VERSION_CODES.P && mainId != null) {
+            try {
+                final CameraCharacteristics mainChars =
+                        manager.getCameraCharacteristics(mainId);
+                final java.util.Set<String> physical =
+                        mainChars.getPhysicalCameraIds();
+                if (physical != null) {
+                    for (String pid : physical) {
+                        final Float v = minFocusForCamera(
+                                manager, pid, ratio, ref, false);
+                        if (v != null) {
+                            if (v < best) best = v;
+                            any = true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!any) return 0f;
+        return best == Float.MAX_VALUE ? 0f : best;
+    }
+
+    /** One camera's minimum focus distance when its 35 mm equivalent
+     *  focal gives {@code ratio}, or null when it cannot produce that
+     *  ratio (or cannot be read). A missing characteristic is read as
+     *  0 (fixed-focus), never as an exception. Physical lenses have no
+     *  facing of their own, so the facing check is skipped for them. */
+    private Float minFocusForCamera(CameraManager manager, String id,
+            float ratio, float ref, boolean checkFacing) {
+        if (manager == null || id == null || ref <= 0f) return null;
+        try {
+            final CameraCharacteristics c = manager.getCameraCharacteristics(id);
+            if (checkFacing) {
+                final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing == null
+                        || facing != CameraCharacteristics.LENS_FACING_BACK) {
+                    return null;
+                }
+            }
+            final float[] focals = c.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            final android.util.SizeF sensor = c.get(
+                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (focals == null || focals.length == 0 || sensor == null
+                    || sensor.getWidth() <= 0 || sensor.getHeight() <= 0) {
+                return null;
+            }
+            final float crop = 43.27f / (float) Math.hypot(
+                    sensor.getWidth(), sensor.getHeight());
+            boolean matches = false;
+            for (float f : focals) {
+                if (f <= 0f) continue;
+                final float r = f * crop / ref;
+                if (Math.abs(r - ratio) / ratio < 0.05f) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (!matches) return null;
+            final Float mf = c.get(
+                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            return mf == null ? 0f : mf.floatValue();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** Read the chosen camera's capability caps. Anything unknown stays
      *  null / false, and syncAllControls hides the control that
      *  needs it -- a phone that cannot do something never offers it. */
@@ -2005,6 +2216,7 @@ public class CameraActivity extends Activity {
         canMeterRegions = false;
         activeArray = null;
         manualSensor = false;
+        minFocusDistance = -1f;
         exposureRange = null;
         isoRange = null;
         maxZoom = 1f;
@@ -2037,6 +2249,12 @@ public class CameraActivity extends Activity {
             // on devices that do not offer it, so this is safe on all
             // API levels this app supports.
             zoomRatioRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+            // Manual focus: the lens's minimum focus distance in
+            // diopters. Null (or 0) means a fixed-focus lens -- MF is
+            // unavailable on this camera.
+            final Float minFocus = c.get(
+                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            if (minFocus != null) minFocusDistance = minFocus.floatValue();
         } catch (Throwable ignored) {
             // Caps stay null/false; the buttons hide themselves.
         }
@@ -2073,13 +2291,91 @@ public class CameraActivity extends Activity {
         return false;
     }
 
+    /** The minimum focus distance (diopters) of the lens behind the
+     *  current zoom ratio, or <= 0 when that lens cannot focus
+     *  manually. Prefers the per-ratio value; falls back to the
+     *  logical camera's value when the ratio table is unavailable. */
+    private float currentMinFocus() {
+        if (zoomMinFocus != null && zoomRatios != null) {
+            final float stored = CameraSettings.getZoomRatio(this);
+            for (int i = 0; i < zoomRatios.length
+                    && i < zoomMinFocus.length; i++) {
+                if (Math.abs(zoomRatios[i] - stored) < 0.05f) {
+                    return zoomMinFocus[i];
+                }
+            }
+        }
+        return minFocusDistance;
+    }
+
+    /** True when the lens behind the current zoom can focus manually. */
+    private boolean canManualFocus() {
+        return currentMinFocus() > 0f;
+    }
+
+    /** True when the camera reports the given AF mode. CONTROL_AF_MODE_OFF
+     *  is always available; AUTO and CONTINUOUS_PICTURE are not
+     *  guaranteed on every device. */
+    private boolean afModeAvailable(int mode) {
+        if (characteristics == null) return false;
+        final int[] modes = characteristics.get(
+                CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        return modes != null && containsInt(modes, mode);
+    }
+
+    /** The sensor area the preview is currently showing, in
+     *  active-array coordinates: the zoom crop when zoomed, the full
+     *  active array otherwise. Below 1x the HAL is on the ultra-wide
+     *  lens, whose field is wider than the main sensor -- the full
+     *  array is the honest approximation there. The tap-focus
+     *  rectangle is computed inside this rect. */
+    private Rect currentCropRect() {
+        if (activeArray == null) return null;
+        if (zoomRatioRange != null) {
+            final float z = Math.max(zoomRatioRange.getLower(),
+                    Math.min(zoomRatioRange.getUpper(), zoomFactor));
+            if (z > 1.01f) {
+                final int w = (int) (activeArray.width() / z);
+                final int h = (int) (activeArray.height() / z);
+                final int cw = Math.max(2, w & ~1);
+                final int ch = Math.max(2, h & ~1);
+                final int left = activeArray.left + (activeArray.width() - cw) / 2;
+                final int top = activeArray.top + (activeArray.height() - ch) / 2;
+                return new Rect(left, top, left + cw, top + ch);
+            }
+            return new Rect(activeArray);
+        }
+        if (zoomFactor > 1.01f) return cropRect(zoomFactor);
+        return new Rect(activeArray);
+    }
+
     /** One place that turns the stored settings into a capture request.
      *  Used by the preview repeating request and by the still capture, so
      *  what the user sees is what the still gets. */
     private void applyCaptureSettings(CaptureRequest.Builder b, boolean forStill) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-        final int af = continuousPictureAfMode();
-        if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
+        if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL
+                && currentMinFocus() > 0f) {
+            // Manual focus: AF off, the distance comes from the slider.
+            // LENS_FOCUS_DISTANCE is clamped to [0, minimumFocusDistance];
+            // the slider only ever produces values inside that range, so
+            // no HAL can reject it.
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF);
+            final float d = Math.max(0f, Math.min(currentMinFocus(),
+                    CameraSettings.getFocusDiopters(this)));
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, d);
+        } else if (tapFocusRegions != null
+                && afModeAvailable(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            // A tap-focus lock is held: stay in AF_MODE_AUTO on the
+            // tapped regions, so the still keeps the tapped focus
+            // instead of the continuous AF wandering off it.
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, tapFocusRegions);
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, tapFocusRegions);
+        } else {
+            final int af = continuousPictureAfMode();
+            if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
+        }
         if (forStill && captureStillRaw) {
             // A DNG is a full-sensor frame: no zoom control at all. A
             // zoomed RAW still is rejected by the HAL (build #51:
@@ -2135,7 +2431,10 @@ public class CameraActivity extends Activity {
                         Math.min(evRange.getUpper(), steps));
                 b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped);
             }
-            if (canMeterRegions && activeArray != null) {
+            // The tap-focus lock already set the AE regions above; the
+            // metering mode must not overwrite them.
+            if (canMeterRegions && activeArray != null
+                    && tapFocusRegions == null) {
                 final MeteringRectangle[] regions =
                         meteringRegions(CameraSettings.getMetering(this));
                 if (regions != null) b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
@@ -2178,6 +2477,303 @@ public class CameraActivity extends Activity {
                 new MeteringRectangle(new Rect(left, top, left + w, top + h), 1000)};
     }
 
+    // ------------------------------------------------------------------
+    // Tap-to-focus + manual focus.
+    // ------------------------------------------------------------------
+
+    /** The viewfinder's touch filter: returns true only for a tap (a
+     *  quick down/up within 8dp), so drags and long presses reach
+     *  nothing else either -- this page has no other viewfinder
+     *  gesture. Attached to the viewfinder screen in buildUi. */
+    private boolean onViewfinderTouch(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                tapDownX = e.getX();
+                tapDownY = e.getY();
+                tapDownMs = System.currentTimeMillis();
+                return true;
+            case MotionEvent.ACTION_UP: {
+                final float dx = e.getX() - tapDownX;
+                final float dy = e.getY() - tapDownY;
+                final long dt = System.currentTimeMillis() - tapDownMs;
+                if (Math.hypot(dx, dy) <= dp(8) && dt <= 500) {
+                    onViewfinderTap(e.getX(), e.getY());
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /** A tap on the viewfinder: focus + meter there. In MF mode the
+     *  tap first switches back to AF, then focuses. A tap before the
+     *  camera is ready is ignored, never toasted. */
+    private void onViewfinderTap(float x, float y) {
+        if (captureSession == null || cameraDevice == null
+                || previewSurface == null || activeArray == null
+                || previewSize == null || previewView == null) return;
+        if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL) {
+            setFocusMode(CameraSettings.FOCUS_AUTO);
+            Toast.makeText(getApplicationContext(), "已切回自动对焦",
+                    Toast.LENGTH_SHORT).show();
+        }
+        if (!afModeAvailable(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            Toast.makeText(getApplicationContext(), "这台设备不支持点按对焦",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final MeteringRectangle[] regions = focusRectForTap(x, y);
+        if (regions == null) return;
+        if (overlayView != null) overlayView.showFocusBox(x, y);
+        triggerTapFocus(regions);
+    }
+
+    /** The AF/AE metering rectangle for a viewfinder tap, in
+     *  active-array coordinates. The tap point is taken as a fraction
+     *  of the view (the viewfinder fills the view, no letterbox),
+     *  rotated back to sensor fractions by previewRotationDeg() -- the
+     *  same clockwise angle the preview transform uses -- then mapped
+     *  into the sensor area the preview is actually showing (the
+     *  current zoom crop), so the box lands on what the user tapped
+     *  at any zoom or rotation. The rectangle is a 10% square of the
+     *  shown area at full weight, clamped inside it. The transform
+     *  itself is not inverted: in portrait it is the identity matrix
+     *  and the base fit is internal to TextureView, so the fraction +
+     *  rotation mapping is the deterministic one. */
+    private MeteringRectangle[] focusRectForTap(float x, float y) {
+        final Rect crop = currentCropRect();
+        if (crop == null || crop.width() <= 0 || crop.height() <= 0) return null;
+        final float fx = Math.max(0f, Math.min(1f,
+                x / Math.max(1, previewView.getWidth())));
+        final float fy = Math.max(0f, Math.min(1f,
+                y / Math.max(1, previewView.getHeight())));
+        final int rot = previewRotationDeg();
+        final float sfx;
+        final float sfy;
+        if (rot == 90) {
+            sfx = fy;
+            sfy = 1f - fx;
+        } else if (rot == 180) {
+            sfx = 1f - fx;
+            sfy = 1f - fy;
+        } else if (rot == 270) {
+            sfx = 1f - fy;
+            sfy = fx;
+        } else {
+            sfx = fx;
+            sfy = fy;
+        }
+        final int side = (int) (Math.min(crop.width(), crop.height()) * 0.10f);
+        final int half = Math.max(2, side / 2);
+        int cx = crop.left + (int) (sfx * crop.width());
+        int cy = crop.top + (int) (sfy * crop.height());
+        cx = Math.max(crop.left + half, Math.min(crop.right - half, cx));
+        cy = Math.max(crop.top + half, Math.min(crop.bottom - half, cy));
+        final Rect r = new Rect(cx - half, cy - half, cx + half, cy + half);
+        return new MeteringRectangle[]{
+                new MeteringRectangle(r, 1000)};
+    }
+
+    /** Fire a one-shot AF trigger on the tapped regions (the
+     *  Camera2Basic lockFocus sequence): AF_MODE_AUTO + the regions
+     *  on the preview builder, AF_TRIGGER_START, one capture. The
+     *  repeating request's callback watches the AF state and finishes
+     *  the lock. A newer tap cancels the older one via the
+     *  generation. */
+    private void triggerTapFocus(MeteringRectangle[] regions) {
+        final CameraCaptureSession session = captureSession;
+        final CameraDevice device = cameraDevice;
+        if (session == null || device == null || previewSurface == null) return;
+        final int generation = ++focusTapGeneration;
+        focusTapInFlight = true;
+        focusTapRegions = regions;
+        focusTriggerAtMs = System.currentTimeMillis();
+        try {
+            final CaptureRequest.Builder b = device.createCaptureRequest(
+                    CameraDevice.TEMPLATE_PREVIEW);
+            b.addTarget(previewSurface);
+            applyCaptureSettings(b, false);
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, regions);
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, regions);
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_START);
+            session.capture(b.build(), null, cameraHandler);
+        } catch (Throwable ignored) {
+            focusTapInFlight = false;
+            focusTapRegions = null;
+            if (overlayView != null) overlayView.hideFocusBox();
+            return;
+        }
+        // No AF result within 2.5 s (a HAL that never reports a lock):
+        // give up the trigger, show the miss, and go back to
+        // continuous AF.
+        if (cameraHandler != null) {
+            cameraHandler.postDelayed(() -> {
+                if (focusTapInFlight && focusTapGeneration == generation) {
+                    finishTapFocus(false);
+                }
+            }, 2500);
+        }
+    }
+
+    /** The repeating-request callback: watches the AF state while a
+     *  tap-focus trigger is in flight. Attached in startPreview and
+     *  refreshPreview (replacing the previous null callback). Cheap by
+     *  design: it returns at once unless a tap-focus is waiting.
+     *  Runs on the camera handler thread; the finish path only touches
+     *  the overlay through its thread-safe methods. */
+    private final CameraCaptureSession.CaptureCallback previewCaptureCallback =
+            new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession session,
+                                               CaptureRequest request,
+                                               TotalCaptureResult result) {
+                    if (!focusTapInFlight) return;
+                    // The trigger needs a frame or two to take effect; a
+                    // lock observed sooner is the stale state of the
+                    // previous lock, not this tap's result.
+                    if (System.currentTimeMillis() - focusTriggerAtMs < 200) return;
+                    final Integer state = result.get(
+                            CaptureResult.CONTROL_AF_STATE);
+                    if (state == null) return;
+                    if (state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                            || state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                        finishTapFocus(state
+                                == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED);
+                    }
+                }
+            };
+
+    /** Finish a tap-focus: keep the tapped regions as the lock when it
+     *  locked (the still and preview keep AF_MODE_AUTO on them), drop
+     *  them when it missed. Cancels the trigger so the next tap can
+     *  fire one, and shows the result in the focus box. */
+    private void finishTapFocus(boolean locked) {
+        if (!focusTapInFlight) return;
+        focusTapInFlight = false;
+        tapFocusRegions = locked ? focusTapRegions : null;
+        focusTapRegions = null;
+        cancelAfTrigger();
+        if (overlayView != null) overlayView.setFocusLocked(locked);
+    }
+
+    /** Cancel a fired AF trigger (a trigger left in START blocks the
+     *  next one), then re-issue the preview repeating request. Runs on
+     *  the camera handler thread when one exists. */
+    private void cancelAfTrigger() {
+        final Runnable cancel = () -> {
+            try {
+                final CameraCaptureSession session = captureSession;
+                if (session == null || cameraDevice == null
+                        || previewSurface == null) return;
+                final CaptureRequest.Builder b = cameraDevice.createCaptureRequest(
+                        CameraDevice.TEMPLATE_PREVIEW);
+                b.addTarget(previewSurface);
+                applyCaptureSettings(b, false);
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                        CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
+                session.capture(b.build(), null, cameraHandler);
+            } catch (Throwable ignored) {
+            }
+            refreshPreview();
+        };
+        if (cameraHandler != null) cameraHandler.post(cancel);
+        else cancel.run();
+    }
+
+    /** Switch AF/MF. Entering MF needs a lens that can focus manually;
+     *  otherwise the switch is refused with a toast and AF stays.
+     *  Leaving MF clears any tap-focus lock (the lock is an AF
+     *  concept). */
+    private void setFocusMode(int mode) {
+        if (mode == CameraSettings.FOCUS_MANUAL && !canManualFocus()) {
+            Toast.makeText(getApplicationContext(), "这个镜头不支持手动对焦",
+                    Toast.LENGTH_SHORT).show();
+            syncAllControls();
+            return;
+        }
+        CameraSettings.setFocusMode(this, mode);
+        if (mode == CameraSettings.FOCUS_MANUAL) {
+            tapFocusRegions = null;
+            focusTapRegions = null;
+            focusTapInFlight = false;
+            if (overlayView != null) overlayView.hideFocusBox();
+        }
+        buzz(15);
+        syncAllControls();
+        refreshPreview();
+    }
+
+    private void toggleFocusMode() {
+        final boolean mf = CameraSettings.getFocusMode(this)
+                == CameraSettings.FOCUS_MANUAL;
+        setFocusMode(mf ? CameraSettings.FOCUS_AUTO : CameraSettings.FOCUS_MANUAL);
+    }
+
+    /** The manual-focus distance from the slider, clamped to the
+     *  current lens's range and applied to the preview at once. */
+    private void setFocusDiopters(float diopters) {
+        final float max = currentMinFocus();
+        if (max <= 0f) return;
+        final float clamped = Math.max(0f, Math.min(max, diopters));
+        CameraSettings.setFocusDiopters(this, clamped);
+        if (mfDistanceLabel != null) {
+            mfDistanceLabel.setText(
+                    CameraSettings.focusDistanceLabel(clamped));
+        }
+        refreshPreview();
+    }
+
+    /** The AF/MF toggle + MF slider row, from the stored mode and the
+     *  current lens's MF support. Called from syncAllControls, so
+     *  every zoom/lens change re-evaluates it. */
+    private void syncFocusControls() {
+        if (focusButton == null || mfRow == null || mfSlider == null) return;
+        final boolean mfSupported = canManualFocus();
+        final boolean mf = CameraSettings.getFocusMode(this)
+                == CameraSettings.FOCUS_MANUAL;
+        // A lens change can strand MF on a fixed-focus lens: fall back
+        // to AF (with a toast) instead of offering a dead slider. The
+        // pref is written directly, not through setFocusMode, so this
+        // does not recurse into syncAllControls.
+        if (mf && !mfSupported) {
+            CameraSettings.setFocusMode(this, CameraSettings.FOCUS_AUTO);
+            tapFocusRegions = null;
+            Toast.makeText(getApplicationContext(),
+                    "这个镜头不支持手动对焦，已切回自动对焦",
+                    Toast.LENGTH_SHORT).show();
+            refreshPreview();
+        }
+        final boolean isMf = CameraSettings.getFocusMode(this)
+                == CameraSettings.FOCUS_MANUAL;
+        focusButton.setVisibility(mfSupported ? View.VISIBLE : View.GONE);
+        focusButton.setText(isMf ? "MF" : "AF");
+        final GradientDrawable bg = new GradientDrawable();
+        if (isMf) {
+            bg.setColor(theme.primaryContainer);
+            focusButton.setTextColor(theme.onPrimaryContainer);
+        } else {
+            bg.setColor(theme.surfaceContainer);
+            focusButton.setTextColor(theme.onSurface);
+        }
+        bg.setCornerRadius(dp(10));
+        focusButton.setBackground(bg);
+        mfRow.setVisibility(isMf ? View.VISIBLE : View.GONE);
+        if (isMf) {
+            final float max = currentMinFocus();
+            mfSlider.setMinFocus(max);
+            mfSlider.setDiopters(CameraSettings.getFocusDiopters(this));
+            if (mfDistanceLabel != null) {
+                mfDistanceLabel.setText(CameraSettings.focusDistanceLabel(
+                        CameraSettings.getFocusDiopters(this)));
+            }
+        }
+    }
+
     /** Re-issue the preview repeating request with the current settings
      *  (after a control changes). A no-op until the session exists, and a
      *  failed re-issue leaves the old repeating request running -- the
@@ -2187,7 +2783,8 @@ public class CameraActivity extends Activity {
         if (captureSession == null || previewSurface == null || cameraDevice == null) return;
         try {
             captureSession.setRepeatingRequest(
-                    buildPreviewRequest(previewSurface), null, cameraHandler);
+                    buildPreviewRequest(previewSurface), previewCaptureCallback,
+                    cameraHandler);
         } catch (Throwable ignored) {
         }
     }
@@ -2721,7 +3318,8 @@ public class CameraActivity extends Activity {
     private void startPreview(Surface previewSurface) {
         try {
             captureSession.setRepeatingRequest(
-                    buildPreviewRequest(previewSurface), null, cameraHandler);
+                    buildPreviewRequest(previewSurface), previewCaptureCallback,
+                    cameraHandler);
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机预览启动失败：" + e.getMessage());
         }
@@ -2755,6 +3353,13 @@ public class CameraActivity extends Activity {
 
     private void closeCamera() {
         cameraOpening = false;
+        // A tap-focus lock belongs to this session; the box goes away
+        // with it. hideFocusBox is thread-safe (postInvalidate), so
+        // this is fine from the camera thread's disconnect/error path.
+        tapFocusRegions = null;
+        focusTapRegions = null;
+        focusTapInFlight = false;
+        if (overlayView != null) overlayView.hideFocusBox();
         if (captureSession != null) {
             try {
                 captureSession.close();

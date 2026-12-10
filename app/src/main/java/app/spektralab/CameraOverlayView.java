@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.View;
 
@@ -58,6 +59,25 @@ public class CameraOverlayView extends View {
     private int vignetteW;
     private int vignetteH;
 
+    /** Tap-to-focus box: 0 idle, 1 showing (shrinking in), 2 locked,
+     *  3 failed. The box is corner brackets only -- a full square
+     *  would read as a heavy outline, against the tactile style's
+     *  restrained lines. */
+    private static final int FOCUS_IDLE = 0;
+    private static final int FOCUS_SHOWING = 1;
+    private static final int FOCUS_LOCKED = 2;
+    private static final int FOCUS_FAILED = 3;
+    private int focusState = FOCUS_IDLE;
+    private float focusX;
+    private float focusY;
+    private long focusStartMs;
+    /** 0 = not fading; otherwise the time the fade started. */
+    private long focusFadeStartMs;
+    private final Runnable focusFadeRunnable = () -> {
+        focusFadeStartMs = SystemClock.uptimeMillis();
+        postInvalidate();
+    };
+
     public CameraOverlayView(Context context) {
         super(context);
         init();
@@ -103,6 +123,38 @@ public class CameraOverlayView extends View {
 
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
+    }
+
+    /** Show the tap-focus box at (x, y) in this view's coordinates:
+     *  white corner brackets, shrinking in from 1.25x. Any previous
+     *  box is replaced. Thread-safe: the AF callback runs off the UI
+     *  thread, so this uses postInvalidate. */
+    public void showFocusBox(float x, float y) {
+        removeCallbacks(focusFadeRunnable);
+        focusX = x;
+        focusY = y;
+        focusState = FOCUS_SHOWING;
+        focusStartMs = SystemClock.uptimeMillis();
+        focusFadeStartMs = 0;
+        postInvalidate();
+    }
+
+    /** The AF result: accent when locked, soft red when it missed.
+     *  The box fades out ~1.6 s later. A no-op when no box is showing. */
+    public void setFocusLocked(boolean locked) {
+        if (focusState == FOCUS_IDLE) return;
+        focusState = locked ? FOCUS_LOCKED : FOCUS_FAILED;
+        removeCallbacks(focusFadeRunnable);
+        postDelayed(focusFadeRunnable, 1600);
+        postInvalidate();
+    }
+
+    /** Hide the box at once (zoom change, MF switch, camera close). */
+    public void hideFocusBox() {
+        removeCallbacks(focusFadeRunnable);
+        focusState = FOCUS_IDLE;
+        focusFadeStartMs = 0;
+        postInvalidate();
     }
 
     /** Rangefinder edge shadow: clear in the middle, darkening
@@ -204,6 +256,71 @@ public class CameraOverlayView extends View {
                     by + bh / 2f + dp(10) * 0.35f, paint);
             AppFonts.applyToPaint(getContext(), paint, android.graphics.Typeface.NORMAL);
             paint.setTextAlign(Paint.Align.LEFT);
+        }
+
+        // --- tap-to-focus box: corner brackets, shrinking in ---
+        if (focusState != FOCUS_IDLE) {
+            final long now = SystemClock.uptimeMillis();
+            // Scale: 1.25 -> 1.0 over the first 180 ms.
+            final float t = Math.min(1f, (now - focusStartMs) / 180f);
+            final float scale = 1.25f - 0.25f * t;
+            // Alpha: 1 until the fade starts, then 1 -> 0 over 300 ms.
+            float alpha = 1f;
+            boolean fading = false;
+            if (focusFadeStartMs > 0) {
+                final float ft = (now - focusFadeStartMs) / 300f;
+                if (ft >= 1f) {
+                    focusState = FOCUS_IDLE;
+                    focusFadeStartMs = 0;
+                } else {
+                    alpha = 1f - ft;
+                    fading = true;
+                }
+            }
+            if (focusState != FOCUS_IDLE) {
+                final int color = focusState == FOCUS_LOCKED
+                        ? (theme != null ? theme.accent : 0xFF4CAF50)
+                        : focusState == FOCUS_FAILED
+                                ? 0xFFE57373
+                                : 0xFFFFFFFF;
+                final float half = dp(32) * scale;
+                // Clamp the centre so the brackets never draw
+                // half off-screen at the viewfinder's edges.
+                final float cx = Math.max(half, Math.min(w - half, focusX));
+                final float cy = Math.max(half, Math.min(h - half, focusY));
+                final float arm = dp(16);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setColor(color);
+                paint.setAlpha((int) (alpha * 255));
+                // Top-left.
+                canvas.drawLine(cx - half, cy - half + arm, cx - half,
+                        cy - half, paint);
+                canvas.drawLine(cx - half, cy - half, cx - half + arm,
+                        cy - half, paint);
+                // Top-right.
+                canvas.drawLine(cx + half - arm, cy - half, cx + half,
+                        cy - half, paint);
+                canvas.drawLine(cx + half, cy - half, cx + half,
+                        cy - half + arm, paint);
+                // Bottom-right.
+                canvas.drawLine(cx + half, cy + half - arm, cx + half,
+                        cy + half, paint);
+                canvas.drawLine(cx + half, cy + half, cx + half - arm,
+                        cy + half, paint);
+                // Bottom-left.
+                canvas.drawLine(cx - half + arm, cy + half, cx - half,
+                        cy + half, paint);
+                canvas.drawLine(cx - half, cy + half, cx - half,
+                        cy + half - arm, paint);
+                paint.setAlpha(255);
+            }
+            // Keep animating while the box is still shrinking in or
+            // fading out; once settled it paints once and stops.
+            if (focusState != FOCUS_IDLE && (t < 1f || fading)) {
+                postInvalidateOnAnimation();
+            }
         }
     }
 }
