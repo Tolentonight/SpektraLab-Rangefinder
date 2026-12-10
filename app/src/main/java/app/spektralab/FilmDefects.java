@@ -7,6 +7,9 @@ import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.media.ExifInterface;
@@ -31,15 +34,33 @@ import java.util.Random;
  * the same original). A normal-mode shot has no roll, so its seed is
  * generated at render time ("solo-<millis>").
  *
- * <p>Restraint is the point: leak alpha tops out near 27%, scratches
- * are 1-2 px at alpha 28-60, dust is 1-3 px at alpha 30-70. Nothing
- * here is allowed to hide the subject -- but the caps are set where
- * the effects are actually visible on a phone screen (the first
- * calibration sat below the visible threshold and the feature
- * looked dead). Head frames (index 0-1, loading
- * the roll) and tail frames (last 1-2, winding it back) leak more
- * often and harder, as a real roll does; middle frames mostly get a
- * faint edge leak, if anything.
+ * <p>Restraint is the point: scratches are 1-2 px at alpha 28-60,
+ *  dust is 1-3 px at alpha 30-70, and the leak covers at most about
+ *  half the frame, never the whole photo. Nothing here is allowed to
+ *  hide the subject.
+ *
+ * <p>Light leak, the real thing. Light gets in through a bad door seal
+ *  or hinge gap, so a leak is <b>edge-anchored and partial</b>: a band
+ *  along one edge or a wedge out of one corner, strongest at the edge
+ *  and fading to nothing by mid-frame, with a near-white hot core that
+ *  reddens outward -- orange, then red, then a magenta fringe -- because
+ *  blue is absorbed first travelling through the film base. The same gap
+ *  gives the same position on frame after frame of one roll, so the
+ *  geometry (edge/corner, colour family) is fixed per roll and only the
+ *  strength varies per frame; head frames (index 0-1, loading the roll)
+ *  and tail frames (last 1-2, winding it back) leak harder, as a real
+ *  roll does.
+ *
+ * <p>Implementation follows the research in
+ *  {@code docs/PHASE5-DEFECTS.md}: no open-source Java/Canvas leak
+ *  library exists (G'MIC's is C++ and texture-based, GPUImage's is
+ *  OpenGL), so this is our own procedural leak. Colour stops follow the
+ *  MIT-licensed shaders.com LightLeak component (hot {@code #fff3c4} →
+ *  mid {@code #ff7a2f} → fringe magenta {@code #a63d8f}), used as a
+ *  design reference, and the leak is composited with
+ *  {@link PorterDuff.Mode#SCREEN} -- light added, never darkened -- on
+ *  the software bitmap canvas. A uniform orange wash over the whole
+ *  frame is the tell-tale fake; this never does that.
  *
  * <p>Memory (AGENT_RULES §2.2/§2.3): the overlay runs after the
  * session is closed and the engine pool is trimmed, so the defect
@@ -57,19 +78,18 @@ public final class FilmDefects {
     /** JPEG quality for the re-encode, matching FilmRenderService. */
     private static final int JPEG_QUALITY = 95;
 
-    /** Leak palette: warm red / amber / magenta, as real light fog. */
-    private static final int[] LEAK_COLORS = {
-            0xFFFFB347, 0xFFFF6B4A, 0xFFFF4DD2, 0xFFE63B3B,
-    };
+    /** Leak colour stops, from the MIT-licensed shaders.com LightLeak
+     *  component (design reference): near-white hot core at the edge,
+     *  orange mid, magenta or deep-red fringe as it reddens outward. */
+    private static final int LEAK_HOT = 0xFFFFF3C4;
+    private static final int LEAK_ORANGE = 0xFFFF7A2F;
+    private static final int LEAK_MAGENTA = 0xFFA63D8F;
+    private static final int LEAK_DEEP_RED = 0xFFE63B3B;
 
-    /** Leak alpha cap (0-255): even a full-strength head-frame leak
-     *  never exceeds ~27% opacity. Calibrated 2026-12-10: the first
-     *  cap (46, ~18%) was below the visible threshold on a phone
-     *  screen -- the feature looked dead. Still restrained, now
-     *  actually visible. */
-    private static final int LEAK_ALPHA_MAX = 70;
-    /** Edge-band alpha cap, lower than the main bloom. */
-    private static final int LEAK_BAND_ALPHA_MAX = 48;
+    /** Leak alpha range (0-255) for the SCREEN paint: 60 (subtle) to
+     *  180 (strong). Research starting point, tuned by eye. */
+    private static final int LEAK_ALPHA_MIN = 60;
+    private static final int LEAK_ALPHA_MAX = 180;
     /** Scratch alpha range: 28-60 (11-24% opacity). Was 10-26 -- a 1px
      *  line at 4% opacity is invisible on a real photo. */
     private static final int SCRATCH_ALPHA_MIN = 28;
@@ -151,7 +171,8 @@ public final class FilmDefects {
                 Log.w(TAG, "defect overlay: orientation failed, shipping clean");
                 return false;
             }
-            drawDefects(bitmap, settings, seedLong(seed), frameIndex, frameCount);
+            drawDefects(bitmap, settings, seedLong(seed), seed,
+                    frameIndex, frameCount);
             reencoded = new File(jpeg.getParentFile(),
                     "defects-" + System.currentTimeMillis() + ".jpg");
             try (FileOutputStream out = new FileOutputStream(reencoded)) {
@@ -176,6 +197,15 @@ public final class FilmDefects {
             bitmap = null;
             if (reencoded != null) reencoded.delete();
         }
+    }
+
+    /** The roll part of a frame seed ("rollId_frameIndex" -> "rollId").
+     *  The leak's geometry is fixed per roll, so it is derived from
+     *  this; a seed with no underscore (solo shots) is its own roll. */
+    private static String rollKey(String seed) {
+        if (seed == null) return "";
+        final int cut = seed.lastIndexOf('_');
+        return cut < 0 ? seed : seed.substring(0, cut);
     }
 
     /** Mix a seed string into a 64-bit Random seed. String.hashCode is
@@ -257,94 +287,197 @@ public final class FilmDefects {
     /** Draw all enabled defects on a mutable bitmap, deterministically
      *  from one Random. Draw order is fixed (leak, scratches, dust),
      *  so the same seed, settings and dimensions always produce the
-     *  same layout. */
+     *  same layout. The leak also takes the seed string: its geometry
+     *  is fixed per roll (see drawLightLeak). */
     static void drawDefects(Bitmap bitmap, Settings settings, long seed,
-                            int frameIndex, int frameCount) {
+                            String seedText, int frameIndex, int frameCount) {
         final int w = bitmap.getWidth();
         final int h = bitmap.getHeight();
         if (w <= 0 || h <= 0) return;
         final Random rng = new Random(seed);
         final Canvas canvas = new Canvas(bitmap);
-        if (settings.lightLeak) drawLightLeak(canvas, rng, w, h,
+        if (settings.lightLeak) drawLightLeak(canvas, rng, seedText, w, h,
                 settings.intensity, frameIndex, frameCount);
         if (settings.scratches) drawScratches(canvas, rng, w, h,
                 settings.intensity);
         if (settings.dust) drawDust(canvas, rng, w, h, settings.intensity);
     }
 
-    /** Head frames (index 0-1, loading the roll) and tail frames (last
-     *  1-2, winding it back) leak more often and harder; middle frames
-     *  mostly get a faint edge leak, if anything. */
-    private static void drawLightLeak(Canvas canvas, Random rng, int w, int h,
-                                      float intensity, int frameIndex,
-                                      int frameCount) {
+    /** Light leak, done the way a real one behaves.
+     *
+     * <p>Geometry is fixed per roll -- the same gap gives the same
+     * position on frame after frame, so the seed's roll part picks one
+     * of two shapes (an edge band or a corner wedge), one of four
+     * edges/corners, and one of two colour families (orange-red or
+     * magenta). Only the strength varies per frame, from the frame
+     * seed. Head frames (index 0-1, loading the roll) and tail frames
+     * (last 1-2, winding it back) leak harder, as a real roll does.
+     *
+     * <p>The leak itself is a gradient from the edge: near-white hot
+     * core, orange, then a magenta or deep-red fringe, fading to
+     * transparent by mid-frame, composited with SCREEN so it only adds
+     * light. It covers about half the frame at most; the far side is
+     * untouched. A hot core (ADD) and one thin bright streak keep the
+     * edge irregular instead of a clean synthetic gradient. A uniform
+     * orange wash over the whole frame is the tell-tale fake; this
+     * never does that. */
+    private static void drawLightLeak(Canvas canvas, Random rng, String seed,
+                                      int w, int h, float intensity,
+                                      int frameIndex, int frameCount) {
         final boolean head = frameIndex >= 0 && frameIndex <= 1;
         final boolean tail = frameCount > 0 && frameIndex >= frameCount - 2;
-        final boolean edge = head || tail;
-        // Chances raised 2026-12-10 (was 0.70 / 0.15): a user testing
-        // the feature mostly draws middle frames, and 15% meant "looks
-        // dead". Randomness stays, but a switched-on leak now shows up.
-        final float chance = edge ? 0.85f : 0.30f;
+        final boolean edgeFrame = head || tail;
+        final float chance = edgeFrame ? 0.90f : 0.50f;
         if (rng.nextFloat() > chance) return;
-        final float strength = edge
-                ? (0.45f + 0.55f * rng.nextFloat()) * intensity
-                : (0.25f + 0.45f * rng.nextFloat()) * intensity;
+        final float strength = edgeFrame
+                ? (0.55f + 0.45f * rng.nextFloat()) * intensity
+                : (0.35f + 0.45f * rng.nextFloat()) * intensity;
         if (strength <= 0f) return;
-        final int layers = 2 + rng.nextInt(2);
-        final int longEdge = Math.max(w, h);
-        // One edge is the leak's source; every layer blooms from it.
-        final int side = rng.nextInt(4); // 0 left, 1 top, 2 right, 3 bottom
-        for (int i = 0; i < layers; i++) {
-            final int color = LEAK_COLORS[rng.nextInt(LEAK_COLORS.length)];
-            final float cx;
-            final float cy;
+
+        // Fixed per roll: shape, side/corner, colour family.
+        final long rollHash = seedLong(rollKey(seed));
+        final boolean wedge = (rollHash & 1L) == 1L;
+        final int side = (int) ((rollHash >>> 1) & 3L);
+        final boolean magenta = ((rollHash >>> 3) & 1L) == 1L;
+        final int fringe = magenta ? LEAK_MAGENTA : LEAK_DEEP_RED;
+
+        final int alpha = Math.round(LEAK_ALPHA_MIN
+                + (LEAK_ALPHA_MAX - LEAK_ALPHA_MIN) * strength);
+        final Paint screen = new Paint(Paint.ANTI_ALIAS_FLAG);
+        screen.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+        screen.setAlpha(alpha);
+        final int shortSide = Math.min(w, h);
+        final int longSide = Math.max(w, h);
+        final int[] colors = {LEAK_HOT, LEAK_ORANGE, fringe, 0x00000000};
+        final float[] stops = {0f, 0.28f, 0.62f, 1f};
+
+        if (!wedge) {
+            // Edge band (side 0 top, 1 bottom, 2 left, 3 right): a
+            // gradient from the chosen edge, hot at the edge, reddening
+            // outward, gone by mid-frame.
+            final float depth = (0.40f + 0.20f * rng.nextFloat()) * shortSide;
             switch (side) {
-                case 0: cx = -0.10f * w + rng.nextFloat() * 0.20f * w; cy = rng.nextFloat() * h; break;
-                case 1: cx = rng.nextFloat() * w; cy = -0.10f * h + rng.nextFloat() * 0.20f * h; break;
-                case 2: cx = 1.10f * w - rng.nextFloat() * 0.20f * w; cy = rng.nextFloat() * h; break;
-                default: cx = rng.nextFloat() * w; cy = 1.10f * h - rng.nextFloat() * 0.20f * h; break;
+                case 0: // top
+                    screen.setShader(new LinearGradient(0, 0, 0, depth,
+                            colors, stops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(0, 0, w, depth, screen);
+                    break;
+                case 1: // bottom
+                    screen.setShader(new LinearGradient(0, h, 0, h - depth,
+                            colors, stops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(0, h - depth, w, h, screen);
+                    break;
+                case 2: // left
+                    screen.setShader(new LinearGradient(0, 0, depth, 0,
+                            colors, stops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(0, 0, depth, h, screen);
+                    break;
+                default: // right
+                    screen.setShader(new LinearGradient(w, 0, w - depth, 0,
+                            colors, stops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(w - depth, 0, w, h, screen);
+                    break;
             }
-            final float radius = (0.5f + 0.6f * rng.nextFloat()) * longEdge;
-            final int alpha = Math.max(1,
-                    Math.round(strength * LEAK_ALPHA_MAX * (0.6f + 0.4f * rng.nextFloat())));
-            final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            paint.setShader(new RadialGradient(cx, cy, radius,
-                    new int[]{(alpha << 24) | (color & 0x00FFFFFF), 0x00000000},
-                    new float[]{0f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, w, h, paint);
+            // Hot core: a bright spot on the same edge, ADD for the burn.
+            final Paint add = new Paint(Paint.ANTI_ALIAS_FLAG);
+            add.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+            add.setAlpha(Math.min(255, alpha + 30));
+            final float coreR = 0.28f * longSide * (0.8f + 0.4f * rng.nextFloat());
+            final float hx;
+            final float hy;
+            switch (side) {
+                case 0: hx = w * (0.25f + 0.5f * rng.nextFloat()); hy = 0f; break;
+                case 1: hx = w * (0.25f + 0.5f * rng.nextFloat()); hy = h; break;
+                case 2: hx = 0f; hy = h * (0.25f + 0.5f * rng.nextFloat()); break;
+                default: hx = w; hy = h * (0.25f + 0.5f * rng.nextFloat()); break;
+            }
+            add.setShader(new RadialGradient(hx, hy, coreR,
+                    new int[]{LEAK_HOT, LEAK_ORANGE, 0x00000000},
+                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+            canvas.drawCircle(hx, hy, coreR, add);
+            // One thin bright streak running in from the same edge.
+            final Paint streak = new Paint(Paint.ANTI_ALIAS_FLAG);
+            streak.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SCREEN));
+            streak.setAlpha(Math.min(255, alpha + 30));
+            final float sw = (0.02f + 0.02f * rng.nextFloat()) * longSide;
+            final float sLen = depth * (0.6f + 0.3f * rng.nextFloat());
+            final float sPos = 0.2f + 0.6f * rng.nextFloat();
+            final int[] streakColors = {LEAK_HOT, LEAK_ORANGE, 0x00000000};
+            final float[] streakStops = {0f, 0.5f, 1f};
+            switch (side) {
+                case 0: {
+                    final float x = sPos * w;
+                    streak.setShader(new LinearGradient(x, 0, x, sLen,
+                            streakColors, streakStops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(x, 0, x + sw, sLen, streak);
+                    break;
+                }
+                case 1: {
+                    final float x = sPos * w;
+                    streak.setShader(new LinearGradient(x, h, x, h - sLen,
+                            streakColors, streakStops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(x, h - sLen, x + sw, h, streak);
+                    break;
+                }
+                case 2: {
+                    final float y = sPos * h;
+                    streak.setShader(new LinearGradient(0, y, sLen, y,
+                            streakColors, streakStops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(0, y, sLen, y + sw, streak);
+                    break;
+                }
+                default: {
+                    final float y = sPos * h;
+                    streak.setShader(new LinearGradient(w, y, w - sLen, y,
+                            streakColors, streakStops, Shader.TileMode.CLAMP));
+                    canvas.drawRect(w - sLen, y, w, y + sw, streak);
+                    break;
+                }
+            }
+            return;
         }
-        // A thin fog band hugging the same edge, for the "edge leak" read.
-        final int bandAlpha = Math.max(1, Math.round(strength * LEAK_BAND_ALPHA_MAX));
-        final int bandColor = LEAK_COLORS[rng.nextInt(LEAK_COLORS.length)];
-        final Paint band = new Paint(Paint.ANTI_ALIAS_FLAG);
-        final float bandDepth = 0.12f * Math.min(w, h);
-        switch (side) {
-            case 0:
-                band.setShader(new LinearGradient(0, 0, bandDepth, 0,
-                        (bandAlpha << 24) | (bandColor & 0x00FFFFFF), 0x00000000,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRect(0, 0, bandDepth, h, band);
-                break;
-            case 1:
-                band.setShader(new LinearGradient(0, 0, 0, bandDepth,
-                        (bandAlpha << 24) | (bandColor & 0x00FFFFFF), 0x00000000,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRect(0, 0, w, bandDepth, band);
-                break;
-            case 2:
-                band.setShader(new LinearGradient(w, 0, w - bandDepth, 0,
-                        (bandAlpha << 24) | (bandColor & 0x00FFFFFF), 0x00000000,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRect(w - bandDepth, 0, w, h, band);
-                break;
-            default:
-                band.setShader(new LinearGradient(0, h, 0, h - bandDepth,
-                        (bandAlpha << 24) | (bandColor & 0x00FFFFFF), 0x00000000,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRect(0, h - bandDepth, w, h, band);
-                break;
-        }
+
+        // Corner wedge (side 0 top-left, 1 top-right, 2 bottom-left,
+        // 3 bottom-right): a fan out of the corner, clipped to a
+        // triangle, with a diagonal gradient from the corner.
+        final float cx = (side == 1 || side == 3) ? w : 0f;
+        final float cy = (side >= 2) ? h : 0f;
+        final float ex = (0.45f + 0.20f * rng.nextFloat()) * w;
+        final float ey = (0.45f + 0.20f * rng.nextFloat()) * h;
+        final float px1 = (side == 1 || side == 3) ? w - ex : ex;
+        final float py1 = cy;
+        final float px2 = cx;
+        final float py2 = (side >= 2) ? h - ey : ey;
+        final float fx = (px1 + px2) / 2f;
+        final float fy = (py1 + py2) / 2f;
+        final Path wedgePath = new Path();
+        wedgePath.moveTo(cx, cy);
+        wedgePath.lineTo(px1, py1);
+        wedgePath.lineTo(px2, py2);
+        wedgePath.close();
+        canvas.save();
+        canvas.clipPath(wedgePath);
+        screen.setShader(new LinearGradient(cx, cy, fx, fy,
+                colors, stops, Shader.TileMode.CLAMP));
+        // The rect must cover the whole triangle, not just the corner
+        // to the far midpoint: the far edge's endpoints stick out past
+        // the midpoint on both axes.
+        final float minX = Math.min(cx, Math.min(px1, px2)) - 1;
+        final float minY = Math.min(cy, Math.min(py1, py2)) - 1;
+        final float maxX = Math.max(cx, Math.max(px1, px2)) + 1;
+        final float maxY = Math.max(cy, Math.max(py1, py2)) + 1;
+        canvas.drawRect(minX, minY, maxX, maxY, screen);
+        canvas.restore();
+        final Paint core = new Paint(Paint.ANTI_ALIAS_FLAG);
+        core.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+        core.setAlpha(Math.min(255, alpha + 30));
+        final float coreR = 0.30f * longSide * (0.8f + 0.4f * rng.nextFloat());
+        core.setShader(new RadialGradient(cx, cy, coreR,
+                new int[]{LEAK_HOT, LEAK_ORANGE, 0x00000000},
+                new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+        canvas.drawCircle(cx, cy, coreR, core);
     }
+
 
     /** Film-transport scratches: thin, straight, vertical, faint.
      *  Count and alpha scale with intensity; width never exceeds 2 px. */
