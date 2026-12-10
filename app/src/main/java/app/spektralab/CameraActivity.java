@@ -171,6 +171,8 @@ public class CameraActivity extends Activity {
     private M3SwitchView realisticSwitch;
     private M3SwitchView fastCaptureSwitch;
     private M3SwitchView soundSwitch;
+    /** Phase 4 (weather-develop): the auto scene film pick switch. */
+    private M3SwitchView sceneAutoSwitch;
     private M3SegmentedView meteringSegmented;
     private LinearLayout wbChipRow;
     private LinearLayout shutterChipRow;
@@ -183,6 +185,14 @@ public class CameraActivity extends Activity {
     private volatile File captureTarget;
     private String selectedFilm;
     private String selectedPaper;
+    /** Phase 4 (weather-develop): true once the user hand-picks a film,
+     *  paper or medium in this camera session, so the auto scene pick
+     *  never overwrites a manual choice. Set by the UI taps, not by the
+     *  recommendation apply itself (see sceneApplying). */
+    private boolean sceneManualOverride = false;
+    /** True while applySceneRecommendation is driving selectFilm /
+     *  selectPaper, so those calls do not set sceneManualOverride. */
+    private boolean sceneApplying = false;
 
     /** Detail pass: device capability caps, read once per open (see
      *  readCaps). Every control checks its cap before acting, so a
@@ -368,6 +378,27 @@ public class CameraActivity extends Activity {
                 : FotuFilm.PREFIX + fotuStocks.get(0).id;
         selectedFilm = FilmRollStore.getActiveFilmPreset(this, fotuFallback);
         selectedPaper = paperForFilm(selectedFilm);
+        // Phase 4 (weather-develop): the shooting roll, so a scene pick
+        // on open moves the roll's film too (selectFilm only writes the
+        // roll when currentRoll is loaded; refreshRollUi loads it later,
+        // in onResume, which would be too late for the auto-apply below).
+        if (realisticMode) {
+            try {
+                currentRoll = FilmRollStore.getActiveRoll(this);
+            } catch (Throwable ignored) {
+                currentRoll = null;
+            }
+        }
+        // Phase 4 (weather-develop): refresh the cached weather in the
+        // background (never on the UI thread, never blocking the camera),
+        // and apply the scene recommendation once when the auto switch is
+        // on. A hand pick later in this session overrides it (see
+        // sceneManualOverride); the camera never asks for location.
+        WeatherSnapshot.fetchAsync(this, snapshot -> {
+        });
+        if (CameraSettings.isSceneAuto(this)) {
+            applySceneRecommendation(WeatherSnapshot.cachedOrFallback(this), false);
+        }
         // Detail pass: resolve the three lenses and read the chosen
         // camera's caps before anything opens, so the control buttons are
         // correct from the first frame.
@@ -1087,12 +1118,53 @@ public class CameraActivity extends Activity {
         return FilmBoxArt.fromPreset(FilmPresets.byFilm(stock));
     }
 
+    /** Phase 4 (weather-develop): apply the scene recommendation for a
+     *  snapshot. SpektraLab only -- the recommender's films are camera
+     *  presets, and a Fotufilm roll must never be silently switched to
+     *  another engine. The paper follows the film (paper-auto on), so
+     *  selectFilm already resolves the recommendation's declared paper;
+     *  no separate selectPaper call is needed (it would also toast).
+     *  Runs with sceneApplying set, so this does not count as a manual
+     *  override; a later hand tap still does. */
+    private void applySceneRecommendation(WeatherSnapshot.Snapshot snapshot,
+                                          boolean announce) {
+        if (FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM) {
+            if (announce) {
+                Toast.makeText(getApplicationContext(),
+                        "场景推荐只支持 SpektraLab 胶片。",
+                        Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        final SceneRecommender.Recommendation rec =
+                SceneRecommender.recommend(this, snapshot);
+        if (rec == null) return;
+        sceneApplying = true;
+        try {
+            FilmRollStore.setPaperAuto(this, true);
+            selectFilm(rec.film, false);
+        } finally {
+            sceneApplying = false;
+        }
+        if (announce) {
+            Toast.makeText(getApplicationContext(),
+                    "已应用推荐：" + FilmPresets.byFilm(rec.film).displayName
+                            + " — " + rec.reason,
+                    Toast.LENGTH_SHORT).show();
+        }
+        refreshRollUi();
+    }
+
     /** Apply a film choice: the next shot (or the next roll) starts on it,
      *  the shooting roll's film follows until developing, and the choice
      *  is persisted per engine. Called by the chip swipe, the film sheet,
      *  and the engine switch. */
     private void selectFilm(String stock, boolean announce) {
         if (stock == null) return;
+        // Phase 4: a hand pick overrides the scene recommendation for
+        // this session. Recommendation applies run with sceneApplying
+        // set, so they do not trip this flag.
+        if (!sceneApplying) sceneManualOverride = true;
         try {
             if (FotuFilm.isFotu(stock)) {
                 selectedFilm = stock;
@@ -1163,6 +1235,9 @@ public class CameraActivity extends Activity {
      *  paper, like a film change. */
     private void selectPaper(String paper, boolean auto) {
         if (FotuFilm.isFotu(selectedFilm)) return;
+        // Phase 4: a hand pick overrides the scene recommendation (see
+        // selectFilm); a recommendation apply runs with sceneApplying set.
+        if (!sceneApplying) sceneManualOverride = true;
         FilmRollStore.setPaperAuto(this, auto);
         if (!auto && paper != null) FilmRollStore.setPaperPreset(this, paper);
         selectedPaper = FilmRollStore.effectivePaper(this, selectedFilm);
@@ -1194,6 +1269,9 @@ public class CameraActivity extends Activity {
      *  writes, so both pages agree. */
     private void selectMedium(String medium) {
         if (medium == null || !FotuFilm.isFotu(selectedFilm)) return;
+        // Phase 4: a hand pick overrides the scene recommendation (see
+        // selectFilm).
+        if (!sceneApplying) sceneManualOverride = true;
         FilmRollStore.setPaperAuto(this, false);
         FilmRollStore.setPaperPreset(this, medium);
         selectedPaper = medium;
@@ -1403,6 +1481,54 @@ public class CameraActivity extends Activity {
             row.addView(change);
             row.setOnClickListener(v -> showPaperSheet());
         }
+        return row;
+    }
+
+    /** Phase 4 (weather-develop): the scene row at the top of the film
+     *  sheet -- the current scene, the recommendation and its reason,
+     *  with an "应用推荐" pill. SpektraLab only; the caller hides it
+     *  for Fotufilm. The snapshot read is prefs-only, so rebuilding the
+     *  sheet (every film tap) costs no network. */
+    private LinearLayout buildSceneRow() {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(10));
+        row.setBackground(bg);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        final TextView caption = new TextView(this);
+        caption.setText("场景推荐");
+        caption.setTextSize(10);
+        caption.setTextColor(theme.onSurfaceVariant);
+        col.addView(caption);
+        final TextView value = new TextView(this);
+        value.setText(SceneRecommender.displayText(this,
+                WeatherSnapshot.cachedOrFallback(this)));
+        value.setTextSize(13);
+        value.setTextColor(theme.onSurface);
+        col.addView(value);
+        row.addView(col);
+        final TextView apply = tonalPill("应用推荐");
+        apply.setOnClickListener(v -> {
+            final int keepY = filmSheetScroll == null ? 0
+                    : filmSheetScroll.getScrollY();
+            applySceneRecommendation(
+                    WeatherSnapshot.cachedOrFallback(this), true);
+            if (filmSheet != null) {
+                buildFilmSheetContent();
+                if (filmSheetScroll != null) {
+                    filmSheetScroll.post(() ->
+                            filmSheetScroll.scrollTo(0, keepY));
+                }
+            }
+        });
+        row.addView(apply);
         return row;
     }
 
@@ -1878,6 +2004,16 @@ public class CameraActivity extends Activity {
         fastCaptureSwitch.setOnCheckedChangeListener(this::setFastCapture);
         content.addView(settingRow("极速抓拍",
                 "跳过快门动画，抓拍更快。", fastCaptureSwitch));
+        // Phase 4 (weather-develop): the auto scene pick. Off by default;
+        // when on, opening the camera applies the weather/time
+        // recommendation once. A hand pick in that session wins.
+        sceneAutoSwitch = new M3SwitchView(this);
+        sceneAutoSwitch.setTheme(theme);
+        sceneAutoSwitch.setOnCheckedChangeListener(on ->
+                CameraSettings.setSceneAuto(this, on));
+        content.addView(settingRow("自动场景选片",
+                "打开相机时按当时天气与时段推荐胶片（手动换片后不再自动改）",
+                sceneAutoSwitch));
 
         // Skins: Haze / Forest / Leica (the prototype's three). Picking
         // one re-themes the camera page at once (applyTheme closes this
@@ -2024,6 +2160,10 @@ public class CameraActivity extends Activity {
         if (fastCaptureSwitch != null) {
             fastCaptureSwitch.setChecked(
                     CameraSettings.getFastCapture(this), false);
+        }
+        if (sceneAutoSwitch != null) {
+            sceneAutoSwitch.setChecked(
+                    CameraSettings.isSceneAuto(this), false);
         }
         if (soundSwitch != null) {
             soundSwitch.setChecked(
@@ -2182,6 +2322,17 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, -2);
         paperLp.bottomMargin = dp(12);
         content.addView(paperRow, paperLp);
+
+        // Phase 4 (weather-develop): the scene row sits above the grid,
+        // next to the paper row. SpektraLab only -- Fotufilm has no
+        // scene recommendation.
+        if (FilmRollStore.getEngine(this) != FilmRollStore.ENGINE_FOTUFILM) {
+            final LinearLayout sceneRow = buildSceneRow();
+            final LinearLayout.LayoutParams sceneLp =
+                    new LinearLayout.LayoutParams(-1, -2);
+            sceneLp.bottomMargin = dp(12);
+            content.addView(sceneRow, sceneLp);
+        }
 
         filmInfos = filmInfosForEngine();
         final GridLayout grid = new GridLayout(this);

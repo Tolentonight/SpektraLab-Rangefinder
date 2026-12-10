@@ -325,6 +325,23 @@ public final class FilmRenderService {
      */
     public static Uri render(Context context, String sourcePath,
                              String filmStock, String printStock) throws IOException {
+        return render(context, sourcePath, filmStock, printStock,
+                DevelopTemp.Profile.neutral());
+    }
+
+    /**
+     * Renders one captured original at a temperature profile (Phase 4,
+     * weather-develop): the SpektraLab path applies the profile's grain
+     * factor, the Fotufilm path its contrast offset. The 3-argument
+     * render above uses the neutral profile (20 C, grain x1.00), so the
+     * camera's immediate render behaves exactly as before.
+     *
+     * @param profile the develop run's temperature profile, never null
+     */
+    public static Uri render(Context context, String sourcePath,
+                             String filmStock, String printStock,
+                             DevelopTemp.Profile profile) throws IOException {
+        if (profile == null) throw new IllegalArgumentException("profile is null");
         if (context == null) throw new IllegalArgumentException("context is null");
         if (sourcePath == null || sourcePath.isEmpty()) {
             throw new IllegalArgumentException("sourcePath is empty");
@@ -343,8 +360,8 @@ public final class FilmRenderService {
             rendering = true;
         }
         try {
-            if (fotu) return renderFotuLocked(context, source, film, paper);
-            return renderLocked(context, engine, source, film, paper);
+            if (fotu) return renderFotuLocked(context, source, film, paper, profile);
+            return renderLocked(context, engine, source, film, paper, profile);
         } finally {
             synchronized (RENDER_GATE) {
                 rendering = false;
@@ -376,7 +393,8 @@ public final class FilmRenderService {
      * callers, and both go through this gate.
      */
     private static Uri renderFotuLocked(Context context, File source,
-                                        String filmStock, String paper) throws IOException {
+                                        String filmStock, String paper,
+                                        DevelopTemp.Profile profile) throws IOException {
         final String id = FotuFilm.idOf(filmStock);
         final String root;
         try {
@@ -402,11 +420,17 @@ public final class FilmRenderService {
         }
         final File out = new File(context.getCacheDir(),
                 "fotu-" + System.currentTimeMillis() + ".jpg");
+        // Phase 4 (weather-develop): the temperature's contrast offset,
+        // kept tiny and on the editor's own at-rest-zero adjustments
+        // (gradeGain +c, gradeLift -c/2, highlights +c, shadows -c).
+        // Fotufilm has no grain parameter in process(), so the grain
+        // factor is not applied here -- see DevelopTemp's note.
+        final float contrast = profile.contrastOffset;
         final int rc = FotuFilm.process(root, prefix, source.getAbsolutePath(),
                 out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
                 FotuFilm.SCREEN.equals(medium),
-                0f, 0f, 0f, 0f, 0f, FOTU_JPEG_Q,
-                0f, 0f, 0f, 0f, 0f,
+                0f, contrast, -contrast, 0f, 0f, FOTU_JPEG_Q,
+                0f, 0f, 0f, -contrast / 2f, contrast,
                 0f, 0f, fotuTableCache(context), null, 0f, "");
         if (rc != 0) {
             out.delete();
@@ -450,7 +474,8 @@ public final class FilmRenderService {
     }
 
     private static Uri renderLocked(Context context, SpektraLabEngine engine,
-                                    File source, String film, String paper) throws IOException {
+                                    File source, String film, String paper,
+                                    DevelopTemp.Profile profile) throws IOException {
         final String lowerName = source.getName().toLowerCase(Locale.US);
         final boolean raw = lowerName.endsWith(".dng");
         final boolean jpeg = lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg");
@@ -458,7 +483,7 @@ public final class FilmRenderService {
             throw new IOException("不支持的原图格式：" + source.getName()
                     + "（Phase 1 只接受 DNG 或 JPEG）");
         }
-        final String params = buildParams(film, paper);
+        final String params = buildParams(film, paper, profile.grainFactor);
         final File tmp = new File(context.getCacheDir(),
                 "phase1-" + System.currentTimeMillis() + ".jpg");
         SpektraLabEngine.Session session = null;
@@ -510,16 +535,21 @@ public final class FilmRenderService {
      * The open paramsJson, built exactly as MainActivity.loadRawImage builds
      * it: the film key is omitted when there is no film (the engine keeps its
      * own default), and Locale.US so a comma-decimal locale cannot corrupt
-     * the JSON (SL-261121-130E).
+     * the JSON (SL-261121-130E). Phase 4 adds grain_amount: the develop
+     * run's temperature grain factor on the engine's own 0-2 scale (its
+     * rest default is 1.0); the value is clamped here, never trusted from
+     * the caller.
      */
-    private static String buildParams(String film, String paper) {
+    private static String buildParams(String film, String paper, float grainFactor) {
         final String filmField = (film == null || film.isEmpty()) ? ""
                 : String.format(Locale.US, "\"film_stock\":\"%s\",", film);
+        final float grain = Math.max(0f, Math.min(2f, grainFactor));
         return String.format(Locale.US,
                 "{%s\"print_stock\":\"%s\",\"input_color_space\":\"ProPhoto RGB\","
                         + "\"input_cctf_decoding\":false,\"output_color_space\":\"sRGB\","
-                        + "\"print_exposure\":%.2f,\"preview_long_edge\":%d}",
-                filmField, paper, PRINT_EXPOSURE, PREVIEW_LONG_EDGE);
+                        + "\"print_exposure\":%.2f,\"grain_amount\":%.3f,"
+                        + "\"preview_long_edge\":%d}",
+                filmField, paper, PRINT_EXPOSURE, grain, PREVIEW_LONG_EDGE);
     }
 
     /**

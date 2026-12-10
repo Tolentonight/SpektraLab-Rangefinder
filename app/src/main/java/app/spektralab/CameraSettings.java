@@ -57,9 +57,12 @@ public final class CameraSettings {
     /** Manual-focus distance in diopters (0 = infinity). */
     private static final String KEY_FOCUS_DIOPTERS = "focus_diopters";
 
-    /** Focus modes. */
+    /** Focus mode: AF (continuous/auto) or MF (manual distance). */
     public static final int FOCUS_AUTO = 0;
     public static final int FOCUS_MANUAL = 1;
+    /** Phase 4 (weather-develop): auto scene film pick. Off by default:
+     *  a recommendation must never move the film without being asked. */
+    private static final String KEY_SCENE_AUTO = "scene_auto";
 
     /** Manual-focus detents: 9 stops from nearest to infinity, spaced
      *  evenly in diopters (1/distance), so the lens moves evenly and
@@ -237,6 +240,16 @@ public final class CameraSettings {
 
     public static void setLevel(Context context, boolean level) {
         prefs(context).edit().putBoolean(KEY_LEVEL, level).apply();
+    }
+
+    /** Phase 4 (weather-develop): apply the scene recommendation once
+     *  when the camera page opens. Off by default. */
+    public static boolean isSceneAuto(Context context) {
+        return prefs(context).getBoolean(KEY_SCENE_AUTO, false);
+    }
+
+    public static void setSceneAuto(Context context, boolean auto) {
+        prefs(context).edit().putBoolean(KEY_SCENE_AUTO, auto).apply();
     }
 
     /** Phase 3: fast capture -- skip the shutter press animation and the

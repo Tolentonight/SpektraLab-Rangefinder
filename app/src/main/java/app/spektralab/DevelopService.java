@@ -39,6 +39,14 @@ import java.util.Locale;
  * the roll DEVELOPING with the scanned frames recorded, so the next run
  * skips the countdown and resumes the scan.
  *
+ * <p>Phase 4 (weather-develop): the countdown length is the temperature
+ * profile's scaled total (DevelopTemp: hotter developer, shorter wait),
+ * read once when the run starts, and the scan renders with that run's
+ * temperature profile (grain for SpektraLab, grade offsets for Fotufilm).
+ * The service can also be cancelled: {@link #cancel} stops the worker
+ * between frames, and the darkroom resets the roll to READY_TO_DEVELOP,
+ * so a cancelled roll starts a fresh countdown on the next run.
+ *
  * <p>The service never creates the render engine: the UI (MainActivity's
  * startup warm-up, the same path openCamera uses) binds it first, and the
  * service fails loudly if it is unbound.
@@ -47,6 +55,12 @@ public class DevelopService extends Service {
 
     public static final String ACTION_DEVELOP = "app.spektralab.action.DEVELOP";
     public static final String EXTRA_ROLL_ID = "roll_id";
+    /** Phase 4 (weather-develop): stop a running develop. The worker
+     *  checks the flag once a second in the countdown and between frames
+     *  in the scan, then exits on its own; the caller (darkroom) resets
+     *  the roll state, because only it knows whether this was a cancel
+     *  (back to READY_TO_DEVELOP) or a failure (stay DEVELOPING). */
+    public static final String ACTION_CANCEL = "app.spektralab.action.CANCEL_DEVELOP";
 
     private static final String CHANNEL_ID = "film-develop";
     private static final int NOTIFICATION_ID = 1001;
@@ -78,6 +92,16 @@ public class DevelopService extends Service {
         }
     }
 
+    /** Phase 4 (weather-develop): ask a running develop to stop. Safe to
+     *  call when nothing is running: the service then stops itself at
+     *  once and nothing else happens. */
+    public static void cancel(Context ctx, String rollId) {
+        final Intent i = new Intent(ctx, DevelopService.class);
+        i.setAction(ACTION_CANCEL);
+        i.putExtra(EXTRA_ROLL_ID, rollId);
+        ctx.startService(i);
+    }
+
     /**
      * Rescale the running countdown when the user flips real/10x mid-develop.
      * Does nothing when no countdown is running (the preference is the source
@@ -86,7 +110,9 @@ public class DevelopService extends Service {
      */
     public static void requestSpeed(Context ctx, boolean fast) {
         if (!"developing".equals(phase)) return;
-        final long total = fast ? DEVELOP_FAST_MS : DEVELOP_REAL_MS;
+        // Phase 4: the rescaled total keeps the temperature scale, so a
+        // hot developer stays fast when the user flips real/10x mid-run.
+        final long total = DevelopTemp.scaledTotalMs(ctx, fast);
         if (developTotalMs <= 0 || developRemainingMs <= 0) return;
         developRemainingMs = developRemainingMs * total / developTotalMs;
         developTotalMs = total;
@@ -111,7 +137,22 @@ public class DevelopService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || !ACTION_DEVELOP.equals(intent.getAction())) {
+        if (intent == null) return START_NOT_STICKY;
+        if (ACTION_CANCEL.equals(intent.getAction())) {
+            // Phase 4: stop a running develop. The worker exits at its
+            // next check and the roll reset is the caller's job (see
+            // cancel()); when no worker is running there is nothing to
+            // stop, so the service stops itself.
+            final String cancelRoll = intent.getStringExtra(EXTRA_ROLL_ID);
+            if (worker != null && worker.isAlive()
+                    && cancelRoll != null && cancelRoll.equals(currentRollId)) {
+                stopRequested = true;
+            } else {
+                stopSelf();
+            }
+            return START_NOT_STICKY;
+        }
+        if (!ACTION_DEVELOP.equals(intent.getAction())) {
             return START_NOT_STICKY;
         }
         final String rollId = intent.getStringExtra(EXTRA_ROLL_ID);
@@ -179,7 +220,11 @@ public class DevelopService extends Service {
             if (!roll.developDone) {
                 phase = "developing";
                 final boolean fast = FilmRollStore.isDevelopFast(this);
-                final long total = fast ? DEVELOP_FAST_MS : DEVELOP_REAL_MS;
+                // Phase 4: the countdown is the temperature-scaled total,
+                // read once for this run (a slider move mid-run retimes
+                // nothing; the next run reads the new profile). A resume
+                // after a kill keeps the persisted total below.
+                final long total = DevelopTemp.scaledTotalMs(this, fast);
                 final long now = System.currentTimeMillis();
                 if (roll.developEndsAt > now && roll.developTotalMs > 0) {
                     // Resume a countdown that was interrupted by a kill.
@@ -201,6 +246,11 @@ public class DevelopService extends Service {
                     developRemainingMs -= 1000;
                 }
                 if (stopRequested) {
+                    // Phase 4: cancelled mid-countdown. The darkroom
+                    // resets the roll to READY_TO_DEVELOP; clear the
+                    // stale phase so the page does not keep showing a
+                    // countdown that will never finish.
+                    phase = "";
                     stopSelf();
                     return;
                 }
@@ -209,10 +259,14 @@ public class DevelopService extends Service {
             }
 
             // ---- serial scan: one frame, open, render, export, close, release ----
+            // Phase 4: the temperature profile for this whole run, read
+            // once so every frame develops at the same temperature.
+            final DevelopTemp.Profile tempProfile = DevelopTemp.currentProfile(this);
             phase = "scanning";
             final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
             for (FilmRollStore.ShotFrame frame : frames) {
                 if (stopRequested) {
+                    phase = "";
                     stopSelf();
                     return;
                 }
@@ -224,7 +278,7 @@ public class DevelopService extends Service {
                 final Uri out;
                 try {
                     out = FilmRenderService.render(this, frame.originalPath,
-                            roll.filmStock, roll.printStock);
+                            roll.filmStock, roll.printStock, tempProfile);
                 } catch (Throwable t) {
                     fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
                             + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");
@@ -236,6 +290,7 @@ public class DevelopService extends Service {
                 // its finally block; nothing full-size is held between frames.
             }
             if (stopRequested) {
+                phase = "";
                 stopSelf();
                 return;
             }

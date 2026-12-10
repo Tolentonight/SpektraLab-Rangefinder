@@ -11,6 +11,16 @@
          hands back only the files the current install wrote. -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Phase 4 (weather-develop): coarse location, for the Open-Meteo
+         weather reading only (darkroom temperature + scene film pick).
+         Runtime-asked only from the darkroom's "刷新天气" button; refused
+         or unavailable, the darkroom falls back to the 20 C room-temp
+         baseline and the camera never asks. No fine location, no
+         background location, no live tracking -- only the last-known
+         network fix, rounded to 2 decimals before it leaves the phone. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-feature android:name="android.hardware.location.network"
+        android:required="false"/>
     <!-- Phase 1: the camera page captures the original (DNG preferred, JPEG
          fallback). Asked when the camera page opens; refused, the page says so
          and goes back. The feature is not required: the app still installs on

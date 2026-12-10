@@ -1,6 +1,8 @@
 package app.spektralab;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
@@ -17,6 +19,7 @@ import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -43,6 +46,12 @@ import app.spektralab.engine.FotuFilm;
  * or scan running in the background service is reflected live. The frame
  * grid is rebuilt only when its signature changes, so polling never resets
  * the scroll position.
+ *
+ * <p>Phase 4 (weather-develop): the page also owns the darkroom
+ * temperature panel (weather line, three-mode switch, heater slider)
+ * and the non-destructive re-develop flow: cancel a running develop,
+ * send a finished roll back to "待冲洗" for a re-wash, or confirm it.
+ * The originals are never deleted by this page.
  */
 public class DarkroomActivity extends Activity {
 
@@ -66,6 +75,24 @@ public class DarkroomActivity extends Activity {
     private TextView developButton;
     private M3SegmentedView speedSwitch;
     private GridLayout frameGrid;
+
+    /** Phase 4 (weather-develop): the temperature panel -- weather line,
+     *  resolved panel line, mode switch, heater slider row -- and the
+     *  cancel / re-develop / confirm buttons. The heater slider is
+     *  only shown in heater mode; the 500 ms poll must not move it
+     *  while the user's finger is on it (see heaterTracking). */
+    private static final int REQUEST_LOCATION = 1001;
+    private TextView weatherLine;
+    private TextView tempPanelLine;
+    private M3SegmentedView modeSegmented;
+    private LinearLayout heaterRow;
+    private SeekBar heaterSeek;
+    private TextView heaterLabel;
+    private TextView cancelButton;
+    private TextView redevelopButton;
+    private TextView confirmButton;
+    private boolean heaterTracking = false;
+    private int lastHeaterStep = -1;
 
     private String lastGridSignature = "";
     /** The Fotufilm catalog, read once per page (the 500 ms poll must not
@@ -93,6 +120,50 @@ public class DarkroomActivity extends Activity {
         }
         fotuStocks = FotuFilm.readCatalog(this);
         buildUi();
+        // Phase 4 (weather-develop): refresh the cached weather in the
+        // background. A fresh cache answers at once; any failure falls
+        // back silently to the 20 C baseline -- the page never waits.
+        WeatherSnapshot.fetchAsync(this, snapshot -> {
+            if (!isFinishing() && !isDestroyed()) refresh();
+        });
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Phase 4 (weather-develop): leaving mid-countdown aborts the
+        // develop and rolls the roll back to "待冲洗" (the countdown has
+        // produced nothing yet, so nothing is lost). Leaving mid-scan
+        // does not abort: frames are already rendering, and the service
+        // finishes them in the background.
+        FilmRollStore.FilmRoll active = null;
+        try {
+            active = FilmRollStore.getActiveRoll(this);
+        } catch (IOException ignored) {
+        }
+        if (active != null
+                && FilmRollStore.STATUS_DEVELOPING.equals(active.status)
+                && "developing".equals(DevelopService.phase)) {
+            cancelDevelop();
+            finish();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        // Phase 4: the location answer for "刷新天气". Granted, fetch
+        // again at once; refused, stay on the 20 C fallback and say so.
+        if (requestCode != REQUEST_LOCATION) return;
+        if (grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            refreshWeather(false);
+        } else {
+            Toast.makeText(this, "未给定位权限，仍按默认室温 20°C 冲洗。",
+                    Toast.LENGTH_SHORT).show();
+            refresh();
+        }
     }
 
     @Override
@@ -241,6 +312,128 @@ public class DarkroomActivity extends Activity {
         statusCard.addView(progressTrack, trackLp);
         content.addView(statusCard, new LinearLayout.LayoutParams(-1, -2));
 
+        // Phase 4 (weather-develop): the temperature panel. Weather line
+        // with a refresh pill, the resolved panel line (air temp, mode,
+        // developer temp, develop time, grain factor), the three-mode
+        // switch, and the heater slider row (heater mode only).
+        final LinearLayout tempCard = new LinearLayout(this);
+        tempCard.setOrientation(LinearLayout.VERTICAL);
+        tempCard.setBackground(cardBg(theme.surfaceContainer, dp(16)));
+        tempCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        final LinearLayout weatherRow = new LinearLayout(this);
+        weatherRow.setOrientation(LinearLayout.HORIZONTAL);
+        weatherRow.setGravity(Gravity.CENTER_VERTICAL);
+        weatherLine = new TextView(this);
+        weatherLine.setTextSize(14);
+        weatherLine.setTextColor(theme.onSurfaceVariant);
+        weatherLine.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        weatherRow.addView(weatherLine);
+        final TextView weatherRefresh = tonalPill("刷新天气");
+        weatherRefresh.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            refreshWeather(true);
+        });
+        weatherRow.addView(weatherRefresh);
+        tempCard.addView(weatherRow,
+                new LinearLayout.LayoutParams(-1, -2));
+        tempPanelLine = new TextView(this);
+        tempPanelLine.setTextSize(14);
+        tempPanelLine.setTypeface(Typeface.DEFAULT_BOLD);
+        tempPanelLine.setTextColor(theme.onSurface);
+        tempPanelLine.setPadding(0, dp(8), 0, 0);
+        tempCard.addView(tempPanelLine,
+                new LinearLayout.LayoutParams(-1, -2));
+        modeSegmented = new M3SegmentedView(this);
+        modeSegmented.setTheme(theme);
+        modeSegmented.setLabels(new String[]{"跟随天气", "恒温 20°C", "水浴加热"});
+        modeSegmented.setOnSelectedListener(i -> {
+            DevelopTemp.setMode(this, i);
+            refresh();
+        });
+        final LinearLayout.LayoutParams modeLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        modeLp.topMargin = dp(12);
+        tempCard.addView(modeSegmented, modeLp);
+        heaterRow = new LinearLayout(this);
+        heaterRow.setOrientation(LinearLayout.VERTICAL);
+        heaterLabel = new TextView(this);
+        heaterLabel.setTextSize(14);
+        heaterLabel.setTextColor(theme.onSurface);
+        heaterLabel.setPadding(0, dp(10), 0, 0);
+        heaterRow.addView(heaterLabel,
+                new LinearLayout.LayoutParams(-1, -2));
+        heaterSeek = new SeekBar(this);
+        heaterSeek.setMax(Math.round((DevelopTemp.HEATER_MAX_C
+                - DevelopTemp.HEATER_MIN_C) / DevelopTemp.HEATER_STEP_C));
+        heaterSeek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(SeekBar seekBar, int progress,
+                                                  boolean fromUser) {
+                        if (!fromUser) return;
+                        // Dragging the slider switches to heater mode at
+                        // once: a winter roll can be pushed hot by the
+                        // drag itself, without touching the mode switch.
+                        final float temp = DevelopTemp.HEATER_MIN_C
+                                + progress * DevelopTemp.HEATER_STEP_C;
+                        DevelopTemp.setHeaterTempC(DarkroomActivity.this, temp);
+                        DevelopTemp.setMode(DarkroomActivity.this,
+                                DevelopTemp.MODE_HEATER);
+                        heaterLabel.setText(heaterLabelText(temp));
+                        tempPanelLine.setText(DevelopTemp.panelLine(
+                                DarkroomActivity.this,
+                                FilmRollStore.isDevelopFast(
+                                        DarkroomActivity.this)));
+                        if (modeSegmented != null) {
+                            modeSegmented.setSelected(DevelopTemp.MODE_HEATER);
+                        }
+                        if (progress != lastHeaterStep) {
+                            lastHeaterStep = progress;
+                            seekBar.performHapticFeedback(
+                                    android.view.HapticFeedbackConstants.CLOCK_TICK);
+                        }
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(SeekBar seekBar) {
+                        heaterTracking = true;
+                    }
+
+                    @Override
+                    public void onStopTrackingTouch(SeekBar seekBar) {
+                        heaterTracking = false;
+                        refresh();
+                    }
+                });
+        heaterRow.addView(heaterSeek,
+                new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout heaterEnds = new LinearLayout(this);
+        heaterEnds.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView heaterMin = new TextView(this);
+        heaterMin.setText("18°C");
+        heaterMin.setTextSize(11);
+        heaterMin.setTextColor(theme.onSurfaceVariant);
+        heaterEnds.addView(heaterMin);
+        final TextView heaterSpacer = new TextView(this);
+        heaterSpacer.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        heaterEnds.addView(heaterSpacer);
+        final TextView heaterMax = new TextView(this);
+        heaterMax.setText("32°C · 每格 0.5°C");
+        heaterMax.setTextSize(11);
+        heaterMax.setTextColor(theme.onSurfaceVariant);
+        heaterEnds.addView(heaterMax);
+        heaterRow.addView(heaterEnds,
+                new LinearLayout.LayoutParams(-1, -2));
+        tempCard.addView(heaterRow,
+                new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams tempLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        tempLp.topMargin = dp(12);
+        content.addView(tempCard, tempLp);
+
         developButton = actionButton("开始冲洗扫描",
                 theme.primary, theme.onPrimary);
         developButton.setOnClickListener(v -> {
@@ -261,6 +454,43 @@ public class DarkroomActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, dp(40));
         speedLp.setMargins(0, dp(12), 0, 0);
         content.addView(speedSwitch, speedLp);
+
+        // Phase 4 (weather-develop): cancel (while developing), and
+        // re-develop / confirm (once DEVELOPED and not yet confirmed).
+        // Visibility is refresh()'s job; the buttons start hidden.
+        cancelButton = actionButton("取消冲洗",
+                theme.surfaceContainerHighest, theme.onSurface);
+        cancelButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            cancelDevelop();
+        });
+        final LinearLayout.LayoutParams cancelLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        cancelLp.setMargins(0, dp(12), 0, 0);
+        content.addView(cancelButton, cancelLp);
+        redevelopButton = actionButton("重新冲洗",
+                theme.surfaceContainerHighest, theme.onSurface);
+        redevelopButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            redevelop();
+        });
+        final LinearLayout.LayoutParams redevelopLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        redevelopLp.setMargins(0, dp(12), 0, 0);
+        content.addView(redevelopButton, redevelopLp);
+        confirmButton = actionButton("确认出片",
+                theme.primary, theme.onPrimary);
+        confirmButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            confirmDeveloped();
+        });
+        final LinearLayout.LayoutParams confirmLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        confirmLp.setMargins(0, dp(12), 0, 0);
+        content.addView(confirmButton, confirmLp);
 
         frameGrid = new GridLayout(this);
         frameGrid.setColumnCount(6);
@@ -345,6 +575,125 @@ public class DarkroomActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
+    // Phase 4 (weather-develop): weather refresh, cancel, re-develop,
+    // confirm. The originals are never deleted by any of these: the
+    // roll directory keeps every frame until the user (or a later
+    // cleanup) decides otherwise.
+    // ------------------------------------------------------------------
+
+    /** The roll the page is showing: the active one, else the first
+     *  DEVELOPED roll. The same lookup refresh() uses. */
+    private FilmRollStore.FilmRoll viewedRoll() {
+        try {
+            final FilmRollStore.FilmRoll active = FilmRollStore.getActiveRoll(this);
+            if (active != null) return active;
+            for (FilmRollStore.FilmRoll r : FilmRollStore.listRolls(this)) {
+                if (FilmRollStore.STATUS_DEVELOPED.equals(r.status)) return r;
+            }
+        } catch (IOException ignored) {
+        }
+        return null;
+    }
+
+    /** Refresh the weather snapshot. With the location permission, fetch
+     *  live; without it, only ask when the user tapped "刷新天气"
+     *  (manual), never on page load. */
+    private void refreshWeather(boolean manual) {
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED) {
+            WeatherSnapshot.fetchAsync(this, snapshot -> {
+                if (!isFinishing() && !isDestroyed()) refresh();
+            });
+        } else if (manual) {
+            requestPermissions(
+                    new String[]{Manifest.permission.ACCESS_COARSE_LOCATION},
+                    REQUEST_LOCATION);
+        }
+    }
+
+    /** Cancel a running develop and roll back to "待冲洗". The service
+     *  stops between frames (or at the next countdown tick); frames
+     *  already scanned keep their finished photos, and the next run
+     *  starts a fresh countdown. */
+    private void cancelDevelop() {
+        FilmRollStore.FilmRoll active;
+        try {
+            active = FilmRollStore.getActiveRoll(this);
+        } catch (IOException e) {
+            Toast.makeText(this, "读胶卷失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (active == null
+                || !FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
+            return;
+        }
+        DevelopService.cancel(this, active.rollId);
+        try {
+            FilmRollStore.cancelDevelop(this, active.rollId);
+        } catch (Throwable t) {
+            Toast.makeText(this, "取消失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "已取消冲洗，胶卷退回待冲洗。",
+                Toast.LENGTH_SHORT).show();
+        refresh();
+    }
+
+    /** Send a DEVELOPED roll back to "待冲洗" for a re-wash: the user
+     *  re-tunes the heater slider or the paper, then starts again. The
+     *  finished photos are forgotten (their album files stay), the
+     *  originals are re-rendered from scratch. */
+    private void redevelop() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null
+                || !FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
+            return;
+        }
+        try {
+            FilmRollStore.resetForRedevelop(this, viewed.rollId);
+        } catch (Throwable t) {
+            Toast.makeText(this, "重冲失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "已退回待冲洗，调好温度或相纸后再洗一遍。",
+                Toast.LENGTH_SHORT).show();
+        refresh();
+    }
+
+    /** Confirm a DEVELOPED roll: the finished photos stand, the roll is
+     *  marked done, and the re-develop / confirm buttons go away. The
+     *  originals are still kept in the private roll directory. */
+    private void confirmDeveloped() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null
+                || !FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
+            return;
+        }
+        try {
+            FilmRollStore.setDevelopConfirmed(this, viewed.rollId, true);
+        } catch (Throwable t) {
+            Toast.makeText(this, "确认失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "已确认出片。原始底片仍保留在应用私有目录中。",
+                Toast.LENGTH_SHORT).show();
+        refresh();
+    }
+
+    private static String weatherLineText(WeatherSnapshot.Snapshot snapshot) {
+        if (snapshot != null && snapshot.isLive()) {
+            return "天气：" + snapshot.condition + " · "
+                    + Math.round(snapshot.tempC) + "°C · " + snapshot.period;
+        }
+        final String period = snapshot == null ? "" : snapshot.period;
+        return "天气未定位 · 默认室温 20°C · " + period;
+    }
+
+    private static String heaterLabelText(float tempC) {
+        return "药水 " + String.format(Locale.US, "%.1f", tempC) + "°C";
+    }
+
+    // ------------------------------------------------------------------
     // Refresh (cheap; the grid rebuilds only when its signature changes).
     // ------------------------------------------------------------------
 
@@ -371,6 +720,27 @@ public class DarkroomActivity extends Activity {
         final boolean fast = FilmRollStore.isDevelopFast(this);
         speedSwitch.setSelected(fast ? 1 : 0);
 
+        // Phase 4 (weather-develop): the temperature panel follows the
+        // stored mode and the latest snapshot. setSelected never fires
+        // the listener, so the 500 ms poll cannot loop; the slider is
+        // only moved by the poll when the finger is off it and the
+        // stored temperature actually changed (setProgress with
+        // fromUser=false is ignored by the listener).
+        final WeatherSnapshot.Snapshot weather =
+                WeatherSnapshot.cachedOrFallback(this);
+        weatherLine.setText(weatherLineText(weather));
+        tempPanelLine.setText(DevelopTemp.panelLine(this, fast));
+        modeSegmented.setSelected(DevelopTemp.getMode(this));
+        final boolean heaterMode =
+                DevelopTemp.getMode(this) == DevelopTemp.MODE_HEATER;
+        heaterRow.setVisibility(heaterMode ? View.VISIBLE : View.GONE);
+        if (heaterMode && !heaterTracking) {
+            final int step = Math.round((DevelopTemp.getHeaterTempC(this)
+                    - DevelopTemp.HEATER_MIN_C) / DevelopTemp.HEATER_STEP_C);
+            if (heaterSeek.getProgress() != step) heaterSeek.setProgress(step);
+            heaterLabel.setText(heaterLabelText(DevelopTemp.getHeaterTempC(this)));
+        }
+
         if (active == null && viewed == null) {
             rollInfo.setText("没有进行中的胶卷");
             statusDetail.setText("去胶卷页装一卷开始拍。");
@@ -379,7 +749,9 @@ public class DarkroomActivity extends Activity {
             rollInfo.setText(rollHeader(viewed));
             statusDetail.setText("胶片：" + filmDisplayName(viewed.filmStock)
                     + " · 已拍 " + viewed.currentCount + "/" + viewed.size
-                    + " · " + statusText(viewed.status));
+                    + " · " + statusText(viewed.status)
+                    // Phase 4: a confirmed roll says so on its status line.
+                    + (viewed.developConfirmed ? " · 已确认出片" : ""));
         }
 
         final boolean canDevelop = active != null
@@ -392,6 +764,20 @@ public class DarkroomActivity extends Activity {
         } else {
             developButton.setText("开始冲洗扫描");
         }
+
+        // Phase 4 (weather-develop): cancel while the service is
+        // developing or scanning; re-develop / confirm once the roll is
+        // DEVELOPED and not yet confirmed.
+        final boolean cancelling = active != null
+                && FilmRollStore.STATUS_DEVELOPING.equals(active.status)
+                && ("developing".equals(DevelopService.phase)
+                || "scanning".equals(DevelopService.phase));
+        cancelButton.setVisibility(cancelling ? View.VISIBLE : View.GONE);
+        final boolean canRewash = viewed != null
+                && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)
+                && !viewed.developConfirmed;
+        redevelopButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
+        confirmButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
 
         if (active != null && FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
             if ("developing".equals(DevelopService.phase)) {
@@ -413,9 +799,16 @@ public class DarkroomActivity extends Activity {
                 setProgress(0f, "冲洗已中断", "点“继续冲洗扫描”可恢复。");
             }
         } else if (active != null && FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)) {
+            // Phase 4: the wait is the temperature-scaled total, not the
+            // flat 10 minutes / 1 minute the old text promised.
+            final long totalS = Math.max(1,
+                    DevelopTemp.scaledTotalMs(this, fast) / 1000);
+            final String totalText = fast ? "约 " + totalS + " 秒"
+                    : "约 " + (totalS / 60) + " 分" + (totalS % 60) + " 秒";
             setProgress(0f, "本卷待冲洗",
                     "点“开始冲洗扫描”。"
-                    + (fast ? "当前为 10x 快速模拟（约 1 分钟）。" : "当前为真实时间（约 10 分钟）。"));
+                    + (fast ? "当前为 10x 快速模拟（" + totalText + "）。"
+                    : "当前为真实时间（" + totalText + "）。"));
         } else if (viewed != null && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
             setProgress(1f, "已出片", "点一张照片查看。原片已存入相册。");
         } else if (active == null && viewed == null) {

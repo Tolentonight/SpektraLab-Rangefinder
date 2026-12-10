@@ -102,6 +102,10 @@ public final class FilmRollStore {
         public long developTotalMs;
         /** True once the countdown finished; the scan then resumes alone. */
         public boolean developDone;
+        /** Phase 4 (weather-develop): true once the user confirmed the
+         *  finished roll ("确认出片"). A confirmed roll can still be
+         *  re-developed, which clears this flag. */
+        public boolean developConfirmed;
         public final List<ShotFrame> frames = new ArrayList<>();
 
         public FilmRoll(String rollId, String name, String filmStock, String printStock,
@@ -129,6 +133,7 @@ public final class FilmRollStore {
             j.put("developEndsAt", developEndsAt);
             j.put("developTotalMs", developTotalMs);
             j.put("developDone", developDone);
+            j.put("developConfirmed", developConfirmed);
             final JSONArray arr = new JSONArray();
             for (ShotFrame f : frames) arr.put(f.toJson());
             j.put("frames", arr);
@@ -148,6 +153,7 @@ public final class FilmRollStore {
             r.developEndsAt = j.optLong("developEndsAt", 0);
             r.developTotalMs = j.optLong("developTotalMs", 0);
             r.developDone = j.optBoolean("developDone", false);
+            r.developConfirmed = j.optBoolean("developConfirmed", false);
             final JSONArray arr = j.optJSONArray("frames");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -624,6 +630,70 @@ public final class FilmRollStore {
             final FilmRoll roll = getRollLocked(rollId);
             if (roll == null) throw new IllegalStateException("胶卷不存在。");
             roll.developDone = done;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Phase 4 (weather-develop): mark a DEVELOPED roll confirmed
+     *  ("确认出片"). Confirmation is a flag, not a new status: the roll
+     *  stays DEVELOPED, its frames stay finished, and its originals are
+     *  NOT deleted -- the negatives stay in the private roll directory,
+     *  so a confirmed roll can still be re-developed later. */
+    public static void setDevelopConfirmed(Context ctx, String rollId, boolean confirmed)
+            throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (!STATUS_DEVELOPED.equals(roll.status)) {
+                throw new IllegalStateException("本卷还没出片，不能确认。");
+            }
+            roll.developConfirmed = confirmed;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Phase 4 (weather-develop): cancel a DEVELOPING roll back to
+     *  "待冲洗" (READY_TO_DEVELOP). The countdown state is cleared, so
+     *  the next run starts a fresh countdown; frames already scanned
+     *  keep their finishedUri, so the next run skips them instead of
+     *  re-rendering. Originals are untouched. */
+    public static void cancelDevelop(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (!STATUS_DEVELOPING.equals(roll.status)) {
+                throw new IllegalStateException("本卷不在冲洗中。");
+            }
+            roll.status = STATUS_READY_TO_DEVELOP;
+            roll.developEndsAt = 0;
+            roll.developTotalMs = 0;
+            roll.developDone = false;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Phase 4 (weather-develop): send a DEVELOPED roll back to
+     *  "待冲洗" for a re-wash at a different temperature or paper.
+     *  Every frame's finishedUri is cleared, so the next run re-renders
+     *  the whole roll from the originals; the originals themselves are
+     *  untouched, and already-exported album files are left alone (the
+     *  re-wash writes fresh copies). */
+    public static void resetForRedevelop(Context ctx, String rollId) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            if (!STATUS_DEVELOPED.equals(roll.status)) {
+                throw new IllegalStateException("本卷还没出片，不能重冲。");
+            }
+            roll.status = STATUS_READY_TO_DEVELOP;
+            roll.developEndsAt = 0;
+            roll.developTotalMs = 0;
+            roll.developDone = false;
+            roll.developConfirmed = false;
+            for (ShotFrame f : roll.frames) f.finishedUri = null;
             saveLocked(ctx);
         }
     }
