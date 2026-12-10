@@ -416,9 +416,7 @@ public final class FilmRollStore {
             if (size <= 0) throw new IllegalStateException("胶卷张数不对。");
             final long now = System.currentTimeMillis();
             final String rollId = "roll-" + now;
-            final String name = FilmPresets.byFilm(filmStock).displayName
-                    + " · " + size + "张 · "
-                    + new SimpleDateFormat("MM-dd", Locale.US).format(new Date(now));
+            final String name = rollName(ctx, filmStock, size, now);
             final FilmRoll roll = new FilmRoll(rollId, name, filmStock, printStock,
                     size, 0, STATUS_SHOOTING, now);
             final File dir = rollDir(ctx, rollId);
@@ -463,6 +461,35 @@ public final class FilmRollStore {
         }
     }
 
+    /** The roll's display name: film + size + date. FilmPresets.byFilm
+     *  falls back to Portra 400 for any stock it does not know, so a
+     *  Fotufilm roll used to be named "Portra 400" while its film line
+     *  said Agfachrome -- the name must resolve the film for either
+     *  engine, like the activities' filmDisplayName does. */
+    private static String rollName(Context ctx, String filmStock, int size, long createdAt) {
+        final String film;
+        if (app.spektralab.engine.FotuFilm.isFotu(filmStock)) {
+            final String id = app.spektralab.engine.FotuFilm.idOf(filmStock);
+            String name = id;
+            try {
+                final java.util.List<app.spektralab.engine.FotuFilm.Stock> catalog =
+                        app.spektralab.engine.FotuFilm.readCatalog(ctx);
+                for (app.spektralab.engine.FotuFilm.Stock s : catalog) {
+                    if (s.id.equals(id)) {
+                        name = s.name;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            film = name;
+        } else {
+            film = FilmPresets.byFilm(filmStock).displayName;
+        }
+        return film + " · " + size + "张 · "
+                + new SimpleDateFormat("MM-dd", Locale.US).format(new Date(createdAt));
+    }
+
     /** Change the film of a roll that has not started developing. */
     public static void setRollFilm(Context ctx, String rollId, String filmStock, String printStock)
             throws IOException {
@@ -475,9 +502,7 @@ public final class FilmRollStore {
             }
             roll.filmStock = filmStock;
             roll.printStock = printStock;
-            roll.name = FilmPresets.byFilm(filmStock).displayName
-                    + " · " + roll.size + "张 · "
-                    + new SimpleDateFormat("MM-dd", Locale.US).format(new Date(roll.createdAt));
+            roll.name = rollName(ctx, filmStock, roll.size, roll.createdAt);
             saveLocked(ctx);
         }
     }

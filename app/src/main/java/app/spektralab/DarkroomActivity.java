@@ -3,6 +3,8 @@ package app.spektralab;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -11,7 +13,6 @@ import android.os.Looper;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -20,7 +21,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 import app.spektralab.engine.FotuFilm;
 
@@ -42,13 +46,18 @@ import app.spektralab.engine.FotuFilm;
  */
 public class DarkroomActivity extends Activity {
 
+    /** Material You darkroom theme: dark surfaces, safelight-red
+     *  primary, tungsten-amber tertiary -- the same darkroom the roll
+     *  page uses. This page used to be plain system buttons on the
+     *  default background (build #52: "毛坯房"). */
+    private M3Theme theme;
+
     private LinearLayout content;
     private TextView rollInfo;
+    private TextView statusDetail;
     private TextView countdownText;
-    private Button developButton;
-    private LinearLayout speedRow;
-    private Button realButton;
-    private Button fastButton;
+    private TextView developButton;
+    private M3SegmentedView speedSwitch;
     private GridLayout frameGrid;
 
     private String lastGridSignature = "";
@@ -97,68 +106,152 @@ public class DarkroomActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void buildUi() {
+        theme = M3Theme.darkroom();
+        // Dark status bar with light icons, like the roll page; the app
+        // theme is light, so without this the bar would stay light-on-dark.
+        getWindow().setStatusBarColor(theme.surface);
+        final View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+
         final ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(theme.surface);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         final int pad = dp(16);
         content.setPadding(pad, pad, pad, pad);
         scroll.addView(content, new LinearLayout.LayoutParams(-1, -2));
         setContentView(scroll);
+        // Edge-to-edge (targetSdk 36): the window draws behind the
+        // status bar, so the column pads itself by the system-bar
+        // inset. Without this the back pill lands on the status icons
+        // (build #52: it overlapped the clock).
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            final int top = insets.getSystemWindowInsetTop();
+            content.setPadding(pad, top + dp(8), pad, pad);
+            return insets;
+        });
 
-        final TextView back = new TextView(this);
-        back.setText("← 返回");
-        back.setTextSize(14);
-        back.setPadding(0, 0, 0, dp(8));
+        final TextView back = tonalPill("← 返回");
         back.setOnClickListener(v -> finish());
         content.addView(back, new LinearLayout.LayoutParams(-2, -2));
 
         final TextView title = new TextView(this);
         title.setText("冲洗室");
-        title.setTextSize(20);
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(theme.onSurface);
+        title.setPadding(0, dp(12), 0, 0);
         content.addView(title, new LinearLayout.LayoutParams(-2, -2));
 
+        final TextView subtitle = new TextView(this);
+        subtitle.setText("暗房 · 冲洗扫描");
+        subtitle.setTextSize(13);
+        subtitle.setTextColor(theme.onSurfaceVariant);
+        subtitle.setPadding(0, dp(2), 0, 0);
+        content.addView(subtitle, new LinearLayout.LayoutParams(-2, -2));
+
+        final View strip = new View(this);
+        final GradientDrawable stripBg = new GradientDrawable();
+        stripBg.setColor(theme.primary);
+        stripBg.setCornerRadius(dp(2));
+        strip.setBackground(stripBg);
+        final LinearLayout.LayoutParams stripLp =
+                new LinearLayout.LayoutParams(-1, dp(4));
+        stripLp.setMargins(0, dp(12), 0, dp(16));
+        content.addView(strip, stripLp);
+
+        // Status card: the roll in play, its film/progress, and the
+        // countdown or scan state as the detail lines.
+        final LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackground(cardBg(theme.surfaceContainer, dp(16)));
+        statusCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         rollInfo = new TextView(this);
-        rollInfo.setTextSize(14);
-        rollInfo.setPadding(0, dp(8), 0, dp(4));
-        content.addView(rollInfo, new LinearLayout.LayoutParams(-1, -2));
-
+        rollInfo.setTextSize(16);
+        rollInfo.setTypeface(Typeface.DEFAULT_BOLD);
+        rollInfo.setTextColor(theme.onSurface);
+        statusCard.addView(rollInfo, new LinearLayout.LayoutParams(-1, -2));
+        statusDetail = new TextView(this);
+        statusDetail.setTextSize(13);
+        statusDetail.setTextColor(theme.onSurfaceVariant);
+        statusDetail.setPadding(0, dp(4), 0, 0);
+        statusCard.addView(statusDetail,
+                new LinearLayout.LayoutParams(-1, -2));
         countdownText = new TextView(this);
-        countdownText.setTextSize(14);
-        countdownText.setPadding(0, 0, 0, dp(8));
-        content.addView(countdownText, new LinearLayout.LayoutParams(-1, -2));
+        countdownText.setTextSize(13);
+        countdownText.setTextColor(theme.onSurfaceVariant);
+        countdownText.setPadding(0, dp(4), 0, 0);
+        statusCard.addView(countdownText,
+                new LinearLayout.LayoutParams(-1, -2));
+        content.addView(statusCard, new LinearLayout.LayoutParams(-1, -2));
 
-        developButton = new Button(this);
-        developButton.setText("开始冲洗扫描");
-        developButton.setTextSize(14);
-        developButton.setOnClickListener(v -> startDevelop());
-        content.addView(developButton, new LinearLayout.LayoutParams(-1, -2));
+        developButton = actionButton("开始冲洗扫描",
+                theme.primary, theme.onPrimary);
+        developButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            startDevelop();
+        });
+        final LinearLayout.LayoutParams devLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        devLp.setMargins(0, dp(20), 0, 0);
+        content.addView(developButton, devLp);
 
-        speedRow = new LinearLayout(this);
-        speedRow.setOrientation(LinearLayout.HORIZONTAL);
-        speedRow.setPadding(0, dp(8), 0, 0);
-        realButton = new Button(this);
-        realButton.setText("真实时间");
-        realButton.setTextSize(13);
-        realButton.setOnClickListener(v -> setSpeed(false));
-        fastButton = new Button(this);
-        fastButton.setText("10x 快速");
-        fastButton.setTextSize(13);
-        fastButton.setOnClickListener(v -> setSpeed(true));
-        speedRow.addView(realButton, rowLp(1));
-        speedRow.addView(fastButton, rowLp(1));
-        content.addView(speedRow, new LinearLayout.LayoutParams(-1, -2));
+        speedSwitch = new M3SegmentedView(this);
+        speedSwitch.setTheme(theme);
+        speedSwitch.setLabels(new String[]{"真实时间", "10x 快速"});
+        speedSwitch.setOnSelectedListener(i -> setSpeed(i == 1));
+        final LinearLayout.LayoutParams speedLp =
+                new LinearLayout.LayoutParams(-1, dp(40));
+        speedLp.setMargins(0, dp(12), 0, 0);
+        content.addView(speedSwitch, speedLp);
 
         frameGrid = new GridLayout(this);
         frameGrid.setColumnCount(6);
-        frameGrid.setPadding(0, dp(8), 0, 0);
+        frameGrid.setPadding(0, dp(16), 0, 0);
         content.addView(frameGrid, new LinearLayout.LayoutParams(-1, -2));
     }
 
-    private LinearLayout.LayoutParams rowLp(int weight) {
-        final LinearLayout.LayoutParams lp =
-                new LinearLayout.LayoutParams(0, -2, weight);
-        lp.setMargins(dp(2), 0, dp(2), 0);
-        return lp;
+    /** A rounded-corner solid fill, the MD3 card/surface shape used
+     *  across this page. */
+    private static GradientDrawable cardBg(int color, int radius) {
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(radius);
+        return bg;
+    }
+
+    /** A tonal pill (back button): surfaceContainer fill, 1dp
+     *  outlineVariant stroke, full capsule radius, onSurface text. */
+    private TextView tonalPill(String text) {
+        final TextView pill = new TextView(this);
+        pill.setText(text);
+        pill.setTextSize(13);
+        pill.setGravity(Gravity.CENTER);
+        pill.setPadding(dp(14), dp(10), dp(14), dp(10));
+        pill.setTextColor(theme.onSurface);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), theme.outlineVariant);
+        pill.setBackground(bg);
+        return pill;
+    }
+
+    /** A full-width MD3 filled button: solid fill, 20dp radius,
+     *  centred text. */
+    private TextView actionButton(String text, int bg, int fg) {
+        final TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(0, dp(14), 0, dp(14));
+        b.setTextColor(fg);
+        b.setBackground(cardBg(bg, dp(20)));
+        b.setClickable(true);
+        return b;
     }
 
     // ------------------------------------------------------------------
@@ -221,14 +314,15 @@ public class DarkroomActivity extends Activity {
         }
 
         final boolean fast = FilmRollStore.isDevelopFast(this);
-        realButton.setText(fast ? "真实时间" : "✓ 真实时间");
-        fastButton.setText(fast ? "✓ 10x 快速" : "10x 快速");
+        speedSwitch.setSelected(fast ? 1 : 0);
 
         if (active == null && viewed == null) {
-            rollInfo.setText("没有进行中的胶卷。去胶卷页装一卷开始拍。");
+            rollInfo.setText("没有进行中的胶卷");
+            statusDetail.setText("去胶卷页装一卷开始拍。");
             countdownText.setText("");
         } else if (viewed != null) {
-            rollInfo.setText(viewed.name + "\n胶片：" + filmDisplayName(viewed.filmStock)
+            rollInfo.setText(rollHeader(viewed));
+            statusDetail.setText("胶片：" + filmDisplayName(viewed.filmStock)
                     + " · 已拍 " + viewed.currentCount + "/" + viewed.size
                     + " · " + statusText(viewed.status));
         }
@@ -237,7 +331,7 @@ public class DarkroomActivity extends Activity {
                 && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(active.status)
                 || FilmRollStore.STATUS_DEVELOPING.equals(active.status));
         developButton.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
-        speedRow.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
+        speedSwitch.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
         if (active != null && FilmRollStore.STATUS_DEVELOPING.equals(active.status)) {
             developButton.setText("继续冲洗扫描");
         } else {
@@ -265,6 +359,15 @@ public class DarkroomActivity extends Activity {
         }
 
         rebuildGridIfChanged(viewed);
+    }
+
+    /** The roll's header line, derived from the roll itself -- the stored
+     *  name predates the Fotufilm naming fix and can still say Portra 400
+     *  for a Fotufilm roll, so never trust it. */
+    private String rollHeader(FilmRollStore.FilmRoll roll) {
+        return filmDisplayName(roll.filmStock) + " · " + roll.size + "张 · "
+                + new SimpleDateFormat("MM-dd", Locale.US)
+                        .format(new Date(roll.createdAt));
     }
 
     /** The film's display name for either engine (the Fotufilm name comes
@@ -337,7 +440,7 @@ public class DarkroomActivity extends Activity {
         if (frame != null && frame.finishedUri != null) {
             final ImageView thumb = new ImageView(this);
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thumb.setBackgroundColor(0xFF222222);
+            thumb.setBackgroundColor(theme.surfaceContainerHighest);
             thumb.setTag(frame.finishedUri);
             cellView.addView(thumb, new LinearLayout.LayoutParams(cell, cell));
             loadThumbnail(thumb, frame.finishedUri);
@@ -357,22 +460,23 @@ public class DarkroomActivity extends Activity {
             final TextView box = new TextView(this);
             box.setText(String.valueOf(index + 1));
             box.setTextSize(16);
-            box.setTextColor(0xFFFFFFFF);
+            box.setTextColor(theme.onSurface);
             box.setGravity(Gravity.CENTER);
-            box.setBackgroundColor(0xFF555555);
+            box.setBackground(cardBg(theme.surfaceContainerHighest, dp(8)));
             cellView.addView(box, new LinearLayout.LayoutParams(cell, cell));
         } else {
             final TextView box = new TextView(this);
             box.setText("·");
             box.setTextSize(16);
-            box.setTextColor(0xFF888888);
+            box.setTextColor(theme.outline);
             box.setGravity(Gravity.CENTER);
-            box.setBackgroundColor(0xFF222222);
+            box.setBackground(cardBg(theme.surfaceContainerLow, dp(8)));
             cellView.addView(box, new LinearLayout.LayoutParams(cell, cell));
         }
         final TextView label = new TextView(this);
         label.setText("第 " + (index + 1) + " 张");
         label.setTextSize(10);
+        label.setTextColor(theme.onSurfaceVariant);
         label.setGravity(Gravity.CENTER);
         cellView.addView(label, new LinearLayout.LayoutParams(-1, -2));
         return cellView;

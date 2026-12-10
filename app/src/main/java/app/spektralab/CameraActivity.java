@@ -35,7 +35,6 @@ import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
-import android.media.MediaActionSound;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -160,7 +159,6 @@ public class CameraActivity extends Activity {
     private volatile File captureTarget;
     private String selectedFilm;
     private String selectedPaper;
-    private MediaActionSound shutterSound;
 
     /** Detail pass: device capability caps, read once per open (see
      *  readCaps). Every control checks its cap before acting, so a
@@ -299,9 +297,11 @@ public class CameraActivity extends Activity {
         // camera's caps before anything opens, so the control buttons are
         // correct from the first frame.
         resolveZoomLenses();
+        // The shutter-speed strip was built inside buildUi, before the
+        // caps existed, so it only ever showed "自动". Rebuild it now
+        // that exposureRange is known.
+        rebuildShutterStrip();
         syncAllControls();
-        shutterSound = new MediaActionSound();
-        shutterSound.load(MediaActionSound.SHUTTER_CLICK);
         if (checkSelfPermission(Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED) {
             permissionGranted = true;
@@ -321,18 +321,6 @@ public class CameraActivity extends Activity {
         }
         syncAllControls();
         refreshRollUi();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (shutterSound != null) {
-            try {
-                shutterSound.release();
-            } catch (Throwable ignored) {
-            }
-            shutterSound = null;
-        }
-        super.onDestroy();
     }
 
     @Override
@@ -2218,8 +2206,71 @@ public class CameraActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        playClick();
+    }
+
+    /** A shutter click synthesized in code, played on the media stream.
+     *  MediaActionSound was the old path and it was wrong three ways: it
+     *  played at a fixed loud volume, ignored the system volume, and
+     *  always came out of the speaker -- even with headphones connected.
+     *  An AudioTrack with USAGE_MEDIA follows the media volume and
+     *  routes to whatever is playing audio (headphones, Bluetooth, or
+     *  the speaker), and the click itself is kept quiet (peak 0.5). No
+     *  sound file is needed: the click is 70 ms of shaped noise plus a
+     *  low thump, built once and cached. */
+    private static final int CLICK_SAMPLE_RATE = 44100;
+    private static byte[] clickPcm;
+
+    private static synchronized byte[] clickPcm() {
+        if (clickPcm != null) return clickPcm;
+        final int n = CLICK_SAMPLE_RATE * 70 / 1000;
+        final short[] samples = new short[n];
+        final java.util.Random rnd = new java.util.Random(1234);
+        for (int i = 0; i < n; i++) {
+            final double t = (double) i / CLICK_SAMPLE_RATE;
+            final double noise = (rnd.nextDouble() * 2.0 - 1.0)
+                    * Math.exp(-t / 0.008);
+            final double thump = Math.sin(2 * Math.PI * 170 * t)
+                    * Math.exp(-t / 0.02) * 0.6;
+            double v = (noise * 0.7 + thump * 0.5) * 0.5;
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            samples[i] = (short) (v * 32767);
+        }
+        final byte[] pcm = new byte[n * 2];
+        for (int i = 0; i < n; i++) {
+            pcm[i * 2] = (byte) (samples[i] & 0xff);
+            pcm[i * 2 + 1] = (byte) ((samples[i] >> 8) & 0xff);
+        }
+        clickPcm = pcm;
+        return pcm;
+    }
+
+    private void playClick() {
         try {
-            if (shutterSound != null) shutterSound.play(MediaActionSound.SHUTTER_CLICK);
+            final byte[] pcm = clickPcm();
+            final android.media.AudioAttributes attrs =
+                    new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes
+                                    .CONTENT_TYPE_SONIFICATION)
+                            .build();
+            final android.media.AudioFormat fmt =
+                    new android.media.AudioFormat.Builder()
+                            .setSampleRate(CLICK_SAMPLE_RATE)
+                            .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                            .build();
+            final android.media.AudioTrack track =
+                    new android.media.AudioTrack(attrs, fmt, pcm.length,
+                            android.media.AudioTrack.MODE_STATIC, 0);
+            track.write(pcm, 0, pcm.length);
+            track.play();
+            // The click is 70 ms; release the track shortly after it
+            // has finished, on the main thread, so nothing leaks even
+            // if playback is interrupted.
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .postDelayed(track::release, 250);
         } catch (Throwable ignored) {
         }
     }

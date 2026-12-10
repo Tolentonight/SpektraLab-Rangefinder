@@ -119,7 +119,15 @@ public class M3SegmentedView extends View {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         final int w = MeasureSpec.getSize(widthMeasureSpec);
-        setMeasuredDimension(w, (int) dp(HEIGHT_DP));
+        // Respect an exact height from the layout (the zoom switch is
+        // laid out at 36dp to match its row; forcing 40dp here made it
+        // stick out of the row). Otherwise fall back to the 40dp
+        // Material 3 height every other segmented control uses.
+        final int h = MeasureSpec.getMode(heightMeasureSpec)
+                == MeasureSpec.EXACTLY
+                ? MeasureSpec.getSize(heightMeasureSpec)
+                : (int) dp(HEIGHT_DP);
+        setMeasuredDimension(w, h);
     }
 
     @Override
