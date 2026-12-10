@@ -60,6 +60,8 @@ public class NegativesActivity extends Activity {
     private GridLayout frameGrid;
     private TextView selectAllPill;
     private TextView deleteButton;
+    /** Phase 6 (D2): export the one selected original to the album. */
+    private TextView exportButton;
     /** Frame indexes currently selected for deletion. */
     private final Set<Integer> selected = new HashSet<>();
     /** Cell wrappers and check badges, indexed by frame index, for
@@ -197,6 +199,15 @@ public class NegativesActivity extends Activity {
         selectAllPill = tonalPill("全选");
         selectAllPill.setOnClickListener(v -> toggleSelectAll());
         bar.addView(selectAllPill, new LinearLayout.LayoutParams(-2, -2));
+        // Phase 6 (D2): export the one selected original to the system
+        // album. One frame at a time here -- the whole roll is exported
+        // from the darkroom page.
+        exportButton = tonalPill("导出底片");
+        exportButton.setOnClickListener(v -> exportSelected());
+        final LinearLayout.LayoutParams expLp =
+                new LinearLayout.LayoutParams(-2, -2);
+        expLp.setMargins(dp(12), 0, 0, 0);
+        bar.addView(exportButton, expLp);
         deleteButton = actionButton("删除所选底片",
                 theme.errorContainer, theme.onErrorContainer);
         deleteButton.setOnClickListener(v -> confirmDelete());
@@ -445,6 +456,10 @@ public class NegativesActivity extends Activity {
         final boolean enabled = !selected.isEmpty();
         deleteButton.setEnabled(enabled);
         deleteButton.setAlpha(enabled ? 1f : 0.4f);
+        // Phase 6 (D2): export needs exactly one frame selected.
+        final boolean exportable = selected.size() == 1;
+        exportButton.setEnabled(exportable);
+        exportButton.setAlpha(exportable ? 1f : 0.4f);
         long totalBytes = 0;
         try {
             totalBytes = FilmRollStore.rollOriginalsBytes(this, rollId);
@@ -463,6 +478,50 @@ public class NegativesActivity extends Activity {
             if (file.exists()) total += file.length();
         }
         return total;
+    }
+
+    /** Phase 6 (D2): export the one selected frame's latent original to
+     *  the system album, on a worker thread. The note carries the roll
+     *  name, paper, developer temperature and weather snapshot. A frame
+     *  deleted mid-export fails with a toast, never silently. */
+    private void exportSelected() {
+        if (selected.size() != 1) {
+            Toast.makeText(this, "选一张底片再导出。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int index = selected.iterator().next();
+        final FilmRollStore.ShotFrame frame = frameAt(index);
+        if (frame == null || roll == null) return;
+        final FilmRollStore.FilmRoll exportRoll = roll;
+        Toast.makeText(this, "正在导出底片…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String failure = null;
+            android.net.Uri uri = null;
+            try {
+                uri = NegativeExport.exportFrame(NegativesActivity.this,
+                        exportRoll, frame,
+                        NegativeExport.buildNote(NegativesActivity.this,
+                                exportRoll));
+            } catch (Throwable t) {
+                failure = t.getMessage();
+                android.util.Log.w("NegativesActivity", "export failed: " + t);
+            }
+            final android.net.Uri result = uri;
+            final String error = failure;
+            runOnUiThread(() -> {
+                if (result != null) {
+                    Toast.makeText(NegativesActivity.this,
+                            "已导出到相册。", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(NegativesActivity.this,
+                            "导出失败"
+                            + (error == null ? "：底片已清理或文件不在了。"
+                            : "：" + error + "。"),
+                            Toast.LENGTH_LONG).show();
+                }
+                refresh();
+            });
+        }, "export-negative").start();
     }
 
     private void confirmDelete() {

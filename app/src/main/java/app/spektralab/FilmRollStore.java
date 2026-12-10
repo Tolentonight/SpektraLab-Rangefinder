@@ -2,6 +2,7 @@ package app.spektralab;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -40,6 +41,8 @@ import java.util.Locale;
  * carries when the scan runs.
  */
 public final class FilmRollStore {
+
+    private static final String TAG = "FilmRollStore";
 
     // Roll statuses (the spec's state machine).
     public static final String STATUS_SHOOTING = "SHOOTING";
@@ -119,6 +122,16 @@ public final class FilmRollStore {
          *  finished roll ("确认出片"). A confirmed roll can still be
          *  re-developed, which clears this flag. */
         public boolean developConfirmed;
+        /** Phase 6 (D2): the develop conditions this roll started with,
+         *  recorded once when its develop began (DarkroomActivity
+         *  .startDevelop) so an export can stamp the develop day's
+         *  temperature and weather instead of the export day's. NaN /
+         *  null = recorded before snapshots existed (old rolls) or never
+         *  started. A resume never overwrites these. */
+        public float devTempC = Float.NaN;
+        public String weatherCondition;
+        public float weatherTempC = Float.NaN;
+        public String weatherPeriod;
         public final List<ShotFrame> frames = new ArrayList<>();
 
         public FilmRoll(String rollId, String name, String filmStock, String printStock,
@@ -147,6 +160,12 @@ public final class FilmRollStore {
             j.put("developTotalMs", developTotalMs);
             j.put("developDone", developDone);
             j.put("developConfirmed", developConfirmed);
+            // Phase 6 (D2): only written when recorded -- JSONObject
+            // rejects NaN, and a missing key reads back as "not stored".
+            if (!Float.isNaN(devTempC)) j.put("devTempC", devTempC);
+            if (weatherCondition != null) j.put("weatherCondition", weatherCondition);
+            if (!Float.isNaN(weatherTempC)) j.put("weatherTempC", weatherTempC);
+            if (weatherPeriod != null) j.put("weatherPeriod", weatherPeriod);
             final JSONArray arr = new JSONArray();
             for (ShotFrame f : frames) arr.put(f.toJson());
             j.put("frames", arr);
@@ -167,6 +186,13 @@ public final class FilmRollStore {
             r.developTotalMs = j.optLong("developTotalMs", 0);
             r.developDone = j.optBoolean("developDone", false);
             r.developConfirmed = j.optBoolean("developConfirmed", false);
+            // Phase 6 (D2): absent on rolls written before snapshots
+            // existed -- optDouble's NaN default reads back as "not
+            // stored", so an old rolls.json still loads.
+            r.devTempC = (float) j.optDouble("devTempC", Double.NaN);
+            r.weatherCondition = j.optString("weatherCondition", null);
+            r.weatherTempC = (float) j.optDouble("weatherTempC", Double.NaN);
+            r.weatherPeriod = j.optString("weatherPeriod", null);
             final JSONArray arr = j.optJSONArray("frames");
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
@@ -366,14 +392,42 @@ public final class FilmRollStore {
         if (!f.exists()) return;
         final String text = readFile(f);
         try {
-            final JSONObject root = new JSONObject(text);
-            final JSONArray arr = root.optJSONArray("rolls");
-            if (arr == null) return;
-            for (int i = 0; i < arr.length(); i++) {
-                rolls.add(FilmRoll.fromJson(arr.getJSONObject(i)));
-            }
+            loadIndexText(text);
+            return;
         } catch (JSONException e) {
+            // Phase 6: fall back to rolls.json.bak, written by saveLocked
+            // before every rename. Only when the backup is corrupt too
+            // does the load throw. A truncated read (IOException) still
+            // throws directly -- the fallback is for bad JSON, not for a
+            // missing file.
+            final File bak = new File(f.getParentFile(), INDEX + ".bak");
+            if (bak.exists()) {
+                rolls.clear();
+                try {
+                    loadIndexText(readFile(bak));
+                    Log.w(TAG, "rolls.json corrupt, recovered from backup");
+                    try {
+                        saveLocked(ctx);
+                    } catch (Throwable ignored) {
+                        // The backup is loaded; healing the main file is
+                        // best-effort and retried on the next save.
+                    }
+                    return;
+                } catch (Throwable ignored) {
+                    // The backup is broken too: fall through to the
+                    // original error below.
+                }
+            }
             throw new IOException("胶卷记录损坏，无法读取（" + f.getAbsolutePath() + "）", e);
+        }
+    }
+
+    private static void loadIndexText(String text) throws JSONException {
+        final JSONObject root = new JSONObject(text);
+        final JSONArray arr = root.optJSONArray("rolls");
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            rolls.add(FilmRoll.fromJson(arr.getJSONObject(i)));
         }
     }
 
@@ -406,8 +460,48 @@ public final class FilmRollStore {
                 }
             }
         }
+        // Phase 6: before the rename, copy the previous index to
+        // rolls.json.bak, so a corrupt rolls.json can fall back to the
+        // last good one instead of losing all five rolls at once (see
+        // loadLocked). A failed backup never fails the save itself. The
+        // .bak is a runtime file and is never committed.
+        if (dst.exists()) {
+            try {
+                copyFile(dst, new File(dir, INDEX + ".bak"));
+            } catch (Throwable t) {
+                Log.w(TAG, "rolls.json backup failed, saving anyway: " + t);
+            }
+        }
         if (!tmp.renameTo(dst)) {
             throw new IOException("胶卷记录保存失败（rename）");
+        }
+    }
+
+    private static void copyFile(File src, File dst) throws IOException {
+        FileInputStream in = null;
+        FileOutputStream out = null;
+        try {
+            in = new FileInputStream(src);
+            out = new FileOutputStream(dst);
+            final byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            out.getFD().sync();
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -698,6 +792,26 @@ public final class FilmRollStore {
             final FilmRoll roll = getRollLocked(rollId);
             if (roll == null) throw new IllegalStateException("胶卷不存在。");
             roll.developDone = done;
+            saveLocked(ctx);
+        }
+    }
+
+    /** Phase 6 (D2): record the conditions a develop run started with,
+     *  once, on a fresh start. Called only from DarkroomActivity
+     *  .startDevelop when the roll is READY_TO_DEVELOP; a resume
+     *  (DEVELOPING) never calls it, so the snapshot keeps the first
+     *  run's conditions. */
+    public static void setDevelopSnapshot(Context ctx, String rollId, float devTempC,
+                                          String weatherCondition, float weatherTempC,
+                                          String weatherPeriod) throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            roll.devTempC = devTempC;
+            roll.weatherCondition = weatherCondition;
+            roll.weatherTempC = weatherTempC;
+            roll.weatherPeriod = weatherPeriod;
             saveLocked(ctx);
         }
     }

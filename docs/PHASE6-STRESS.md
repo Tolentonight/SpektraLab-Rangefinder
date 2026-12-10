@@ -1,7 +1,7 @@
-# Phase 6：真机压测与收尾优化（第一批）
+# Phase 6：真机压测与收尾优化（第一批 + 第二批 + Scheme A）
 
 分支：`phase-6/regression-stress`（从 `phase-5/defects @ aef5e822` 分出）
-状态：第一批已推，待 CI；第二批（底片缓存清理、批量导出、边界容错）另推。
+状态：第一批已推（774ef6f6，CI #107 三项全绿）；第二批 + Scheme A + 方向修复 + 取景器方向提示 + 水平反馈已合并且待推（一个版本）。
 
 ## 范围说明
 
@@ -98,10 +98,50 @@ H2——预览切了成片没切（成片取逻辑相机最大尺寸，长焦不
 `AvailabilityCallback` 热插拔重建；单相机打不开标记不可用不崩溃；
 LEGACY 机器单独降级；前摄留位置只填后摄。
 
-## 第二批（待做）
+## 第二批（已写完，待推）
 
-- 已冲洗胶卷详情页加“清理本卷原始底片缓存（保留已出成片）”按钮，显示
-  可释放空间。
-- 单张/整卷批量导出至系统相册（保留 EXIF 与胶卷/天气备注）。
-- 边界容错：存储不足提醒、冲洗中途被杀重启自动恢复进度（恢复链已有，
-  待补 `rolls.json` 备份与多卷 DEVELOPING 认领）、权限动态拒绝提示。
+D1 底片缓存清理：已冲洗胶卷详情页就是暗房页（DarkroomActivity——
+货架只列卷、NegativesActivity 只管底片，两者都不是详情页）。暗房页
+DEVELOPED 时在确认按钮下方显示“原始底片共 X · 成片已在相册，不受影响”，
+按钮文案“清理本卷原始底片缓存（保留已出成片）”；点按弹暗房同款
+M3SheetView 底部确认页（删几张、多少空间、成片不受影响、删后不可重冲），
+确认后工作线程调已有 `FilmRollStore.clearFrameOriginals`（原子写），
+只删私有目录 latent originals，失败帧单独计数并 toast；已清过的卷
+按钮置灰显示“已清理”。货架底片大小显示走 `rollOriginalsBytes`，清理后
+下次刷新自动变 0，无需单独改货架。
+
+D2 批量导出：语义定死——导出 latent originals（DNG/JPEG），不是已在
+相册的成片。单张从底片管理页（NegativesActivity，恰好选一张时启用），
+整卷从暗房页一键导出。新 `NegativeExport.java`：文件字节原样复制（不重
+编码，原片 EXIF 保留）；JPEG 在 cacheDir 暂存副本上写 EXIF
+ImageDescription（写不上则 UserComment），备注=胶卷名/相纸/冲洗温度/
+天气快照（只写已有字段；温度与天气是导出时当前值，卷上不存）；DNG
+ExifInterface 写不进去，只保留原文件字节。MediaStore 写入沿用
+`FilmRenderService.saveToAlbum` 的写法（IS_PENDING、Pictures/SpektraLab
+优先、Downloads 兜底、失败删半截行）。已清帧跳过，完成后 toast 成功/
+跳过/失败数。
+
+D3 边界容错：
+- 存储：新 `StorageGuard.java`——`StatFs` 查 data 分区；一卷估算=已拍帧
+  平均大小×卷长，未拍过按 80MB/张；可用小于一卷估算则弹暗房风提示并
+  阻止开始冲洗（送冲确认页 + startDevelop 双重拦截）；小于 500MB 则
+  相机页与暗房页常驻提示条。阈值写成常量
+  （`LOW_STORAGE_WARN_BYTES` = 500MB、`BYTES_PER_FRAME_FALLBACK` = 80MB）。
+  StatFs 读不到时不拦截（fail-open）。
+- `rolls.json` 备份：`FilmRollStore.saveLocked` 每次 rename 前把旧索引拷
+  一份 `.bak`；`loadLocked` 主文件 JSON 损坏时回退备份并顺手修复主文件，
+  备份也损坏才抛错。备份失败不影响保存本身。
+- 多卷 DEVELOPING 认领：`DevelopService` 改成恢复所有 DEVELOPING 卷，
+  串行排队（静态队列 + 锁，跑完一卷 drain 下一卷；取消的卷已由暗房重置
+  为 READY，drain 时按状态过滤不重跑；取消非运行卷不再 stopSelf；服务
+  销毁后不再起新 worker，等 START_STICKY 空 intent 从 store 重认领）。
+  串行约束不变——同时只跑一个 worker。
+- 权限：新 `PermissionRationale.java`——首次直接弹系统框；拒绝后再触发
+  先弹暗房风解释页（为什么要、拒绝会怎样），“去设置”跳应用详情页，
+  “重新申请权限”再弹系统框；永久拒绝（问过 + shouldShow 为 false 且
+  未授权）不再弹系统框，只给去设置入口。已接入三处：相机页相机权限
+  （+ onResume 重查，设置里给了回来就能开）、暗房页定位权限、编辑器
+  相册读取权限；requestCode 不变，原有 onRequestPermissionsResult 照
+  常收。通知权限未接入：全库无 POST_NOTIFICATIONS 申请点（通知是
+  best-effort）；相册写入权限未接入：API 29+ 写自家 MediaStore 文件不
+  需要。

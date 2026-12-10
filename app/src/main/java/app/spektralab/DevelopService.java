@@ -98,7 +98,26 @@ public class DevelopService extends Service {
     public static volatile String error;
 
     private volatile boolean stopRequested = false;
-    private Thread worker;
+    /** Volatile: drainQueueOrStop assigns this from the worker thread,
+     *  onStartCommand reads it on the main thread -- a plain field would
+     *  let the main thread keep seeing a dead worker and start a second
+     *  one, breaking the one-scan-at-a-time rule. */
+    private volatile Thread worker;
+
+    /** Phase 6: rolls waiting for their turn. The scan must stay serial --
+     *  one frame, one engine, one worker -- so when several DEVELOPING
+     *  rolls need recovery they are queued and drained one at a time
+     *  instead of starting parallel workers. The queue is static so it
+     *  survives the service being recreated in the same process
+     *  (START_STICKY restart). */
+    private static final Object QUEUE_LOCK = new Object();
+    private static final java.util.ArrayDeque<String> pendingDevelopRolls =
+            new java.util.ArrayDeque<>();
+
+    /** True once onDestroy has run: the service must not start a new
+     *  worker after that -- the START_STICKY null-intent restart
+     *  re-enqueues from the store instead. */
+    private volatile boolean destroyed = false;
 
     public static void start(Context ctx, String rollId) {
         final Intent i = new Intent(ctx, DevelopService.class);
@@ -162,28 +181,34 @@ public class DevelopService extends Service {
         // quietly. A cancel is the one path that must never come back:
         // it stays START_NOT_STICKY and the roll is reset by its caller.
         if (intent == null) {
-            final String resumeRoll = findDevelopingRoll();
-            if (resumeRoll == null) {
+            final List<String> resumeRolls = findDevelopingRolls();
+            if (resumeRolls.isEmpty()) {
                 stopSelf();
                 return START_STICKY;
             }
             if (worker != null && worker.isAlive()) return START_STICKY;
+            // Phase 6: resume every DEVELOPING roll, one at a time -- the
+            // newest starts now, the rest wait in the queue.
+            for (int i = 1; i < resumeRolls.size(); i++) {
+                enqueueRoll(resumeRolls.get(i));
+            }
             stopRequested = false;
             startFg(buildNotification("冲洗准备中…", true));
-            worker = new Thread(() -> runDevelop(resumeRoll), "develop-worker");
+            worker = new Thread(() -> runDevelop(resumeRolls.get(0)), "develop-worker");
             worker.start();
             return START_STICKY;
         }
         if (ACTION_CANCEL.equals(intent.getAction())) {
             // Phase 4: stop a running develop. The worker exits at its
             // next check and the roll reset is the caller's job (see
-            // cancel()); when no worker is running there is nothing to
-            // stop, so the service stops itself.
+            // cancel()). Phase 6: cancelling a roll that is NOT running
+            // must not stop the service -- another roll may be
+            // developing, or queued behind it.
             final String cancelRoll = intent.getStringExtra(EXTRA_ROLL_ID);
             if (worker != null && worker.isAlive()
                     && cancelRoll != null && cancelRoll.equals(currentRollId)) {
                 stopRequested = true;
-            } else {
+            } else if (worker == null || !worker.isAlive()) {
                 stopSelf();
             }
             return START_NOT_STICKY;
@@ -193,7 +218,13 @@ public class DevelopService extends Service {
         }
         final String rollId = intent.getStringExtra(EXTRA_ROLL_ID);
         if (rollId == null) return START_STICKY;
-        if (worker != null && worker.isAlive()) return START_STICKY; // one scan at a time
+        if (worker != null && worker.isAlive()) {
+            // Phase 6: one scan at a time. A second roll waits in the
+            // queue instead of being dropped; a repeat tap for the
+            // running roll is a no-op.
+            if (!rollId.equals(currentRollId)) enqueueRoll(rollId);
+            return START_STICKY;
+        }
         stopRequested = false;
         startFg(buildNotification("冲洗准备中…", true));
         worker = new Thread(() -> runDevelop(rollId), "develop-worker");
@@ -201,20 +232,101 @@ public class DevelopService extends Service {
         return START_STICKY;
     }
 
-    /** The roll that was developing when the service died, if any: the
-     *  newest DEVELOPING roll in the store, or null. Used by the null-
-     *  intent restart path; any store failure means "nothing to resume". */
-    private String findDevelopingRoll() {
+    /** Every DEVELOPING roll in the store, newest first, or empty. Used
+     *  by the null-intent restart path; any store failure means "nothing
+     *  to resume". */
+    private List<String> findDevelopingRolls() {
+        final List<String> ids = new ArrayList<>();
         try {
             FilmRollStore.init(this);
             for (FilmRollStore.FilmRoll roll : FilmRollStore.listRolls(this)) {
                 if (FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
-                    return roll.rollId;
+                    ids.add(roll.rollId);
                 }
             }
         } catch (Throwable ignored) {
         }
-        return null;
+        return ids;
+    }
+
+    /** Queue a roll for (re)develop, unless it is already queued or is
+     *  the roll currently running. */
+    private static void enqueueRoll(String rollId) {
+        if (rollId == null) return;
+        synchronized (QUEUE_LOCK) {
+            if (!pendingDevelopRolls.contains(rollId)
+                    && !rollId.equals(currentRollId)) {
+                pendingDevelopRolls.addLast(rollId);
+            }
+        }
+    }
+
+    /** Take the next queued roll that still wants developing, or null
+     *  when the queue is drained. A cancelled roll was reset to READY by
+     *  its caller and must not restart, so it is dropped here. When the
+     *  store cannot be read the roll is put back and the drain stops --
+     *  nothing starts on an unreadable store, and a later restart
+     *  re-enqueues it from the store. */
+    private String nextQueuedRoll() {
+        while (true) {
+            final String rollId;
+            synchronized (QUEUE_LOCK) {
+                rollId = pendingDevelopRolls.poll();
+            }
+            if (rollId == null) return null;
+            try {
+                FilmRollStore.init(this);
+                final FilmRollStore.FilmRoll roll =
+                        FilmRollStore.getRoll(this, rollId);
+                if (roll != null
+                        && FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                    return rollId;
+                }
+            } catch (Throwable ignored) {
+                synchronized (QUEUE_LOCK) {
+                    pendingDevelopRolls.addFirst(rollId);
+                }
+                return null;
+            }
+            // Cancelled (READY) or gone: drop it and try the next one.
+        }
+    }
+
+    /** Start the next queued roll, or stop the service when the queue is
+     *  drained. Called from the worker thread at the end of every run
+     *  (success, failure, or interruption). */
+    private void drainQueueOrStop() {
+        if (destroyed) return;
+        final String next = nextQueuedRoll();
+        if (next == null) {
+            // Keep the completion notification visible.
+            stopForeground(false);
+            stopSelf();
+            return;
+        }
+        stopRequested = false;
+        startFg(buildNotification("冲洗准备中…", true));
+        worker = new Thread(() -> runDevelop(next), "develop-worker");
+        worker.start();
+    }
+
+    /** A run that was stopped mid-way: the roll is still DEVELOPING, so
+     *  put it back in the queue behind the others and continue with the
+     *  next one. A roll the user cancelled was already reset to READY by
+     *  the darkroom, so the store check keeps a cancelled roll from
+     *  coming back. */
+    private void requeueInterruptedRollAndDrain() {
+        try {
+            FilmRollStore.init(this);
+            final FilmRollStore.FilmRoll roll =
+                    FilmRollStore.getRoll(this, currentRollId);
+            if (roll != null
+                    && FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                enqueueRoll(currentRollId);
+            }
+        } catch (Throwable ignored) {
+        }
+        drainQueueOrStop();
     }
 
     @Override
@@ -224,6 +336,7 @@ public class DevelopService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         stopRequested = true;
         super.onDestroy();
     }
@@ -272,7 +385,7 @@ public class DevelopService extends Service {
             // caller already reset it to READY_TO_DEVELOP.
             if (stopRequested) {
                 phase = "";
-                stopSelf();
+                requeueInterruptedRollAndDrain();
                 return;
             }
             FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPING);
@@ -320,7 +433,7 @@ public class DevelopService extends Service {
                     // stale phase so the page does not keep showing a
                     // countdown that will never finish.
                     phase = "";
-                    stopSelf();
+                    requeueInterruptedRollAndDrain();
                     return;
                 }
                 FilmRollStore.setDevelopDone(this, rollId, true);
@@ -340,7 +453,7 @@ public class DevelopService extends Service {
             for (FilmRollStore.ShotFrame frame : frames) {
                 if (stopRequested) {
                     phase = "";
-                    stopSelf();
+                    requeueInterruptedRollAndDrain();
                     return;
                 }
                 if (frame.finishedUri != null) {
@@ -366,7 +479,7 @@ public class DevelopService extends Service {
             }
             if (stopRequested) {
                 phase = "";
-                stopSelf();
+                requeueInterruptedRollAndDrain();
                 return;
             }
             FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPED);
@@ -376,8 +489,7 @@ public class DevelopService extends Service {
             fail("冲洗中断（" + t.getMessage() + "）。已扫的已保留，可重新开始。");
             return;
         }
-        stopForeground(false); // keep the completion notification visible
-        stopSelf();
+        drainQueueOrStop();
     }
 
     /** Loud failure: the roll stays DEVELOPING with scanned frames recorded. */
@@ -385,8 +497,7 @@ public class DevelopService extends Service {
         error = message;
         phase = "failed";
         updateNotificationFinal("冲洗失败：" + message);
-        stopForeground(false);
-        stopSelf();
+        drainQueueOrStop();
     }
 
     private void updateNotification(String text) {

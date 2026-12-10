@@ -32,7 +32,11 @@ import android.view.View;
  *       with a centre dot, rotated by the device's roll angle (from
  *       the accelerometer, smoothed), so it stays level with the
  *       horizon while the phone tilts. An angle badge sits at the
- *       bottom-right (e.g. "+3.5°").</li>
+ *       bottom-right (e.g. "+3.5°"). Phase 6: when the roll enters
+ *       level (see LEVEL_ENTER_DEG / LEVEL_EXIT_DEG) the line and
+ *       the dot turn green, and the activity is told once through
+ *       OnLevelOkListener (it buzzes on entry) -- the overlay itself
+ *       never vibrates.</li>
  * </ul>
  *
  * <p>The view never consumes touches (no onTouchEvent override, not
@@ -50,6 +54,33 @@ public class CameraOverlayView extends View {
     private boolean levelEnabled = false;
     /** Smoothed roll, in degrees (positive = tilted right). */
     private float rollDeg = 0f;
+
+    /** Phase 6 level feedback: the line and the dot turn this green
+     *  while the roll is level (Material Green 500 -- it reads on
+     *  bright sky and dark night alike, and green is the universal
+     *  "level" signal). */
+    private static final int LEVEL_OK_COLOR = 0xFF4CAF50;
+    /** Phase 6 level feedback, hysteresis: the roll counts as level
+     *  once it is within 1° of the horizon, and only stops counting
+     *  once it is past 2°. The 1° dead band between the two sits far
+     *  above the sensor noise (~0.1-0.3°, and the roll is low-passed
+     *  on top of that), so the line cannot flicker green at the
+     *  boundary and the buzz cannot fire twice for one levelling. */
+    private static final float LEVEL_ENTER_DEG = 1.0f;
+    private static final float LEVEL_EXIT_DEG = 2.0f;
+    /** True while the roll is level (see the hysteresis above). */
+    private boolean levelOk = false;
+    /** Phase 6 level feedback: told once on each level entry and
+     *  exit (never repeatedly while level is held). Set by the
+     *  activity; the activity buzzes on entry. */
+    public interface OnLevelOkListener {
+        void onLevelOk(boolean levelOk);
+    }
+    private OnLevelOkListener onLevelOkListener;
+
+    public void setOnLevelOkListener(OnLevelOkListener listener) {
+        this.onLevelOkListener = listener;
+    }
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -104,13 +135,28 @@ public class CameraOverlayView extends View {
 
     public void setLevelEnabled(boolean levelEnabled) {
         this.levelEnabled = levelEnabled;
+        if (!levelEnabled) {
+            // The sensor is unregistered with the switch, so no more
+            // roll arrives: drop the level state, so re-enabling
+            // re-arms the entry buzz instead of resuming a stale one.
+            levelOk = false;
+        }
         invalidate();
     }
 
     /** Feed the roll angle (degrees). Low-passed here; redraws only when
      *  the smoothed value actually moved, so a 60 Hz sensor stream does
      *  not repaint the overlay 60 times a second for nothing.
-     *  postInvalidate: the sensor callback may arrive off the UI thread. */
+     *  postInvalidate: the sensor callback may arrive off the UI thread.
+     *
+     *  <p>Phase 6 level feedback: the level state is evaluated on the
+     *  smoothed roll with hysteresis (enter within 1°, leave past 2°)
+     *  and the listener is told only on a transition -- never while
+     *  level is held, so the entry buzz fires exactly once per
+     *  levelling. The notification is posted (the sensor callback
+     *  may arrive off the UI thread), carrying the transition's own
+     *  value, not the field's -- a later transition must not rewrite
+     *  an earlier one still in the queue. */
     public void setRoll(float deg) {
         final float next = rollDeg * 0.8f + deg * 0.2f;
         if (Math.abs(next - rollDeg) > 0.15f) {
@@ -118,6 +164,18 @@ public class CameraOverlayView extends View {
             postInvalidate();
         } else {
             rollDeg = next;
+        }
+        final boolean nowOk = levelOk
+                ? Math.abs(rollDeg) <= LEVEL_EXIT_DEG
+                : Math.abs(rollDeg) <= LEVEL_ENTER_DEG;
+        if (nowOk != levelOk) {
+            levelOk = nowOk;
+            final boolean report = nowOk;
+            post(() -> {
+                if (onLevelOkListener != null) {
+                    onLevelOkListener.onLevelOk(report);
+                }
+            });
         }
     }
 
@@ -217,8 +275,13 @@ public class CameraOverlayView extends View {
         }
 
         // --- level line (flat primary, centre dot, angle badge) ---
+        // Phase 6: green while the roll is level (see LEVEL_OK_COLOR);
+        // the line and the dot share this colour, so one change covers
+        // both. The switch is instant -- no animation, so the green
+        // reads as a state, not a transition.
         if (levelEnabled) {
-            final int level = theme != null ? theme.primary : 0xFFFFFFFF;
+            final int level = levelOk ? LEVEL_OK_COLOR
+                    : theme != null ? theme.primary : 0xFFFFFFFF;
             final float cx = w / 2f;
             final float cy = h / 2f;
             final float half = w * 0.3f;

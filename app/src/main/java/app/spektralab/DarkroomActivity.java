@@ -91,6 +91,13 @@ public class DarkroomActivity extends Activity {
     private TextView cancelButton;
     private TextView redevelopButton;
     private TextView confirmButton;
+    /** Phase 6 (D3): persistent low-storage strip under the title strip. */
+    private TextView storageBanner;
+    /** Phase 6 (D1/D2): the DEVELOPED roll's originals row -- size line,
+     *  whole-roll export button, cleanup button. */
+    private TextView negativesInfo;
+    private TextView clearNegativesButton;
+    private TextView exportRollButton;
     private boolean heaterTracking = false;
     private int lastHeaterStep = -1;
 
@@ -193,11 +200,15 @@ public class DarkroomActivity extends Activity {
         // worker is running (the service was killed while the app was
         // away), resume it at once -- returning to this page must not
         // leave the countdown frozen until the user taps "continue".
+        // Phase 6: when another roll's worker is running, the viewed
+        // roll waits in the queue instead of being dropped -- the
+        // service starts it when its turn comes.
         final FilmRollStore.FilmRoll viewed = viewedRoll();
         if (viewed != null
                 && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
-                && !"developing".equals(DevelopService.phase)
-                && !"scanning".equals(DevelopService.phase)) {
+                && (!viewed.rollId.equals(DevelopService.currentRollId)
+                || (!"developing".equals(DevelopService.phase)
+                && !"scanning".equals(DevelopService.phase)))) {
             DevelopService.start(this, viewed.rollId);
         }
     }
@@ -267,6 +278,19 @@ public class DarkroomActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, dp(4));
         stripLp.setMargins(0, dp(12), 0, dp(16));
         content.addView(strip, stripLp);
+
+        // Phase 6 (D3): low-storage strip -- hidden unless free space
+        // drops below the banner threshold; refresh() keeps it current.
+        storageBanner = new TextView(this);
+        storageBanner.setTextSize(13);
+        storageBanner.setTextColor(theme.onErrorContainer);
+        storageBanner.setBackground(cardBg(theme.errorContainer, dp(12)));
+        storageBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
+        storageBanner.setVisibility(View.GONE);
+        final LinearLayout.LayoutParams bannerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        bannerLp.bottomMargin = dp(12);
+        content.addView(storageBanner, bannerLp);
 
         // Status card: the roll in play, its film/progress, and the
         // countdown or scan state as the detail lines.
@@ -521,6 +545,39 @@ public class DarkroomActivity extends Activity {
         confirmLp.setMargins(0, dp(12), 0, 0);
         content.addView(confirmButton, confirmLp);
 
+        // Phase 6 (D1/D2): the DEVELOPED roll's originals row -- size
+        // line, whole-roll export, cleanup. Visibility is refresh()'s
+        // job; everything starts hidden.
+        negativesInfo = new TextView(this);
+        negativesInfo.setTextSize(13);
+        negativesInfo.setTextColor(theme.onSurfaceVariant);
+        negativesInfo.setPadding(0, dp(16), 0, 0);
+        content.addView(negativesInfo,
+                new LinearLayout.LayoutParams(-1, -2));
+        exportRollButton = actionButton("导出整卷底片到相册",
+                theme.surfaceContainerHighest, theme.onSurface);
+        exportRollButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            exportWholeRoll();
+        });
+        final LinearLayout.LayoutParams exportLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        exportLp.setMargins(0, dp(10), 0, 0);
+        content.addView(exportRollButton, exportLp);
+        clearNegativesButton = actionButton(
+                "清理本卷原始底片缓存（保留已出成片）",
+                theme.surfaceContainerHighest, theme.onSurface);
+        clearNegativesButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            showClearNegativesConfirm();
+        });
+        final LinearLayout.LayoutParams clearLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        clearLp.setMargins(0, dp(10), 0, 0);
+        content.addView(clearNegativesButton, clearLp);
+
         frameGrid = new GridLayout(this);
         frameGrid.setColumnCount(6);
         frameGrid.setPadding(0, dp(16), 0, 0);
@@ -593,6 +650,12 @@ public class DarkroomActivity extends Activity {
         if ("developing".equals(DevelopService.phase)
                 || "scanning".equals(DevelopService.phase)) {
             Toast.makeText(this, "正在冲洗中…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Phase 6 (D3): no room for one more roll -- say so and refuse
+        // to start, instead of dying mid-scan with a full disk.
+        if (!StorageGuard.hasRoomForRoll(this, viewed)) {
+            showStorageBlockSheet(viewed);
             return;
         }
         final boolean resume = FilmRollStore.STATUS_DEVELOPING.equals(viewed.status);
@@ -733,8 +796,254 @@ public class DarkroomActivity extends Activity {
         sheet.show((android.view.ViewGroup) getWindow().getDecorView());
     }
 
-    /** A sheet section title: 13sp bold, onSurfaceVariant, the same
-     *  as the camera settings sheet's. */
+    /** Phase 6 (D3): the storage-block sheet -- how much room is left,
+     *  how much this roll needs, and what to do about it. Same darkroom
+     *  sheet shape as the develop confirm. */
+    private void showStorageBlockSheet(FilmRollStore.FilmRoll viewed) {
+        final long free = Math.max(0, StorageGuard.availableBytes(this));
+        final long need = StorageGuard.estimateRollBytes(viewed);
+        final M3SheetView sheet = new M3SheetView(this);
+        sheet.setTheme(theme);
+        sheet.setDismissOnScrimTap(true);
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setText("存储空间不足");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        title.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(title);
+        final TextView cancel = tonalPill("知道了");
+        cancel.setOnClickListener(v -> sheet.hide());
+        header.addView(cancel);
+        final LinearLayout.LayoutParams headerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        headerLp.bottomMargin = dp(12);
+        content.addView(header, headerLp);
+
+        final TextView body = new TextView(this);
+        body.setText("剩余 " + FilmRollStore.formatSize(free)
+                + "，冲洗本卷约需 " + FilmRollStore.formatSize(need)
+                + "。请先导出底片或清理照片，再回来冲洗。");
+        body.setTextSize(14);
+        body.setTextColor(theme.onSurfaceVariant);
+        body.setLineSpacing(0, 1.35f);
+        content.addView(body, new LinearLayout.LayoutParams(-1, -2));
+
+        sheet.setContent(scroll);
+        sheet.show((android.view.ViewGroup) getWindow().getDecorView());
+    }
+
+    /** Phase 6 (D1): the cleanup confirm sheet -- how many originals,
+     *  how much space, finished photos untouched, no re-develop
+     *  afterwards. Same darkroom sheet shape as the develop confirm. */
+    private void showClearNegativesConfirm() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null
+                || !FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
+            return;
+        }
+        int count = 0;
+        long bytes = 0;
+        for (FilmRollStore.ShotFrame f : viewed.frames) {
+            if (f.originalCleared || f.originalPath == null
+                    || f.originalPath.isEmpty()) {
+                continue;
+            }
+            // Count every uncleared frame, even one whose file is
+            // already gone -- clearFrameOriginals counts that as
+            // cleared too, so the sheet and the result toast agree.
+            count++;
+            final java.io.File file = new java.io.File(f.originalPath);
+            if (file.isFile()) {
+                bytes += file.length();
+            }
+        }
+        if (count == 0) {
+            Toast.makeText(this, "本卷原始底片已清理。",
+                    Toast.LENGTH_SHORT).show();
+            refresh();
+            return;
+        }
+        final int deleteCount = count;
+        final long deleteBytes = bytes;
+        final String rollId = viewed.rollId;
+        final M3SheetView sheet = new M3SheetView(this);
+        sheet.setTheme(theme);
+        sheet.setDismissOnScrimTap(true);
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView title = new TextView(this);
+        title.setText("清理原始底片");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        titleCol.addView(title);
+        final TextView sub = new TextView(this);
+        sub.setText(viewed.name + " · " + deleteCount + " 张");
+        sub.setTextSize(11);
+        sub.setTextColor(theme.onSurfaceVariant);
+        titleCol.addView(sub);
+        header.addView(titleCol);
+        final TextView cancel = tonalPill("取消");
+        cancel.setOnClickListener(v -> sheet.hide());
+        header.addView(cancel);
+        final LinearLayout.LayoutParams headerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        headerLp.bottomMargin = dp(12);
+        content.addView(header, headerLp);
+
+        final TextView body = new TextView(this);
+        body.setText("将删除 " + deleteCount + " 张原始底片（"
+                + FilmRollStore.formatSize(deleteBytes)
+                + "）。成片已在相册，不受影响；删除后本卷不可重冲。");
+        body.setTextSize(14);
+        body.setTextColor(theme.onSurfaceVariant);
+        body.setLineSpacing(0, 1.35f);
+        final LinearLayout.LayoutParams bodyLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        bodyLp.bottomMargin = dp(16);
+        content.addView(body, bodyLp);
+
+        final TextView confirm = actionButton("确认清理",
+                theme.primary, theme.onPrimary);
+        confirm.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            sheet.hide();
+            clearNegatives(rollId);
+        });
+        content.addView(confirm,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        sheet.setContent(scroll);
+        sheet.show((android.view.ViewGroup) getWindow().getDecorView());
+    }
+
+    /** Phase 6 (D1): delete the roll's latent originals on a worker
+     *  thread (file deletes + the atomic store save must never run on
+     *  the UI thread). Only the private originals go -- finishedUri /
+     *  album photos are never touched. A failed delete is logged and
+     *  counted, never silently skipped. */
+    private void clearNegatives(final String rollId) {
+        new Thread(() -> {
+            FilmRollStore.ClearResult outcome = null;
+            String failure = null;
+            try {
+                FilmRollStore.init(DarkroomActivity.this);
+                final FilmRollStore.FilmRoll roll =
+                        FilmRollStore.getRoll(DarkroomActivity.this, rollId);
+                final java.util.Set<Integer> frames = new java.util.HashSet<>();
+                if (roll != null) {
+                    for (FilmRollStore.ShotFrame f : roll.frames) {
+                        if (!f.originalCleared) frames.add(f.frameIndex);
+                    }
+                }
+                outcome = FilmRollStore.clearFrameOriginals(
+                        DarkroomActivity.this, rollId, frames);
+            } catch (Throwable t) {
+                failure = t.getMessage();
+                android.util.Log.w("DarkroomActivity",
+                        "clear negatives failed: " + t);
+            }
+            final FilmRollStore.ClearResult result = outcome;
+            final String error = failure;
+            runOnUiThread(() -> {
+                if (result == null) {
+                    Toast.makeText(DarkroomActivity.this,
+                            "清理失败" + (error == null ? "" : "：" + error)
+                            + "，请重试。", Toast.LENGTH_LONG).show();
+                } else if (result.failed > 0) {
+                    Toast.makeText(DarkroomActivity.this,
+                            "已清理 " + result.cleared + " 张，"
+                            + result.failed + " 张删不掉（"
+                            + FilmRollStore.formatSize(result.freedBytes)
+                            + " 已释放）。", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(DarkroomActivity.this,
+                            "已清理 " + result.cleared + " 张原始底片，释放 "
+                            + FilmRollStore.formatSize(result.freedBytes)
+                            + "。成片不受影响。", Toast.LENGTH_LONG).show();
+                }
+                refresh();
+            });
+        }, "clear-negatives").start();
+    }
+
+    /** Phase 6 (D2): export the whole roll's latent originals to the
+     *  system album, on a worker thread. Cleared frames are skipped;
+     *  the toast reports exported / skipped / failed counts. */
+    private void exportWholeRoll() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null
+                || !FilmRollStore.STATUS_DEVELOPED.equals(viewed.status)) {
+            return;
+        }
+        final String rollId = viewed.rollId;
+        Toast.makeText(this, "正在导出底片…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            NegativeExport.Result outcome = null;
+            String failure = null;
+            try {
+                FilmRollStore.init(DarkroomActivity.this);
+                final FilmRollStore.FilmRoll roll =
+                        FilmRollStore.getRoll(DarkroomActivity.this, rollId);
+                if (roll != null) {
+                    outcome = NegativeExport.exportRoll(
+                            DarkroomActivity.this, roll);
+                }
+            } catch (Throwable t) {
+                failure = t.getMessage();
+                android.util.Log.w("DarkroomActivity",
+                        "export roll failed: " + t);
+            }
+            final NegativeExport.Result result = outcome;
+            final String error = failure;
+            runOnUiThread(() -> {
+                if (result == null && error == null) {
+                    Toast.makeText(DarkroomActivity.this,
+                            "胶卷找不到了。", Toast.LENGTH_SHORT).show();
+                } else if (result == null) {
+                    Toast.makeText(DarkroomActivity.this,
+                            "导出失败：" + error + "，请重试。",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(DarkroomActivity.this,
+                            "已导出 " + result.exported + " 张底片到相册"
+                            + (result.skipped > 0
+                            ? "（跳过 " + result.skipped + " 张已清理）" : "")
+                            + (result.failed > 0
+                            ? "，" + result.failed + " 张失败" : "")
+                            + "。", Toast.LENGTH_LONG).show();
+                }
+                refresh();
+            });
+        }, "export-roll").start();
+    }
     private TextView sheetSectionTitle(String text) {
         final TextView title = new TextView(this);
         title.setText(text);
@@ -801,6 +1110,33 @@ public class DarkroomActivity extends Activity {
             Toast.makeText(this, "正在冲洗中…", Toast.LENGTH_SHORT).show();
             return;
         }
+        // Phase 6 (D3): the same room check as the confirm sheet, in
+        // case this entry point is ever reached without it.
+        if (!StorageGuard.hasRoomForRoll(this, viewed)) {
+            Toast.makeText(this, "存储空间不足，先导出底片或清理照片再冲洗。",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        // Phase 6 (D2): record the develop conditions once, on a fresh
+        // start only (status READY_TO_DEVELOP). A resume (status
+        // DEVELOPING, e.g. after the process was killed) keeps the first
+        // run's snapshot, and the other start paths (onResume
+        // auto-resume, engine warm-up in MainActivity) never record.
+        // A failed write must not block the develop itself.
+        if (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)) {
+            try {
+                final float devTempC = DevelopTemp.currentProfile(this).devTempC;
+                final WeatherSnapshot.Snapshot weather =
+                        WeatherSnapshot.cachedOrFallback(this);
+                FilmRollStore.setDevelopSnapshot(this, viewed.rollId, devTempC,
+                        weather == null ? null : weather.condition,
+                        weather == null ? Float.NaN : weather.tempC,
+                        weather == null ? null : weather.period);
+            } catch (Throwable t) {
+                android.util.Log.w("DarkroomActivity",
+                        "develop snapshot not recorded: " + t);
+            }
+        }
         // No engine gate here: the develop service builds the engine
         // itself when this process has none (FilmRenderService
         // .ensureBound), so a roll must never be refused with "go
@@ -866,9 +1202,15 @@ public class DarkroomActivity extends Activity {
                 if (!isFinishing() && !isDestroyed()) refresh();
             });
         } else if (manual) {
-            requestPermissions(
-                    new String[]{Manifest.permission.ACCESS_COARSE_LOCATION},
-                    REQUEST_LOCATION);
+            // Phase 6 (D3): first ask goes straight to the system
+            // dialog; after a refusal the user gets the explanation
+            // sheet first, and on permanent denial only the settings
+            // entry. The request code is unchanged, so the existing
+            // onRequestPermissionsResult still fires.
+            PermissionRationale.requestPermission(this, theme,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    REQUEST_LOCATION, "需要定位权限",
+                    "定位只用来取你所在地的天气，算冲洗温度。拒绝后仍按默认室温 20°C 冲洗，也可以去设置里再打开。");
         }
     }
 
@@ -1044,6 +1386,47 @@ public class DarkroomActivity extends Activity {
                 && !viewed.developConfirmed;
         redevelopButton.setVisibility(canRewash ? View.VISIBLE : View.GONE);
         confirmButton.setVisibility(canConfirm ? View.VISIBLE : View.GONE);
+
+        // Phase 6 (D3): the low-storage strip. The 500 ms poll keeps it
+        // current without any extra timer.
+        if (viewed != null && StorageGuard.isLowStorage(this)) {
+            final long free = StorageGuard.availableBytes(this);
+            storageBanner.setText("存储空间不足（剩余 "
+                    + FilmRollStore.formatSize(Math.max(0, free))
+                    + "），请先导出底片或清理照片，免得冲洗到一半没地方写。");
+            storageBanner.setVisibility(View.VISIBLE);
+        } else {
+            storageBanner.setVisibility(View.GONE);
+        }
+
+        // Phase 6 (D1/D2): the DEVELOPED roll's originals row. The size
+        // is the sum of the frames that still have an original; a
+        // cleared roll shows the button greyed as "已清理".
+        final boolean developed = viewed != null
+                && FilmRollStore.STATUS_DEVELOPED.equals(viewed.status);
+        long originalsBytes = 0;
+        if (developed) {
+            try {
+                originalsBytes =
+                        FilmRollStore.rollOriginalsBytes(this, viewed.rollId);
+            } catch (Throwable ignored) {
+            }
+        }
+        negativesInfo.setVisibility(developed ? View.VISIBLE : View.GONE);
+        exportRollButton.setVisibility(
+                developed && originalsBytes > 0 ? View.VISIBLE : View.GONE);
+        clearNegativesButton.setVisibility(
+                developed ? View.VISIBLE : View.GONE);
+        if (developed) {
+            negativesInfo.setText("原始底片共 "
+                    + FilmRollStore.formatSize(originalsBytes)
+                    + " · 成片已在相册，不受影响");
+            clearNegativesButton.setEnabled(originalsBytes > 0);
+            clearNegativesButton.setAlpha(originalsBytes > 0 ? 1f : 0.45f);
+            clearNegativesButton.setText(originalsBytes > 0
+                    ? "清理本卷原始底片缓存（保留已出成片）"
+                    : "原始底片已清理");
+        }
 
         if (viewed != null && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             if (liveDeveloping && "developing".equals(DevelopService.phase)) {

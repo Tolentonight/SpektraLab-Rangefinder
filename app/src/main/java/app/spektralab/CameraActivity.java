@@ -33,7 +33,10 @@ import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.ExifInterface;
 import android.media.Image;
 import android.media.ImageReader;
 import android.net.Uri;
@@ -49,6 +52,7 @@ import android.util.Size;
 import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.OrientationEventListener;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -122,6 +126,8 @@ public class CameraActivity extends Activity {
      *  "取景中" text is gone; the roll states live in the preview
      *  window now. */
     private TextView statusPill;
+    /** Phase 6 (D3): persistent low-storage strip under the top bar. */
+    private TextView storageBanner;
 
     /** Phase 4 tactile camera page. Top bar: flash slider | engine
      *  switch | gear button. Viewfinder: housing + rounded screen +
@@ -297,6 +303,66 @@ public class CameraActivity extends Activity {
     /** Phase 6: serialises lens-diag file writes (main thread for the
      *  header, camera thread for the switch/still lines). */
     private static final Object LENS_DIAG_LOCK = new Object();
+    /** Phase 6 Scheme A: the lens behind each zoom segment, aligned
+     *  with zoomRatios. zoomPhysicalIds[i] is the physical camera id
+     *  of mainId that segment routes to (null when the segment has no
+     *  physical lens -- the logical camera itself, or a lens only
+     *  reachable another way). zoomDirectIds[i] is a standalone rear
+     *  camera id whose focal matches the segment (only when there is
+     *  no physical id); that lens is reached by opening the camera
+     *  directly, never through the logical camera. Both are built in
+     *  resolveZoomLenses from the equivalent focals -- never hardcoded
+     *  ids or ratios. */
+    private String[] zoomPhysicalIds;
+    private String[] zoomDirectIds;
+    /** Phase 6 Scheme A: the physical id the current session routes
+     *  to (null = the logical camera itself, no routing), and that
+     *  lens's characteristics (null when not routing). */
+    private String routedPhysicalId;
+    private CameraCharacteristics routedLensChars;
+    /** Phase 6 Scheme A: the characteristics of the lens behind the
+     *  current shot -- the routed or directly opened lens's, else the
+     *  logical camera's. readCaps' session-level caps (EV, ISO, AWB)
+     *  stay the logical camera's; only the per-lens fields (active
+     *  array, flash, RAW, AF modes, sensor orientation) follow this. */
+    private CameraCharacteristics activeLensChars;
+    /** Phase 6 Scheme A, direct-open fallback: the standalone camera
+     *  id currently open as the camera (null when the logical camera
+     *  is open). */
+    private String directCameraId;
+    /** Phase 6 Scheme A: direct-open ids that failed once in this
+     *  visit -- never retried, so a blocked id cannot loop. */
+    private final java.util.HashSet<String> directOpenFailed =
+            new java.util.HashSet<>();
+    /** Phase 6 Scheme A: a direct open is in flight, and its target
+     *  id (cleared by closeCamera, so a stale callback cannot reopen
+     *  after the page went away). */
+    private boolean directOpenInFlight = false;
+    private String directOpenTarget = null;
+    /** Phase 6 Scheme A: a routed session already fell back to the
+     *  legacy logical session once (see newSessionStateCallback) --
+     *  the fallback runs at most once per routed session. Reset
+     *  whenever a new lens is routed. */
+    private boolean routedFallbackTried = false;
+    /** Phase 6 orientation: the device's real orientation from an
+     *  OrientationEventListener, in listener degrees -- 0 natural
+     *  portrait, 90 left side at the top, 180 upside down, 270 right
+     *  side at the top (see the Android reference: the value grows
+     *  counter-clockwise from natural). Volatile: the listener writes
+     *  on the main thread, jpegOrientation reads on the camera thread.
+     *  The page is portrait-locked, so the display rotation this used
+     *  to read was always 0 -- the orientation below is the only
+     *  thing that knows the phone is sideways. */
+    private OrientationEventListener deviceOrientationListener;
+    private volatile int deviceOrientationBucket = 0;
+    private boolean orientationBucketInit = false;
+    /** Phase 6 orientation: the ExifInterface orientation of the
+     *  still in flight, snapshotted in doStillCapture -- writeDng
+     *  reads it later, when the phone may already have moved. */
+    private int stillDngOrientation = ExifInterface.ORIENTATION_NORMAL;
+    /** Phase 6: the viewfinder's output-direction indicator (see
+     *  OutputDirectionView), top-centre inside the preview. */
+    private OutputDirectionView directionIndicator;
     private Surface previewSurface;
     /** Detail pass: the Fotufilm catalog, read once per page, for the
      *  engine-2 film button and its display names. */
@@ -411,6 +477,17 @@ public class CameraActivity extends Activity {
             accelerometer = sensorManager.getDefaultSensor(
                     Sensor.TYPE_ACCELEROMETER);
         }
+        // Phase 6 orientation: the device's real orientation, for the
+        // capture orientation and the viewfinder direction indicator.
+        // SENSOR_DELAY_UI is fast enough for a four-bucket indicator
+        // and cheap enough to leave running while the page is resumed.
+        deviceOrientationListener = new OrientationEventListener(
+                this, SensorManager.SENSOR_DELAY_UI) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                CameraActivity.this.onDeviceOrientationChanged(orientation);
+            }
+        };
         // Phase 2: the mode switch (now in this page's settings panel, not
         // the home pill) and the film the next immediate render -- or the
         // next roll -- starts on, for the active engine. The Fotufilm
@@ -454,8 +531,15 @@ public class CameraActivity extends Activity {
             permissionGranted = true;
             startCameraWhenReady();
         } else {
-            requestPermissions(new String[]{Manifest.permission.CAMERA},
-                    REQUEST_CAMERA_PERMISSION);
+            // Phase 6 (D3): first ask goes straight to the system
+            // dialog; after a refusal the user gets the explanation
+            // sheet first, and on permanent denial only the settings
+            // entry. The request code is unchanged, so the existing
+            // onRequestPermissionsResult still fires.
+            PermissionRationale.requestPermission(this, null,
+                    Manifest.permission.CAMERA, REQUEST_CAMERA_PERMISSION,
+                    "需要相机权限",
+                    "没有相机权限就没法取景和拍摄。去设置里打开相机权限后，重新进入相机页即可拍摄。");
         }
     }
 
@@ -463,6 +547,14 @@ public class CameraActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        // Phase 6 (D3): the user may have granted the camera permission
+        // in Settings and come back -- re-check before deciding whether
+        // the camera can open.
+        if (!permissionGranted
+                && checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) {
+            permissionGranted = true;
+        }
         // Phase 6: do not re-open while an open is already in flight --
         // the permission result and onResume can both fire for one
         // resume, and the second startCamera used to race the first
@@ -471,6 +563,7 @@ public class CameraActivity extends Activity {
             startCameraWhenReady();
         }
         syncAllControls();
+        updateOrientationListener();
         refreshRollUi();
     }
 
@@ -478,12 +571,19 @@ public class CameraActivity extends Activity {
     protected void onPause() {
         resumed = false;
         updateLevelSensor();
+        updateOrientationListener();
         closeCamera();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        if (deviceOrientationListener != null) {
+            try {
+                deviceOrientationListener.disable();
+            } catch (Throwable ignored) {
+            }
+        }
         if (soundPool != null) {
             try {
                 soundPool.release();
@@ -553,6 +653,23 @@ public class CameraActivity extends Activity {
         topLp.bottomMargin = dp(10);
         mainCol.addView(topBar, topLp);
 
+        // Phase 6 (D3): low-storage strip -- hidden unless free space
+        // drops below the banner threshold; refreshRollUi() keeps it
+        // current. Tactile error colours so it reads on any skin.
+        storageBanner = new TextView(this);
+        storageBanner.setTextSize(13);
+        storageBanner.setTextColor(theme.onErrorContainer);
+        final GradientDrawable bannerBg = new GradientDrawable();
+        bannerBg.setColor(theme.errorContainer);
+        bannerBg.setCornerRadius(dp(12));
+        storageBanner.setBackground(bannerBg);
+        storageBanner.setPadding(dp(14), dp(9), dp(14), dp(9));
+        storageBanner.setVisibility(View.GONE);
+        final LinearLayout.LayoutParams bannerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        bannerLp.bottomMargin = dp(10);
+        mainCol.addView(storageBanner, bannerLp);
+
         flashSlider = new TactileFlashSliderView(this);
         flashSlider.setTheme(theme);
         flashSlider.setState(CameraSettings.getFlash(this));
@@ -620,6 +737,11 @@ public class CameraActivity extends Activity {
 
         overlayView = new CameraOverlayView(this);
         overlayView.setTheme(theme);
+        // Phase 6 level feedback: one buzz on entering level (the
+        // overlay reports each entry once; see CameraOverlayView).
+        overlayView.setOnLevelOkListener(ok -> {
+            if (ok) buzz(15);
+        });
         screen.addView(overlayView, new FrameLayout.LayoutParams(-1, -1));
 
         // One compact badge (top-left): engine + film, 10sp, dark
@@ -633,6 +755,21 @@ public class CameraActivity extends Activity {
         badgeLp.leftMargin = dp(12);
         badgeLp.topMargin = dp(12);
         screen.addView(vfBadge, badgeLp);
+
+        // Phase 6: the output-direction indicator (top-centre): a
+        // triangle pointing at the finished photo's "up" + the
+        // "照片输出方向" label. Driven by the same
+        // OrientationEventListener bucket as the capture orientation,
+        // so it can never disagree with the finished photo. Top-left
+        // is the film badge, bottom-centre the status pill -- the
+        // centre top is free, and the indicator is small enough not
+        // to cover the subject.
+        directionIndicator = new OutputDirectionView(this);
+        final FrameLayout.LayoutParams dirLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        dirLp.topMargin = dp(12);
+        screen.addView(directionIndicator, dirLp);
 
         // Transient capture states ("拍摄中…", "渲染中…", failures) as
         // a pill overlaid at the bottom of the viewfinder; hidden while
@@ -712,9 +849,7 @@ public class CameraActivity extends Activity {
         zoomSwitch.setTextSizeSp(11);
         zoomSwitch.setLabels(zoomLabels);
         zoomSwitch.setOnSelectedListener(i -> setZoomRatio(zoomRatios[i]));
-        zoomSwitch.setOnDisabledSelectedListener(i -> Toast.makeText(
-                getApplicationContext(), "此设备超广角需系统变焦支持",
-                Toast.LENGTH_SHORT).show());
+        zoomSwitch.setOnDisabledSelectedListener(this::onDisabledZoomSegment);
         syncZoomDisabledSegments();
         zoomRow.addView(zoomSwitch,
                 new LinearLayout.LayoutParams(0, dp(30), 1f));
@@ -1017,6 +1152,19 @@ public class CameraActivity extends Activity {
      *  the shutter is disabled and the status points at the roll page. */
     private void refreshRollUi() {
         if (filmWindow == null || previewWindow == null) return;
+        // Phase 6 (D3): the low-storage strip. refreshRollUi runs on
+        // every resume and after every render, so no extra timer.
+        if (storageBanner != null) {
+            if (StorageGuard.isLowStorage(this)) {
+                final long free = StorageGuard.availableBytes(this);
+                storageBanner.setText("存储空间不足（剩余 "
+                        + FilmRollStore.formatSize(Math.max(0, free))
+                        + "），请先导出底片或清理照片。");
+                storageBanner.setVisibility(View.VISIBLE);
+            } else {
+                storageBanner.setVisibility(View.GONE);
+            }
+        }
         // The transient capture pill hides once the page is idle again.
         if (statusPill != null && !rendering) {
             statusPill.setVisibility(View.GONE);
@@ -1691,19 +1839,36 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** Phase 6: grey out the sub-1x segments on a device whose HAL
-     *  offers no zoom-ratio range. Without the range the HAL cannot
-     *  switch to the ultra-wide lens, so a 0.6x tap silently did
-     *  nothing -- the switch showed 0.6x while the shot stayed 1x.
-     *  The segments stay visible (never hidden) so the layout does not
-     *  shift, and a tap explains instead of selecting. */
+    /** Phase 6: grey out the segments the device cannot use. A
+     *  segment with no lens behind it and no HAL zoom to reach it
+     *  (sub-1x with no zoom-ratio range, or outside the range) stays
+     *  visible (never hidden) so the layout does not shift, and a tap
+     *  explains instead of selecting. The 1x anchor is never greyed:
+     *  it is the camera itself, and the clip keeps it even when the
+     *  HAL range starts above it. Phase 6 Scheme A: a routed segment
+     *  is never greyed (routing bypasses the HAL range -- a 0.6x
+     *  ultra-wide on a device with no zoom-ratio range now works). */
     private void syncZoomDisabledSegments() {
         if (zoomSwitch == null) return;
         final boolean[] disabled = new boolean[zoomRatios.length];
+        final int anchor = anchorSegmentIndex();
         for (int i = 0; i < zoomRatios.length; i++) {
-            disabled[i] = zoomRatios[i] < 1f && zoomRatioRange == null;
+            disabled[i] = !segmentReachable(i) && i != anchor;
         }
         zoomSwitch.setDisabledSegments(disabled);
+    }
+
+    /** A tap on a greyed-out zoom segment: explain why this lens
+     *  cannot be used here. */
+    private void onDisabledZoomSegment(int i) {
+        final String msg;
+        if (zoomRatios != null && i >= 0 && i < zoomRatios.length
+                && zoomRatios[i] < 1f) {
+            msg = "此设备超广角需系统变焦支持";
+        } else {
+            msg = "这个镜头在这台设备上不可用";
+        }
+        Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
     }
 
     /** The dial's steps, clipped to the device's EV range so it never
@@ -1864,12 +2029,29 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** Switch the zoom ratio (Google Camera style). The page never
-     *  changes camera: the ratio goes to the one logical rear camera
-     *  as CONTROL_ZOOM_RATIO when offered (the HAL switches physical
-     *  lenses, including ultra-wide below 1x), otherwise as a centre
-     *  crop for ratios above 1x. */
+    /** Switch the zoom ratio (Google Camera style). Phase 6 Scheme A:
+     *  the ratio goes to the lens behind the segment -- the session
+     *  is routed to that physical lens (see switchLensForZoom), or
+     *  the lens is opened directly, or the HAL zoom below is the only
+     *  switch this device offers. A tap mid-capture is refused: the
+     *  lens switch rebuilds the session, and rebuilding under a
+     *  capture in flight would lose the shot. */
     private void setZoomRatio(float ratio) {
+        if (rendering) {
+            Toast.makeText(getApplicationContext(), "拍摄中，稍后再切镜头",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (cameraOpening) {
+            // The camera is still opening: a lens switch now would
+            // close nothing (no camera yet) and start a second open
+            // while the first is in flight -- the two opens would
+            // fight over one cameraDevice. The stored ratio is left
+            // alone; the tap is simply too early.
+            Toast.makeText(getApplicationContext(), "相机正在打开，稍后再切镜头",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         final float clamped = clampZoom(ratio);
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
@@ -1884,8 +2066,61 @@ public class CameraActivity extends Activity {
         focusTapInFlight = false;
         if (overlayView != null) overlayView.hideFocusBox();
         buzz(15);
+        switchLensForZoom();
+        // The lens may have changed the flash/MF availability; sync
+        // after the switch, not before, so the controls read the new
+        // lens's caps.
         syncAllControls();
         scheduleZoomRefresh();
+    }
+
+    /** Phase 6 Scheme A: move the session to the lens behind the
+     *  current zoomFactor. Three ways to reach a lens, in order:
+     *  route the open session to a physical lens of the logical
+     *  camera (SessionConfiguration + setPhysicalCameraId); open a
+     *  standalone rear camera directly (one attempt, see
+     *  tryDirectOpenLens); or stay on the logical camera with HAL
+     *  zoom. A switch to the lens already behind the shot is a
+     *  no-op -- only the preview refresh below re-issues the
+     *  request. Runs on the main thread. */
+    private void switchLensForZoom() {
+        final int idx = segmentIndexForRatio(zoomFactor);
+        final String physical = idx >= 0 && zoomPhysicalIds != null
+                && idx < zoomPhysicalIds.length ? zoomPhysicalIds[idx] : null;
+        final String direct = idx >= 0 && zoomDirectIds != null
+                && idx < zoomDirectIds.length ? zoomDirectIds[idx] : null;
+        if (physical != null && physical.equals(routedPhysicalId)
+                && directCameraId == null) return;
+        if (direct != null && direct.equals(directCameraId)) return;
+        if (physical == null && direct == null
+                && routedPhysicalId == null && directCameraId == null) return;
+        if (directCameraId != null || direct != null) {
+            // A direct camera is open for another segment, or the
+            // target is a direct camera: reopen from scratch.
+            // startCamera tries the direct open for the target
+            // segment first, else the logical camera.
+            closeCamera();
+            startCamera();
+            return;
+        }
+        if (physical != null && canRoute()) {
+            rebuildSessionForLens(physical);
+            return;
+        }
+        // No routable lens (or routing unavailable on this API level):
+        // the logical session with HAL zoom. Unroute if a route is
+        // active, so the next request does not carry a stale lens.
+        if (routedPhysicalId != null) {
+            rebuildSessionForLens(null);
+        }
+    }
+
+    /** Phase 6 Scheme A: true when a physical-lens session can be
+     *  built. SessionConfiguration (and setPhysicalCameraId) need
+     *  API 28+; below that the HAL zoom below is the only switch. */
+    private boolean canRoute() {
+        return android.os.Build.VERSION.SDK_INT
+                >= android.os.Build.VERSION_CODES.P;
     }
 
     /** Phase 6: zoom throttle. A fast swipe across the segments fires
@@ -1916,7 +2151,16 @@ public class CameraActivity extends Activity {
      *  in-range table entry makes the UI segment, the persisted value,
      *  zoomFactor and currentMinFocus one table. Without a zoom-ratio
      *  range there is no sub-1x: the HAL cannot switch lenses, and a
-     *  crop can only zoom in. */
+     *  crop can only zoom in.
+     *
+     * <p>Phase 6 Scheme A: the snap is against the raw ratio, not the
+     *  HAL-clamped one -- a routed 0.6x behind a 1..10 HAL range would
+     *  otherwise clamp to 1.0 first and snap to the wrong segment.
+     *  A routed segment is a snap candidate whatever the HAL range
+     *  says (routing bypasses it); an unrouted one must be in range
+     *  (same 0.05 window as the clip). For unrouted segments the
+     *  result is unchanged: the nearest in-range entry to an
+     *  out-of-range ratio is the same as to its clamped value. */
     private float clampZoom(float ratio) {
         float lo = 1f;
         float hi = maxZoom > 1f ? maxZoom : 1f;
@@ -1925,19 +2169,16 @@ public class CameraActivity extends Activity {
             hi = zoomRatioRange.getUpper();
         }
         if (hi < lo) hi = lo;
-        final float clamped = Math.max(lo, Math.min(hi, ratio));
         if (zoomRatios != null && zoomRatios.length > 0) {
             float best = -1f;
             float bestDiff = Float.MAX_VALUE;
-            for (float r : zoomRatios) {
-                // Same 0.05 window as clipZoomRatiosToRange: a segment
-                // the clip kept must snap to itself here, or the tap
-                // would land on a different segment than the one
-                // pressed. applyCaptureSettings clamps the request to
-                // the HAL range anyway, so a kept segment a hair over
-                // the cap is still a legal request.
-                if (r < lo - 0.05f || r > hi + 0.05f) continue;
-                final float d = Math.abs(r - clamped);
+            for (int i = 0; i < zoomRatios.length; i++) {
+                final float r = zoomRatios[i];
+                final boolean routable = zoomPhysicalIds != null
+                        && i < zoomPhysicalIds.length
+                        && zoomPhysicalIds[i] != null;
+                if (!routable && (r < lo - 0.05f || r > hi + 0.05f)) continue;
+                final float d = Math.abs(r - ratio);
                 if (d < bestDiff) {
                     bestDiff = d;
                     best = r;
@@ -1945,7 +2186,7 @@ public class CameraActivity extends Activity {
             }
             if (best > 0f) return best;
         }
-        return clamped;
+        return Math.max(lo, Math.min(hi, ratio));
     }
 
     private void setEngine(int engine) {
@@ -2693,6 +2934,16 @@ public class CameraActivity extends Activity {
                 final java.util.HashSet<String> seen =
                         new java.util.HashSet<>();
                 collectEquivFocals(manager, mainId, equivs, seen);
+                // Phase 6 Scheme A: the segment -> lens map, built
+                // from the same focals. physicalEquiv is mainId's own
+                // physical lenses (routable through the logical
+                // camera); standaloneEquiv is any other rear camera
+                // (reachable only by opening it directly). mainId
+                // itself is in neither -- it IS the logical camera.
+                final java.util.LinkedHashMap<String, Float> physicalEquiv =
+                        new java.util.LinkedHashMap<>();
+                final java.util.LinkedHashMap<String, Float> standaloneEquiv =
+                        new java.util.LinkedHashMap<>();
                 // Physical-camera characteristics need API 29+:
                 // getCameraCharacteristics on a physical id is not
                 // legal on 28 (the call throws), so the guard is Q,
@@ -2709,6 +2960,8 @@ public class CameraActivity extends Activity {
                         if (physical != null) {
                             for (String pid : physical) {
                                 collectEquivFocals(manager, pid, equivs, seen);
+                                final Float e = firstEquivFocal(manager, pid);
+                                if (e != null) physicalEquiv.put(pid, e);
                             }
                         }
                     } catch (Throwable ignored) {
@@ -2725,6 +2978,11 @@ public class CameraActivity extends Activity {
                             continue;
                         }
                         collectEquivFocals(manager, id, equivs, seen);
+                        if (!id.equals(mainId)
+                                && !physicalEquiv.containsKey(id)) {
+                            final Float e = firstEquivFocal(manager, id);
+                            if (e != null) standaloneEquiv.put(id, e);
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -2760,9 +3018,24 @@ public class CameraActivity extends Activity {
                         }
                         zoomRatios = new float[merged.size()];
                         zoomLabels = new String[merged.size()];
+                        // Phase 6 Scheme A: each segment remembers the
+                        // lens behind it -- a physical id of mainId
+                        // first (routable), a standalone rear camera
+                        // second (direct-open only), neither when the
+                        // segment is the logical camera itself or a
+                        // ratio no lens owns (HAL zoom only).
+                        zoomPhysicalIds = new String[merged.size()];
+                        zoomDirectIds = new String[merged.size()];
                         for (int i = 0; i < merged.size(); i++) {
-                            zoomRatios[i] = merged.get(i);
-                            zoomLabels[i] = CameraSettings.zoomLabel(merged.get(i));
+                            final float r = merged.get(i);
+                            zoomRatios[i] = r;
+                            zoomLabels[i] = CameraSettings.zoomLabel(r);
+                            zoomPhysicalIds[i] =
+                                    findIdForRatio(physicalEquiv, r, ref);
+                            if (zoomPhysicalIds[i] == null) {
+                                zoomDirectIds[i] =
+                                        findIdForRatio(standaloneEquiv, r, ref);
+                            }
                         }
                         // Per-ratio MF support: the smallest minimum-focus
                         // distance among the rear cameras that can produce
@@ -2804,58 +3077,103 @@ public class CameraActivity extends Activity {
     }
 
     /**
-     * Phase 6: clip the zoom table to the HAL's zoom-ratio range, so the
-     * UI segments, the persisted ratio, zoomFactor and currentMinFocus
-     * all read from one table. A HAL whose range tops out below the
-     * longest lens (a 5x lens behind a 4x range) used to leave the 5x
-     * segment in the UI while clampZoom silently pressed the request to
-     * 4x -- the switch looked dead and the stored value disagreed with
-     * the shot. Segments outside the range never reach the UI. The
-     * segment nearest 1x is always kept, so the table is never empty
-     * and syncAllControls' 0.05-tolerance search always finds the
-     * stored value (clampZoom snaps to the table; see there).
+     * Phase 6: clip the zoom table to what the device can actually
+     * use, so the UI segments, the persisted ratio, zoomFactor and
+     * currentMinFocus all read from one table. A HAL whose range tops
+     * out below the longest lens (a 5x lens behind a 4x range) used to
+     * leave the 5x segment in the UI while clampZoom silently pressed
+     * the request to 4x -- the switch looked dead and the stored value
+     * disagreed with the shot. Segments outside the range never reach
+     * the UI. The segment nearest 1x is always kept, so the table is
+     * never empty and syncAllControls' 0.05-tolerance search always
+     * finds the stored value (clampZoom snaps to the table; see there).
+     *
+     * <p>Phase 6 Scheme A: a segment that routes to a physical lens
+     * is never clipped by the HAL range -- routing bypasses the HAL
+     * zoom entirely, so a 0.6x ultra-wide behind a 1..10 range is
+     * still a real lens. Only unroutable segments are clipped to the
+     * range (see segmentReachable). All five parallel arrays move
+     * together, so the segment -> lens map survives the clip.
      */
     private void clipZoomRatiosToRange() {
         if (zoomRatioRange == null || zoomRatios == null
                 || zoomRatios.length <= 1) return;
-        final float lo = zoomRatioRange.getLower();
-        final float hi = zoomRatioRange.getUpper();
-        final java.util.ArrayList<Float> keptRatios =
-                new java.util.ArrayList<>();
-        final java.util.ArrayList<String> keptLabels =
-                new java.util.ArrayList<>();
-        final java.util.ArrayList<Float> keptFocus =
+        final java.util.ArrayList<Integer> kept =
                 new java.util.ArrayList<>();
         for (int i = 0; i < zoomRatios.length; i++) {
-            final float r = zoomRatios[i];
-            if (r < lo - 0.05f || r > hi + 0.05f) continue;
-            keptRatios.add(r);
-            keptLabels.add(zoomLabels[i]);
-            keptFocus.add(zoomMinFocus != null && i < zoomMinFocus.length
-                    ? zoomMinFocus[i] : 0f);
+            if (segmentReachable(i)) kept.add(i);
         }
-        if (keptRatios.isEmpty()) {
+        if (kept.isEmpty()) {
             // Nothing in range (a HAL that starts above 1x): keep the
             // segment nearest 1x so the switch still has an anchor.
-            int best = 0;
+            kept.add(anchorSegmentIndex());
+        }
+        if (kept.size() == zoomRatios.length) return;
+        final float[] ratios = new float[kept.size()];
+        final String[] labels = new String[kept.size()];
+        final float[] focus = new float[kept.size()];
+        final String[] physical = new String[kept.size()];
+        final String[] direct = new String[kept.size()];
+        for (int j = 0; j < kept.size(); j++) {
+            final int i = kept.get(j);
+            ratios[j] = zoomRatios[i];
+            labels[j] = zoomLabels[i];
+            focus[j] = zoomMinFocus != null && i < zoomMinFocus.length
+                    ? zoomMinFocus[i] : 0f;
+            physical[j] = zoomPhysicalIds != null && i < zoomPhysicalIds.length
+                    ? zoomPhysicalIds[i] : null;
+            direct[j] = zoomDirectIds != null && i < zoomDirectIds.length
+                    ? zoomDirectIds[i] : null;
+        }
+        zoomRatios = ratios;
+        zoomLabels = labels;
+        zoomMinFocus = focus;
+        zoomPhysicalIds = physical;
+        zoomDirectIds = direct;
+    }
+
+    /** Phase 6 Scheme A: true when a zoom segment can actually be
+     *  used. A segment that routes to a physical lens is reachable
+     *  whatever the HAL zoom range says (routing bypasses it); a
+     *  segment with a standalone camera id is reachable through the
+     *  direct-open fallback (or HAL zoom if that fails); otherwise
+     *  the HAL zoom range decides (with the same 0.05 tolerance as
+     *  the clip), and with no range only 1x and above are reachable
+     *  -- the crop path can only zoom in, never out. */
+    private boolean segmentReachable(int i) {
+        if (zoomPhysicalIds != null && i < zoomPhysicalIds.length
+                && zoomPhysicalIds[i] != null) return true;
+        if (zoomDirectIds != null && i < zoomDirectIds.length
+                && zoomDirectIds[i] != null) return true;
+        final float r = zoomRatios[i];
+        if (zoomRatioRange != null) {
+            return r >= zoomRatioRange.getLower() - 0.05f
+                    && r <= zoomRatioRange.getUpper() + 0.05f;
+        }
+        return r >= 1f - 0.05f;
+    }
+
+    /** The segment nearest 1x (the camera itself), or 0 when the
+     *  table is empty. */
+    private int anchorSegmentIndex() {
+        int best = 0;
+        if (zoomRatios != null) {
             for (int i = 1; i < zoomRatios.length; i++) {
                 if (Math.abs(zoomRatios[i] - 1f)
                         < Math.abs(zoomRatios[best] - 1f)) best = i;
             }
-            keptRatios.add(zoomRatios[best]);
-            keptLabels.add(zoomLabels[best]);
-            keptFocus.add(zoomMinFocus != null && best < zoomMinFocus.length
-                    ? zoomMinFocus[best] : 0f);
         }
-        if (keptRatios.size() == zoomRatios.length) return;
-        zoomRatios = new float[keptRatios.size()];
-        zoomLabels = new String[keptLabels.size()];
-        zoomMinFocus = new float[keptFocus.size()];
-        for (int i = 0; i < keptRatios.size(); i++) {
-            zoomRatios[i] = keptRatios.get(i);
-            zoomLabels[i] = keptLabels.get(i);
-            zoomMinFocus[i] = keptFocus.get(i);
+        return best;
+    }
+
+    /** The segment index the stored ratio snaps to (the same 0.05
+     *  window as the UI search), or -1 when the table is unavailable. */
+    private int segmentIndexForRatio(float ratio) {
+        if (zoomRatios == null) return -1;
+        for (int i = 0; i < zoomRatios.length; i++) {
+            if (Math.abs(zoomRatios[i] - ratio) < 0.05f) return i;
         }
+        return -1;
     }
 
     /**
@@ -3127,6 +3445,47 @@ public class CameraActivity extends Activity {
         }
     }
 
+    /** Phase 6 Scheme A: one camera's first 35 mm equivalent focal,
+     *  or null when it cannot be read. The first focal is the
+     *  convention everywhere else here too (see lensDiagNoteEquiv);
+     *  a lens that reports several focals is a zoom lens, and its
+     *  wide end is the segment it belongs to. */
+    private static Float firstEquivFocal(CameraManager manager, String id) {
+        if (manager == null || id == null) return null;
+        try {
+            final CameraCharacteristics c =
+                    manager.getCameraCharacteristics(id);
+            final float[] focals = c.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            final android.util.SizeF sensor = c.get(
+                    CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+            if (focals == null || focals.length == 0 || sensor == null
+                    || sensor.getWidth() <= 0 || sensor.getHeight() <= 0) {
+                return null;
+            }
+            final float crop = 43.27f / (float) Math.hypot(
+                    sensor.getWidth(), sensor.getHeight());
+            for (float f : focals) {
+                if (f > 0f) return f * crop;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Phase 6 Scheme A: the camera id whose 35 mm equivalent focal
+     *  gives {@code ratio} (within the same 5% merge window as the
+     *  zoom list), or null when no entry in the map matches. */
+    private static String findIdForRatio(
+            java.util.Map<String, Float> equivById, float ratio, float ref) {
+        if (equivById == null || ref <= 0f) return null;
+        for (java.util.Map.Entry<String, Float> e : equivById.entrySet()) {
+            final float r = e.getValue() / ref;
+            if (Math.abs(r - ratio) / ratio < 0.05f) return e.getKey();
+        }
+        return null;
+    }
+
     /** Add one camera's 35 mm equivalent focal lengths to {@code out}.
      *  Each camera is read in its own try and counted once ({@code seen}),
      *  so a bad characteristic or a repeated id cannot hide the rest. */
@@ -3374,10 +3733,12 @@ public class CameraActivity extends Activity {
 
     /** True when the camera reports the given AF mode. CONTROL_AF_MODE_OFF
      *  is always available; AUTO and CONTINUOUS_PICTURE are not
-     *  guaranteed on every device. */
+     *  guaranteed on every device. Phase 6 Scheme A: the modes come
+     *  from the lens behind the shot, not the logical camera. */
     private boolean afModeAvailable(int mode) {
-        if (characteristics == null) return false;
-        final int[] modes = characteristics.get(
+        final CameraCharacteristics c = lensCharacteristics();
+        if (c == null) return false;
+        final int[] modes = c.get(
                 CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
         return modes != null && containsInt(modes, mode);
     }
@@ -3387,15 +3748,19 @@ public class CameraActivity extends Activity {
      *  active array otherwise. Below 1x the HAL is on the ultra-wide
      *  lens, whose field is wider than the main sensor -- the full
      *  array is the honest approximation there. The tap-focus
-     *  rectangle is computed inside this rect. */
+     *  rectangle is computed inside this rect. Phase 6 Scheme A: the
+     *  crop is relative to the active lens (see effectiveZoomRatio)
+     *  and inside that lens's active array (repointed by
+     *  applyLensCaps), so the tap lands on the right sensor. */
     private Rect currentCropRect() {
         if (activeArray == null) return null;
+        final float z = effectiveZoomRatio();
         if (zoomRatioRange != null) {
-            final float z = Math.max(zoomRatioRange.getLower(),
-                    Math.min(zoomRatioRange.getUpper(), zoomFactor));
-            if (z > 1.01f) {
-                final int w = (int) (activeArray.width() / z);
-                final int h = (int) (activeArray.height() / z);
+            final float clamped = Math.max(zoomRatioRange.getLower(),
+                    Math.min(zoomRatioRange.getUpper(), z));
+            if (clamped > 1.01f) {
+                final int w = (int) (activeArray.width() / clamped);
+                final int h = (int) (activeArray.height() / clamped);
                 final int cw = Math.max(2, w & ~1);
                 final int ch = Math.max(2, h & ~1);
                 final int left = activeArray.left + (activeArray.width() - cw) / 2;
@@ -3404,7 +3769,7 @@ public class CameraActivity extends Activity {
             }
             return new Rect(activeArray);
         }
-        if (zoomFactor > 1.01f) return cropRect(zoomFactor);
+        if (z > 1.01f) return cropRect(z);
         return new Rect(activeArray);
     }
 
@@ -3449,11 +3814,19 @@ public class CameraActivity extends Activity {
             // API 30+: let the HAL do the zoom, including below 1x --
             // it switches to the ultra-wide physical lens itself. A crop
             // region can only zoom in, never out, so it is not set here.
-            final float z = Math.max(zoomRatioRange.getLower(),
-                    Math.min(zoomRatioRange.getUpper(), zoomFactor));
-            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, z);
-        } else if (zoomFactor > 1.01f && activeArray != null) {
-            b.set(CaptureRequest.SCALER_CROP_REGION, cropRect(zoomFactor));
+            // Phase 6 Scheme A: when the session is routed to a
+            // physical lens, the lens IS the zoom -- only the ratio
+            // relative to that lens's native focal goes to the HAL
+            // (1.0 on the segment itself); the absolute ratio would
+            // zoom twice. On the logical camera the effective ratio
+            // is the stored ratio, so this branch is unchanged there.
+            final float z = effectiveZoomRatio();
+            final float clamped = Math.max(zoomRatioRange.getLower(),
+                    Math.min(zoomRatioRange.getUpper(), z));
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamped);
+        } else if (effectiveZoomRatio() > 1.01f && activeArray != null) {
+            b.set(CaptureRequest.SCALER_CROP_REGION,
+                    cropRect(effectiveZoomRatio()));
         }
         final long shutterNs = CameraSettings.getShutterNs(this);
         final int iso = CameraSettings.getIso(this);
@@ -3784,6 +4157,7 @@ public class CameraActivity extends Activity {
                         lensDiag("switch zoom=" + lensDiagZoomLabel(zoomFactor)
                                 + " ratio=" + zoomFactor
                                 + " target=" + lensDiagTargetId(zoomFactor)
+                                + " route=" + lensDiagRoute()
                                 + " active=" + lensDiagActiveId(result));
                     }
                     if (!focusTapInFlight) return;
@@ -4204,6 +4578,439 @@ public class CameraActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Phase 6 Scheme A: lens routing.
+    // ------------------------------------------------------------------
+
+    /** The characteristics of one physical lens of the logical camera.
+     *  Reading a physical id needs API 29+ (see resolveZoomLenses); on
+     *  API 28 the logical camera's characteristics stand in -- the
+     *  session still routes (SessionConfiguration is API 28+), only
+     *  the per-lens sizes and caps fall back to the logical camera's,
+     *  and the still-size retry (B4) covers a HAL refusal. Never null
+     *  while the camera is open (characteristics is set in
+     *  startCamera before any lens is resolved). */
+    private CameraCharacteristics lensCharacteristicsFor(String physicalId) {
+        if (physicalId == null) return characteristics;
+        if (android.os.Build.VERSION.SDK_INT
+                < android.os.Build.VERSION_CODES.Q) {
+            return characteristics;
+        }
+        try {
+            final CameraManager manager = (CameraManager)
+                    getSystemService(Context.CAMERA_SERVICE);
+            if (manager == null) return characteristics;
+            return manager.getCameraCharacteristics(physicalId);
+        } catch (Throwable ignored) {
+            return characteristics;
+        }
+    }
+
+    /** Point the per-lens fields at one lens's characteristics (the
+     *  routed physical lens's, a directly opened camera's, or the
+     *  logical camera's -- never null while the camera is open). The
+     *  session-level caps (EV range, ISO range, AWB modes, ...) stay
+     *  the logical camera's -- the HAL negotiates those on the logical
+     *  camera; only the fields that differ per lens follow this one.
+     *  A lens without a flash also turns a stored ON/AUTO flash choice
+     *  off (and says so), so the next lens that does have a flash does
+     *  not inherit a stale ON. Runs on the main thread. */
+    private void applyLensCaps(CameraCharacteristics lensChars) {
+        activeLensChars = lensChars;
+        final Rect array = lensChars.get(
+                CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (array != null) activeArray = array;
+        final Integer sensor = lensChars.get(
+                CameraCharacteristics.SENSOR_ORIENTATION);
+        if (sensor != null) sensorOrientation = sensor;
+        final Boolean flash =
+                lensChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+        hasFlash = flash != null && flash;
+        if (!hasFlash) {
+            final int stored = CameraSettings.getFlash(this);
+            if (stored != CameraSettings.FLASH_OFF) {
+                CameraSettings.setFlash(this, CameraSettings.FLASH_OFF);
+                Toast.makeText(getApplicationContext(),
+                        "这个镜头没有闪光灯，已关闭闪光灯",
+                        Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    /** The characteristics behind the current shot: the routed or
+     *  directly opened lens's, else the logical camera's. The DNG's
+     *  static metadata (sensor size, colour filter) must describe the
+     *  sensor that actually captured the pixels. */
+    private CameraCharacteristics lensCharacteristics() {
+        return activeLensChars != null ? activeLensChars : characteristics;
+    }
+
+    /** The zoom ratio the capture request actually carries: the stored
+     *  ratio relative to the active lens's native focal when a lens is
+     *  routed or directly opened (the lens itself is the zoom, so the
+     *  segment itself sends 1.0), the stored ratio itself on the
+     *  logical camera. */
+    private float effectiveZoomRatio() {
+        final float nativeRatio = activeSegmentNativeRatio();
+        if (nativeRatio <= 0f) return zoomFactor;
+        return zoomFactor / nativeRatio;
+    }
+
+    /** The native ratio of the lens behind the current shot (the
+     *  segment that lens belongs to), or 1 when the logical camera is
+     *  behind the shot. Read from the segment -> lens map, not from
+     *  the stored ratio -- a stale ratio must not misread the lens. */
+    private float activeSegmentNativeRatio() {
+        if (routedPhysicalId != null && zoomPhysicalIds != null
+                && zoomRatios != null) {
+            for (int i = 0; i < zoomPhysicalIds.length
+                    && i < zoomRatios.length; i++) {
+                if (routedPhysicalId.equals(zoomPhysicalIds[i])) {
+                    return zoomRatios[i];
+                }
+            }
+        }
+        if (directCameraId != null && zoomDirectIds != null
+                && zoomRatios != null) {
+            for (int i = 0; i < zoomDirectIds.length
+                    && i < zoomRatios.length; i++) {
+                if (directCameraId.equals(zoomDirectIds[i])) {
+                    return zoomRatios[i];
+                }
+            }
+        }
+        return 1f;
+    }
+
+    /** Build the still readers (and the preview size) from one lens's
+     *  stream map. The format follows the lens's RAW support; the
+     *  sizes are the lens's own, so a physical stream never asks the
+     *  HAL for a size its lens cannot take (see the Stream Replacement
+     *  Rule). Returns false when no usable map or still size exists --
+     *  the caller reports it. The old readers are closed first (a
+     *  reader's size is fixed at creation). */
+    private boolean buildStillReaders(CameraCharacteristics lensChars) {
+        if (captureReader != null) {
+            try {
+                captureReader.close();
+            } catch (Throwable ignored) {
+            }
+            captureReader = null;
+        }
+        if (jpegReader != null) {
+            try {
+                jpegReader.close();
+            } catch (Throwable ignored) {
+            }
+            jpegReader = null;
+        }
+        final StreamConfigurationMap map = lensChars != null
+                ? lensChars.get(
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                : null;
+        if (map == null) return false;
+        captureRaw = supportsRaw(lensChars);
+        final int format =
+                captureRaw ? ImageFormat.RAW_SENSOR : ImageFormat.JPEG;
+        final Size captureSize = largestSize(map.getOutputSizes(format));
+        if (captureSize == null) return false;
+        previewSize = pickPreviewSize(
+                map.getOutputSizes(SurfaceTexture.class));
+        // Detail pass: the shortest frame the sensor can do at this
+        // preview size -- the manual-exposure frame duration never goes
+        // below it (see applyCaptureSettings).
+        minFrameDurationNs = 33_333_333L;
+        try {
+            if (previewSize != null) {
+                final long min = map.getOutputMinFrameDuration(
+                        SurfaceTexture.class, previewSize);
+                if (min > 0) minFrameDurationNs = min;
+            }
+        } catch (Throwable ignored) {
+        }
+        captureReader = ImageReader.newInstance(
+                captureSize.getWidth(), captureSize.getHeight(), format, 2);
+        captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
+        // A second still reader (JPEG) for shots that are JPEG on a
+        // RAW-capable lens: a zoomed RAW still is rejected by the HAL
+        // (build #51), and only a JPEG still can switch lenses for the
+        // zoomed field of view. When the lens has no RAW support,
+        // captureReader is already JPEG and no second reader is needed.
+        jpegReader = null;
+        if (captureRaw) {
+            final Size jpegSize =
+                    largestSize(map.getOutputSizes(ImageFormat.JPEG));
+            if (jpegSize != null) {
+                jpegReader = ImageReader.newInstance(
+                        jpegSize.getWidth(), jpegSize.getHeight(),
+                        ImageFormat.JPEG, 2);
+                jpegReader.setOnImageAvailableListener(
+                        readerListener, cameraHandler);
+            }
+        }
+        return true;
+    }
+
+    /** Rebuild the session for a new physical lens (or back to the
+     *  logical camera when {@code physicalId} is null). The camera
+     *  stays open; only the session, the readers and the per-lens caps
+     *  move. Runs on the main thread (createSession touches the
+     *  preview view). A no-op until the camera is open -- the lens is
+     *  then applied by startCamera from the stored zoom. The user sees
+     *  a ~200-500 ms black flash while the session rebuilds; no
+     *  parallel preview is kept to hide it (see the docs). A fallback
+     *  retry in flight for the old lens is dropped first: its
+     *  preview-size reader belongs to that session, not this one. */
+    /** Phase 6 Scheme A: does this lens offer any still size at all
+     *  (RAW when it reports RAW, else JPEG)? A lens with no usable
+     *  still size must be rejected BEFORE its session is torn down,
+     *  or the page would be stranded on a preview-only session with
+     *  a dead shutter. In practice every camera2 lens offers JPEG,
+     *  so this is a guard, not a path anyone should hit. */
+    private static boolean hasUsableStill(CameraCharacteristics lensChars) {
+        if (lensChars == null) return false;
+        try {
+            final StreamConfigurationMap map = lensChars.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return false;
+            final int format = supportsRaw(lensChars)
+                    ? ImageFormat.RAW_SENSOR : ImageFormat.JPEG;
+            return largestSize(map.getOutputSizes(format)) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void rebuildSessionForLens(String physicalId) {
+        if (cameraDevice == null) return;
+        // Resolve and validate the new lens BEFORE tearing the old
+        // session down: an unusable lens leaves the old session (and
+        // the old lens) in place, with a toast, instead of stranding
+        // the page on a preview-only session with a dead shutter.
+        final CameraCharacteristics newLensChars = physicalId != null
+                ? lensCharacteristicsFor(physicalId) : characteristics;
+        if (!hasUsableStill(newLensChars)) {
+            Toast.makeText(getApplicationContext(),
+                    "这个镜头没有可用的成片尺寸", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (fallbackStillReader != null) {
+            try {
+                fallbackStillReader.close();
+            } catch (Throwable ignored) {
+            }
+            fallbackStillReader = null;
+            fallbackStillNoZoom = false;
+        }
+        if (captureSession != null) {
+            try {
+                captureSession.close();
+            } catch (Throwable ignored) {
+            }
+            captureSession = null;
+        }
+        if (previewSurface != null) {
+            try {
+                previewSurface.release();
+            } catch (Throwable ignored) {
+            }
+            previewSurface = null;
+        }
+        routedPhysicalId = physicalId;
+        routedFallbackTried = false;
+        routedLensChars = physicalId != null
+                ? lensCharacteristicsFor(physicalId) : null;
+        applyLensCaps(routedLensChars != null
+                ? routedLensChars : characteristics);
+        buildStillReaders(routedLensChars != null
+                ? routedLensChars : characteristics);
+        lensDiag("lens switch route=" + lensDiagRoute()
+                + " preview=" + previewSize
+                + " still=" + (captureReader == null ? "?"
+                : captureReader.getWidth() + "x" + captureReader.getHeight()));
+        createSession();
+    }
+
+    /** The lens the current session is routed to (or directly opened
+     *  on), for the lens-diag lines: the id, or "logical" when the
+     *  logical camera itself is behind the shot. */
+    private String lensDiagRoute() {
+        if (directCameraId != null) return directCameraId;
+        return routedPhysicalId != null ? routedPhysicalId : "logical";
+    }
+
+    /** Phase 6 Scheme A, direct-open fallback: one attempt to open a
+     *  standalone rear camera id directly as the camera -- the only
+     *  way to reach a lens that is not a physical camera of the
+     *  logical camera. Xiaomi's vendor.camera.aux.packagelist
+     *  whitelist usually blocks this: a failure is logged, remembered
+     *  for this visit (never retried), and the caller falls back to
+     *  the logical camera with HAL zoom. Returns true when an open
+     *  was started (its result arrives in the callback from
+     *  newDirectDeviceCallback); false when no attempt was made.
+     *  Runs on the main thread. */
+    private boolean tryDirectOpenLens(String cameraId) {
+        if (cameraId == null || directOpenFailed.contains(cameraId)) {
+            lensDiag("direct open " + cameraId
+                    + " skipped (already failed this visit)");
+            return false;
+        }
+        if (cameraDevice != null || cameraOpening || directOpenInFlight) {
+            return false;
+        }
+        directOpenInFlight = true;
+        directOpenTarget = cameraId;
+        try {
+            final CameraManager manager = (CameraManager)
+                    getSystemService(Context.CAMERA_SERVICE);
+            startCameraThread();
+            cameraOpening = true;
+            manager.openCamera(cameraId, newDirectDeviceCallback(cameraId),
+                    cameraHandler);
+            return true;
+        } catch (Throwable t) {
+            directOpenInFlight = false;
+            directOpenTarget = null;
+            cameraOpening = false;
+            directOpenFailed.add(cameraId);
+            lensDiag("direct open " + cameraId + " FAILED at open: "
+                    + t.getMessage());
+            return false;
+        }
+    }
+
+    /** Phase 6 Scheme A, direct-open callback. One callback per open
+     *  attempt, capturing its own target id: a stale callback (its
+     *  open landing after closeCamera cleared the target and a newer
+     *  open started, e.g. an open completing across an onPause /
+     *  onResume cycle) must close its camera and walk away WITHOUT
+     *  touching directOpenTarget / directOpenInFlight / cameraOpening
+     *  or calling startCamera -- those belong to the newer open.
+     *  A shared field callback could not tell its own open from a
+     *  newer one. */
+    private CameraDevice.StateCallback newDirectDeviceCallback(
+            final String targetId) {
+        return new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    // The open landed on the camera handler thread;
+                    // the re-init touches the preview view, so it runs
+                    // on the main thread. A paused or dead page (or a
+                    // superseded target) just closes the camera and
+                    // walks away -- the page reopens it on resume.
+                    runOnUiThread(() -> {
+                        if (!targetId.equals(directOpenTarget)) {
+                            // Stale: a newer open owns the target
+                            // fields now. Close this camera and touch
+                            // nothing else.
+                            try {
+                                camera.close();
+                            } catch (Throwable ignored) {
+                            }
+                            return;
+                        }
+                        directOpenInFlight = false;
+                        if (!resumed || isFinishing() || isDestroyed()
+                                || directOpenTarget == null) {
+                            cameraOpening = false;
+                            try {
+                                camera.close();
+                            } catch (Throwable ignored) {
+                            }
+                            directOpenTarget = null;
+                            return;
+                        }
+                        final String target = directOpenTarget;
+                        directOpenTarget = null;
+                        cameraOpening = false;
+                        cameraDevice = camera;
+                        directCameraId = target;
+                        // The directly opened camera IS the lens: its
+                        // caps and readers replace the logical
+                        // camera's, and the session is the legacy list
+                        // session (a physical camera is not a logical
+                        // camera -- there is nothing to route). The
+                        // logical camera's characteristics stay in the
+                        // `characteristics` field; the lens's own are
+                        // read here and carried by activeLensChars.
+                        routedPhysicalId = null;
+                        routedLensChars = null;
+                        CameraCharacteristics directChars = null;
+                        try {
+                            final CameraManager manager =
+                                    (CameraManager) getSystemService(
+                                            Context.CAMERA_SERVICE);
+                            if (manager != null) {
+                                directChars = manager.getCameraCharacteristics(
+                                        target);
+                                readCaps(manager, target);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (directChars == null) {
+                            try {
+                                camera.close();
+                            } catch (Throwable ignored) {
+                            }
+                            cameraDevice = null;
+                            directCameraId = null;
+                            directOpenFailed.add(target);
+                            lensDiag("direct open " + target
+                                    + " FAILED (characteristics unreadable)");
+                            if (!isFinishing() && !isDestroyed() && resumed) {
+                                startCamera();
+                            }
+                            return;
+                        }
+                        applyLensCaps(directChars);
+                        buildStillReaders(directChars);
+                        lensDiag("direct open " + target + " OK");
+                        createSession();
+                    });
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    directOpenFailed(camera);
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    directOpenFailed(camera);
+                }
+
+                private void directOpenFailed(CameraDevice camera) {
+                    runOnUiThread(() -> {
+                        if (!targetId.equals(directOpenTarget)) {
+                            // Stale: belongs to an open that a newer
+                            // one superseded. Close its camera only.
+                            try {
+                                camera.close();
+                            } catch (Throwable ignored) {
+                            }
+                            return;
+                        }
+                        directOpenInFlight = false;
+                        final String target = directOpenTarget;
+                        directOpenTarget = null;
+                        cameraOpening = false;
+                        try {
+                            camera.close();
+                        } catch (Throwable ignored) {
+                        }
+                        if (target != null) {
+                            directOpenFailed.add(target);
+                            lensDiag("direct open " + target
+                                    + " FAILED (callback), falling back to logical");
+                        }
+                        if (!isFinishing() && !isDestroyed() && resumed) {
+                            startCamera();
+                        }
+                    });
+                }
+            };
+    }
+
     private void startCamera() {
         if (cameraDevice != null || cameraOpening || !permissionGranted) return;
         syncAllControls();
@@ -4225,57 +5032,46 @@ public class CameraActivity extends Activity {
             // range clipped to 4x, a 0.6x with no range), so the next
             // launch, the editor and the shot disagreed about the lens.
             CameraSettings.setZoomRatio(this, zoomFactor);
+            // Phase 6 Scheme A: the lens behind the stored zoom. A
+            // standalone camera is tried directly first; a failure (or
+            // an already-failed id) falls through to the logical
+            // camera below.
+            final int lensIdx = segmentIndexForRatio(zoomFactor);
+            final String targetPhysical = lensIdx >= 0
+                    && zoomPhysicalIds != null
+                    && lensIdx < zoomPhysicalIds.length
+                    ? zoomPhysicalIds[lensIdx] : null;
+            final String targetDirect = targetPhysical == null
+                    && lensIdx >= 0 && zoomDirectIds != null
+                    && lensIdx < zoomDirectIds.length
+                    ? zoomDirectIds[lensIdx] : null;
+            if (targetDirect != null && tryDirectOpenLens(targetDirect)) return;
             characteristics = manager.getCameraCharacteristics(cameraId);
+            // The caps follow the camera being opened: a return from a
+            // directly opened camera must not leave that camera's caps
+            // behind (see the direct-open callback, which reads its own).
+            readCaps(manager, cameraId);
             final Integer sensor =
                     characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = sensor == null ? 0 : sensor;
-            final StreamConfigurationMap map = characteristics.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            if (map == null) {
+            // Phase 6 Scheme A: route the session to the lens behind
+            // the stored zoom (if routable on this API level); the
+            // readers and the per-lens caps follow that lens, so a
+            // physical stream never asks the HAL for a size its lens
+            // cannot take.
+            routedPhysicalId = null;
+            routedLensChars = null;
+            routedFallbackTried = false;
+            if (targetPhysical != null && canRoute()) {
+                routedPhysicalId = targetPhysical;
+                routedLensChars = lensCharacteristicsFor(targetPhysical);
+            }
+            final CameraCharacteristics lensChars =
+                    routedLensChars != null ? routedLensChars : characteristics;
+            applyLensCaps(lensChars);
+            if (!buildStillReaders(lensChars)) {
                 showErrorAndFinish("这台设备没有可用的相机输出。");
                 return;
-            }
-            captureRaw = supportsRaw(characteristics);
-            final int format = captureRaw ? ImageFormat.RAW_SENSOR : ImageFormat.JPEG;
-            final Size captureSize = largestSize(map.getOutputSizes(format));
-            if (captureSize == null) {
-                showErrorAndFinish("这台设备不支持拍摄"
-                        + (captureRaw ? " RAW" : " JPEG") + "。");
-                return;
-            }
-            previewSize = pickPreviewSize(
-                    map.getOutputSizes(SurfaceTexture.class));
-            // Detail pass: the shortest frame the sensor can do at this
-            // preview size -- the manual-exposure frame duration never goes
-            // below it (see applyCaptureSettings).
-            minFrameDurationNs = 33_333_333L;
-            try {
-                if (previewSize != null) {
-                    final long min = map.getOutputMinFrameDuration(
-                            SurfaceTexture.class, previewSize);
-                    if (min > 0) minFrameDurationNs = min;
-                }
-            } catch (Throwable ignored) {
-            }
-            captureReader = ImageReader.newInstance(
-                    captureSize.getWidth(), captureSize.getHeight(), format, 2);
-            captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
-            // A second still reader (JPEG) for zoomed shots: a zoomed
-            // RAW still is rejected by the HAL (build #51), and only a
-            // JPEG still can switch to the ultra-wide/tele lens. When
-            // the device has no RAW support, captureReader is already
-            // JPEG and no second reader is needed.
-            jpegReader = null;
-            if (captureRaw) {
-                final Size jpegSize =
-                        largestSize(map.getOutputSizes(ImageFormat.JPEG));
-                if (jpegSize != null) {
-                    jpegReader = ImageReader.newInstance(
-                            jpegSize.getWidth(), jpegSize.getHeight(),
-                            ImageFormat.JPEG, 2);
-                    jpegReader.setOnImageAvailableListener(
-                            readerListener, cameraHandler);
-                }
             }
             cameraOpening = true;
             manager.openCamera(cameraId, deviceCallback, cameraHandler);
@@ -4472,6 +5268,40 @@ public class CameraActivity extends Activity {
                 finderHousing.post(() -> layoutHousing());
             }
             previewSurface = new Surface(texture);
+            // Phase 6 Scheme A: a routed session goes through
+            // SessionConfiguration + OutputConfiguration
+            // .setPhysicalCameraId (API 28+) -- every stream is routed
+            // to the same physical lens, one lens per segment, so the
+            // Stream Replacement Rule holds (one physical stream per
+            // logical stream, sizes from that lens's own map). The
+            // executor posts the callbacks to the camera handler, the
+            // thread the legacy path used.
+            if (routedPhysicalId != null
+                    && android.os.Build.VERSION.SDK_INT
+                    >= android.os.Build.VERSION_CODES.P
+                    && cameraHandler != null) {
+                final java.util.List<OutputConfiguration> outputs =
+                        new java.util.ArrayList<>();
+                outputs.add(routedOutput(previewSurface));
+                // Phase 6: closeCamera (onPause, or a disconnect)
+                // nulls the readers; a session built from a null
+                // reader's surface used to throw here instead of
+                // degrading to preview-only.
+                if (captureReader != null) {
+                    outputs.add(routedOutput(captureReader.getSurface()));
+                }
+                if (jpegReader != null) {
+                    outputs.add(routedOutput(jpegReader.getSurface()));
+                }
+                final SessionConfiguration config = new SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR, outputs,
+                        command -> {
+                            cameraHandler.post(command);
+                        },
+                        newSessionStateCallback());
+                cameraDevice.createCaptureSession(config);
+                return;
+            }
             final List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
             // Phase 6: closeCamera (onPause, or a disconnect) nulls the
@@ -4480,21 +5310,76 @@ public class CameraActivity extends Activity {
             if (captureReader != null) targets.add(captureReader.getSurface());
             if (jpegReader != null) targets.add(jpegReader.getSurface());
             cameraDevice.createCaptureSession(targets,
-                    new CameraCaptureSession.StateCallback() {
-                        @Override
-                        public void onConfigured(CameraCaptureSession session) {
-                            captureSession = session;
-                            startPreview(previewSurface);
-                        }
-
-                        @Override
-                        public void onConfigureFailed(CameraCaptureSession session) {
-                            showErrorAndFinish("相机预览配置失败。");
-                        }
-                    }, cameraHandler);
+                    newSessionStateCallback(), cameraHandler);
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机打不开：" + e.getMessage());
         }
+    }
+
+    /** One OutputConfiguration for a routed stream: the surface with
+     *  the current physical lens set. */
+    private OutputConfiguration routedOutput(Surface surface) {
+        final OutputConfiguration out = new OutputConfiguration(surface);
+        out.setPhysicalCameraId(routedPhysicalId);
+        return out;
+    }
+
+    /** The session callback, shared by the routed and the legacy
+     *  session builds. On a configured session the preview starts and
+     *  the controls re-sync on the main thread (the lens may have
+     *  changed the flash/MF availability -- the initial open applies
+     *  the stored lens's caps, and no sync follows it otherwise). A
+     *  routed session the HAL refuses falls back to the legacy logical
+     *  session once -- the lens stays selected, only the routing goes
+     *  -- and a second refusal reports, never loops. */
+    private CameraCaptureSession.StateCallback newSessionStateCallback() {
+        return new CameraCaptureSession.StateCallback() {
+            @Override
+            public void onConfigured(CameraCaptureSession session) {
+                captureSession = session;
+                startPreview(previewSurface);
+                // The post can run after the page died (a session
+                // configuring across onDestroy): a destroyed page has
+                // no controls to sync, and syncAllControls would
+                // re-register the level sensor on a dead page.
+                mainHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) syncAllControls();
+                });
+            }
+
+            @Override
+            public void onConfigureFailed(CameraCaptureSession session) {
+                if (routedPhysicalId != null && !routedFallbackTried) {
+                    // The HAL refused the routed session (a size this
+                    // lens cannot take, or routing it will not do).
+                    // The fallback rebuilds the readers from the
+                    // logical camera and retries as a legacy session;
+                    // it runs on the main thread (applyLensCaps shows
+                    // a toast, createSession touches the preview view).
+                    routedFallbackTried = true;
+                    lensDiag("session route=" + routedPhysicalId
+                            + " configure FAILED, falling back to logical");
+                    mainHandler.post(() -> {
+                        // The post can run after closeCamera (a
+                        // configure failure racing onPause): building
+                        // readers for a closed camera would leak
+                        // ImageReaders nobody ever closes.
+                        if (cameraDevice == null || isFinishing()
+                                || isDestroyed()) return;
+                        routedPhysicalId = null;
+                        routedLensChars = null;
+                        applyLensCaps(characteristics);
+                        if (!buildStillReaders(characteristics)) {
+                            showErrorAndFinish("这台设备没有可用的相机输出。");
+                            return;
+                        }
+                        createSession();
+                    });
+                    return;
+                }
+                showErrorAndFinish("相机预览配置失败。");
+            }
+        };
     }
 
     private void startPreview(Surface previewSurface) {
@@ -4520,9 +5405,10 @@ public class CameraActivity extends Activity {
     }
 
     private int continuousPictureAfMode() {
-        if (characteristics == null) return -1;
+        final CameraCharacteristics c = lensCharacteristics();
+        if (c == null) return -1;
         final int[] modes =
-                characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+                c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
         if (modes == null) return -1;
         for (int m : modes) {
             if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) return m;
@@ -4535,6 +5421,15 @@ public class CameraActivity extends Activity {
 
     private void closeCamera() {
         cameraOpening = false;
+        // Phase 6 Scheme A: the routing and direct-open state belong
+        // to the open camera; a stale route (or a direct open in
+        // flight) must not survive into the next open. The next
+        // startCamera resolves the lens from the stored zoom again.
+        routedPhysicalId = null;
+        routedLensChars = null;
+        directCameraId = null;
+        directOpenInFlight = false;
+        directOpenTarget = null;
         // A tap-focus lock belongs to this session; the box goes away
         // with it. hideFocusBox is thread-safe (postInvalidate), so
         // this is fine from the camera thread's disconnect/error path.
@@ -4600,13 +5495,19 @@ public class CameraActivity extends Activity {
         rendering = true;
         if (shutterView != null) shutterView.setEnabled(false);
         setStatus("拍摄中…");
-        // This shot's format: DNG only at 1x with RAW support. A zoomed
-        // still is a JPEG (see stillReader) -- a zoomed RAW still is
-        // rejected by the HAL, and only a JPEG still can switch to the
-        // ultra-wide/tele lens for the zoomed field of view.
+        // This shot's format: DNG only on a lens's native ratio with
+        // RAW support. A zoomed still is a JPEG (see stillReader) --
+        // a zoomed RAW still is rejected by the HAL, and only a JPEG
+        // still can switch to the ultra-wide/tele lens for the zoomed
+        // field of view. Phase 6 Scheme A: the old "1x" test is the
+        // special case of this on the logical camera -- on a routed
+        // lens the question is whether THAT lens supports RAW (see
+        // captureRaw, set per lens in buildStillReaders) and whether
+        // the shot is on its native ratio (see effectiveZoomRatio).
         // Phase 6: a fallback session only carries a JPEG reader, so a
         // shot on it is JPEG whatever the zoom says.
-        captureStillRaw = captureRaw && Math.abs(zoomFactor - 1f) < 0.01f
+        captureStillRaw = captureRaw
+                && Math.abs(effectiveZoomRatio() - 1f) < 0.01f
                 && fallbackStillReader == null;
         stillRetried = false;
         fallbackStillNoZoom = false;
@@ -4711,8 +5612,14 @@ public class CameraActivity extends Activity {
             // no zoom control (see applyCaptureSettings); a zoomed still
             // is a JPEG from stillReader.
             applyCaptureSettings(builder, true);
+            // Phase 6 orientation: snapshot this shot's orientation
+            // once, here -- the DNG writer reads it later, when the
+            // phone may already have moved, and the JPEG tag is set
+            // from the same value, so the two formats agree.
+            final int orientation = jpegOrientation();
+            stillDngOrientation = dngOrientationFor(orientation);
             if (!captureStillRaw) {
-                builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation());
+                builder.set(CaptureRequest.JPEG_ORIENTATION, orientation);
                 // Low-light: a JPEG still gets the HAL's best denoise.
                 // (A DNG is unprocessed sensor data by definition -- there
                 // is nothing to denoise, and the dark-scene override in
@@ -4881,9 +5788,108 @@ public class CameraActivity extends Activity {
         createSession();
     }
 
+    /** Phase 6 orientation: the JPEG_ORIENTATION for a still -- the
+     *  clockwise rotation to apply to the stored pixels for correct
+     *  display. The formula is unchanged from the Camera2Basic
+     *  sample; only the input changed: the display rotation used to
+     *  come from the display, which is always ROTATION_0 on this
+     *  portrait-locked page, so a sideways phone still got the
+     *  portrait value. It now comes from the OrientationEventListener
+     *  bucket (see onDeviceOrientationChanged): the listener value
+     *  grows counter-clockwise from natural, so the display rotation
+     *  is (360 - bucket) % 360.
+     *
+     *  <p>Hand-checked with sensorOrientation 90 (Xiaomi 15 rear):
+     *  portrait (bucket 0) -> display 0 -> 90; landscape top-to-right
+     *  (bucket 270) -> display 90 -> 0; upside-down portrait (bucket
+     *  180) -> display 180 -> 270; landscape top-to-left (bucket 90)
+     *  -> display 270 -> 180. If these ever come out mirrored, the
+     *  (360 - bucket) mapping is backwards -- flip it. */
     private int jpegOrientation() {
-        final int rotation = getWindowManager().getDefaultDisplay().getRotation();
+        final int displayDeg = (360 - deviceOrientationBucket) % 360;
+        final int rotation;
+        switch (displayDeg) {
+            case 90: rotation = Surface.ROTATION_90; break;
+            case 180: rotation = Surface.ROTATION_180; break;
+            case 270: rotation = Surface.ROTATION_270; break;
+            default: rotation = Surface.ROTATION_0; break;
+        }
         return (ORIENTATIONS.get(rotation) + sensorOrientation + 270) % 360;
+    }
+
+    /** The ExifInterface orientation constant for a JPEG_ORIENTATION
+     *  value, for DngCreator.setOrientation: both mean "the clockwise
+     *  rotation to apply to the stored pixels for correct display", so
+     *  the mapping is 1:1 by definition (0 NORMAL, 90 ROTATE_90, 180
+     *  ROTATE_180, 270 ROTATE_270). */
+    private static int dngOrientationFor(int jpegOrientation) {
+        switch (jpegOrientation) {
+            case 90: return ExifInterface.ORIENTATION_ROTATE_90;
+            case 180: return ExifInterface.ORIENTATION_ROTATE_180;
+            case 270: return ExifInterface.ORIENTATION_ROTATE_270;
+            default: return ExifInterface.ORIENTATION_NORMAL;
+        }
+    }
+
+    /** Phase 6 orientation: enable the device-orientation listener
+     *  while the page is resumed (it feeds the capture orientation
+     *  and the viewfinder direction indicator). Mirrors
+     *  updateLevelSensor; a device with no orientation sensor simply
+     *  never reports (canDetectOrientation false). */
+    private void updateOrientationListener() {
+        if (deviceOrientationListener == null) return;
+        try {
+            if (resumed
+                    && deviceOrientationListener.canDetectOrientation()) {
+                deviceOrientationListener.enable();
+            } else {
+                deviceOrientationListener.disable();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** One OrientationEventListener reading: bucket it to 0/90/180/270
+     *  with a 10° dead band at the boundaries (a switch needs the raw
+     *  angle within 35° of the new centre -- entering 90° takes 55°,
+     *  leaving it takes 35°, so the bucket cannot flicker), keep the
+     *  last bucket when the device is flat or the reading is unknown,
+     *  and drive the viewfinder indicator from the same bucket the
+     *  capture reads. The first valid reading is taken at once, so
+     *  the indicator is right from the start. */
+    private void onDeviceOrientationChanged(int orientation) {
+        if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return;
+        final int candidate = ((orientation + 45) / 90 % 4) * 90;
+        if (!orientationBucketInit) {
+            deviceOrientationBucket = candidate;
+            orientationBucketInit = true;
+            updateDirectionIndicator();
+            return;
+        }
+        if (candidate == deviceOrientationBucket) return;
+        if (angularDistance(orientation, candidate) > 35) return;
+        deviceOrientationBucket = candidate;
+        updateDirectionIndicator();
+    }
+
+    /** The shortest angular distance between two headings (0-180). */
+    private static int angularDistance(int a, int b) {
+        final int d = Math.abs(a - b) % 360;
+        return d > 180 ? 360 - d : d;
+    }
+
+    /** Point the viewfinder direction indicator at the finished
+     *  photo's "up": the device's clockwise rotation from natural
+     *  (the same bucket the capture orientation reads -- 0 tip up, 90
+     *  tip right, 180 tip down, 270 tip left). Posted to the UI
+     *  thread; the listener may arrive off it. */
+    private void updateDirectionIndicator() {
+        final int target = (360 - deviceOrientationBucket) % 360;
+        runOnUiThread(() -> {
+            if (directionIndicator != null) {
+                directionIndicator.setDirectionRotation(target);
+            }
+        });
     }
 
     private final CameraCaptureSession.CaptureCallback stillCallback =
@@ -4901,6 +5907,7 @@ public class CameraActivity extends Activity {
                     lensDiag("still zoom=" + lensDiagZoomLabel(zoomFactor)
                             + " ratio=" + zoomFactor
                             + " target=" + lensDiagTargetId(zoomFactor)
+                            + " route=" + lensDiagRoute()
                             + " active=" + lensDiagActiveId(result)
                             + " raw=" + captureStillRaw
                             + " size=" + (sr == null ? "?"
@@ -4968,7 +5975,14 @@ public class CameraActivity extends Activity {
                 "phase1-capture-" + System.currentTimeMillis() + ".dng");
         DngCreator creator = null;
         try {
-            creator = new DngCreator(characteristics, result);
+            // Phase 6 Scheme A: the DNG's static metadata must describe
+            // the sensor that captured the pixels (the routed lens's,
+            // not the logical camera's). Phase 6 orientation: the EXIF
+            // orientation tag this file never had -- without it a
+            // portrait DNG shows rotated -90° everywhere that displays
+            // it as-is. The value was snapshotted in doStillCapture.
+            creator = new DngCreator(lensCharacteristics(), result);
+            creator.setOrientation(stillDngOrientation);
             try (OutputStream os = new FileOutputStream(out)) {
                 creator.writeImage(os, image);
             }

@@ -13772,7 +13772,14 @@ public class MainActivity extends Activity {
                 ? "android.permission.READ_MEDIA_IMAGES"
                 : android.Manifest.permission.READ_EXTERNAL_STORAGE;
         try {
-            requestPermissions(new String[]{perm}, REQ_MEDIA);
+            // Phase 6 (D3): first ask goes straight to the system
+            // dialog; after a refusal the user gets the explanation
+            // sheet first, and on permanent denial only the settings
+            // entry. The request code is unchanged, so the existing
+            // onRequestPermissionsResult still fires.
+            PermissionRationale.requestPermission(this, null, perm,
+                    REQ_MEDIA, "需要相册读取权限",
+                    "没有这个权限，相册墙只能看到本应用自己保存的照片。去设置里打开后，就能看到整个相册。");
         } catch (Throwable t) {
             markFile("album: no permission dialog " + t);
         }

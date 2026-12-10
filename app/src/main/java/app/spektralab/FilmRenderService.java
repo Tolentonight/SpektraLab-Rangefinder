@@ -7,10 +7,13 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.util.Log;
 
 import app.spektralab.engine.FotuFilm;
 import app.spektralab.engine.SpektraLabEngine;
@@ -64,6 +67,8 @@ import java.util.Locale;
  * The Fotufilm branch needs no bound engine.
  */
 public final class FilmRenderService {
+
+    private static final String TAG = "FilmRenderService";
 
     /** Default film and paper for a capture: both profiles exist in the engine
      *  resources at 445e314 (engine/resources/profiles/kodak_portra_400.json,
@@ -688,8 +693,14 @@ public final class FilmRenderService {
             while (area / ((long) sample * sample) > sharedMaxPixels) sample *= 2;
             opts.inSampleSize = sample;
         }
-        final Bitmap bitmap = BitmapFactory.decodeFile(source.getAbsolutePath(), opts);
-        if (bitmap == null) throw new IOException("JPEG 解码失败：" + source.getName());
+        final Bitmap decoded = BitmapFactory.decodeFile(source.getAbsolutePath(), opts);
+        if (decoded == null) throw new IOException("JPEG 解码失败：" + source.getName());
+        // Phase 6 orientation: BitmapFactory ignores the EXIF
+        // orientation, so a portrait JPEG original would develop
+        // sideways and export as Orientation 1 (the engine's export
+        // always claims top-left -- see export_metadata.hpp). Rotate
+        // the pixels into display orientation before lifting them.
+        Bitmap bitmap = rotateBitmapForExif(source, decoded);
         final int w = bitmap.getWidth();
         final int h = bitmap.getHeight();
         if (w <= 0 || h <= 0) {
@@ -716,6 +727,65 @@ public final class FilmRenderService {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    /** Rotate a decoded JPEG bitmap into display orientation, from its
+     *  EXIF tag (1 when absent). The same 8-value Matrix mapping as
+     *  FilmDefects.normalizeOrientation and MainActivity
+     *  .rotateForOrientation, kept as a local copy: this path must not
+     *  fail the render when the rotation itself fails, so a failure
+     *  returns the input bitmap (a sideways render beats a lost shot),
+     *  where FilmDefects' copy returns null (its caller skips the
+     *  overlay instead). The input is recycled when a rotated copy is
+     *  made, never otherwise. */
+    private static Bitmap rotateBitmapForExif(File source, Bitmap bitmap) {
+        final int orientation;
+        try {
+            final ExifInterface exif =
+                    new ExifInterface(source.getAbsolutePath());
+            orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL);
+        } catch (Throwable ignored) {
+            return bitmap;
+        }
+        final Matrix m = new Matrix();
+        switch (orientation) {
+            case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                m.postScale(-1f, 1f);
+                break;
+            case ExifInterface.ORIENTATION_ROTATE_180:
+                m.postRotate(180f);
+                break;
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                m.postScale(1f, -1f);
+                break;
+            case ExifInterface.ORIENTATION_TRANSPOSE:
+                m.postRotate(90f);
+                m.postScale(-1f, 1f);
+                break;
+            case ExifInterface.ORIENTATION_ROTATE_90:
+                m.postRotate(90f);
+                break;
+            case ExifInterface.ORIENTATION_TRANSVERSE:
+                m.postRotate(270f);
+                m.postScale(-1f, 1f);
+                break;
+            case ExifInterface.ORIENTATION_ROTATE_270:
+                m.postRotate(270f);
+                break;
+            default:
+                return bitmap; // normal or unknown: nothing to do
+        }
+        try {
+            final Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
+                    bitmap.getWidth(), bitmap.getHeight(), m, true);
+            if (rotated == null || rotated == bitmap) return bitmap;
+            bitmap.recycle();
+            return rotated;
+        } catch (Throwable t) {
+            Log.w(TAG, "orientation rotate failed: " + t.getMessage());
+            return bitmap;
         }
     }
 
