@@ -189,6 +189,17 @@ public class DarkroomActivity extends Activity {
         super.onResume();
         refresh();
         pollHandler.postDelayed(pollRunnable, 500);
+        // Background retention: if the viewed roll is DEVELOPING but no
+        // worker is running (the service was killed while the app was
+        // away), resume it at once -- returning to this page must not
+        // leave the countdown frozen until the user taps "continue".
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed != null
+                && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
+                && !"developing".equals(DevelopService.phase)
+                && !"scanning".equals(DevelopService.phase)) {
+            DevelopService.start(this, viewed.rollId);
+        }
     }
 
     @Override

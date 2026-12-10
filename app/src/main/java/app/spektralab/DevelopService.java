@@ -47,6 +47,15 @@ import java.util.Locale;
  * between frames, and the darkroom resets the roll to READY_TO_DEVELOP,
  * so a cancelled roll starts a fresh countdown on the next run.
  *
+ * <p>Background retention: the service is START_STICKY, so a system kill
+ *  while the app is away restarts it with a null intent, and the null-
+ *  intent path resumes the DEVELOPING roll from the store. If the
+ *  countdown already elapsed while away, the run skips straight to
+ *  scanning instead of restarting from full. Returning to the darkroom
+ *  also auto-restarts a dead worker. Xiaomi battery optimisation can
+ *  still stop the app entirely; that needs the user's system setting,
+ *  which the app cannot force (see docs/BACKGROUND-DEVELOP.md).
+ *
  * <p>The service never creates the render engine: the UI (MainActivity's
  * startup warm-up, the same path openCamera uses) binds it first, and the
  * service fails loudly if it is unbound.
@@ -137,7 +146,24 @@ public class DevelopService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_NOT_STICKY;
+        // Background retention: this service is START_STICKY, so after a
+        // system kill the system restarts it -- with a null intent. Find
+        // the roll that was developing and resume it; if none, stop
+        // quietly. A cancel is the one path that must never come back:
+        // it stays START_NOT_STICKY and the roll is reset by its caller.
+        if (intent == null) {
+            final String resumeRoll = findDevelopingRoll();
+            if (resumeRoll == null) {
+                stopSelf();
+                return START_STICKY;
+            }
+            if (worker != null && worker.isAlive()) return START_STICKY;
+            stopRequested = false;
+            startFg(buildNotification("冲洗准备中…", true));
+            worker = new Thread(() -> runDevelop(resumeRoll), "develop-worker");
+            worker.start();
+            return START_STICKY;
+        }
         if (ACTION_CANCEL.equals(intent.getAction())) {
             // Phase 4: stop a running develop. The worker exits at its
             // next check and the roll reset is the caller's job (see
@@ -153,16 +179,32 @@ public class DevelopService extends Service {
             return START_NOT_STICKY;
         }
         if (!ACTION_DEVELOP.equals(intent.getAction())) {
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         final String rollId = intent.getStringExtra(EXTRA_ROLL_ID);
-        if (rollId == null) return START_NOT_STICKY;
-        if (worker != null && worker.isAlive()) return START_NOT_STICKY; // one scan at a time
+        if (rollId == null) return START_STICKY;
+        if (worker != null && worker.isAlive()) return START_STICKY; // one scan at a time
         stopRequested = false;
         startFg(buildNotification("冲洗准备中…", true));
         worker = new Thread(() -> runDevelop(rollId), "develop-worker");
         worker.start();
-        return START_NOT_STICKY;
+        return START_STICKY;
+    }
+
+    /** The roll that was developing when the service died, if any: the
+     *  newest DEVELOPING roll in the store, or null. Used by the null-
+     *  intent restart path; any store failure means "nothing to resume". */
+    private String findDevelopingRoll() {
+        try {
+            FilmRollStore.init(this);
+            for (FilmRollStore.FilmRoll roll : FilmRollStore.listRolls(this)) {
+                if (FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                    return roll.rollId;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     @Override
@@ -214,6 +256,15 @@ public class DevelopService extends Service {
                 fail("本卷没有底片。");
                 return;
             }
+            // Background retention: a cancel may have landed between the
+            // worker starting and this read (restart race). If it did,
+            // exit without flipping the roll back to DEVELOPING -- the
+            // caller already reset it to READY_TO_DEVELOP.
+            if (stopRequested) {
+                phase = "";
+                stopSelf();
+                return;
+            }
             FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPING);
 
             // ---- countdown (skipped when a previous run already finished it) ----
@@ -230,6 +281,14 @@ public class DevelopService extends Service {
                     // Resume a countdown that was interrupted by a kill.
                     developTotalMs = roll.developTotalMs;
                     developRemainingMs = roll.developEndsAt - now;
+                } else if (roll.developEndsAt > 0 && roll.developEndsAt <= now) {
+                    // Background retention: the countdown already elapsed
+                    // while the app was away. Skip straight to scanning --
+                    // never restart the countdown from full. The while
+                    // loop below exits at once with 0 remaining.
+                    developTotalMs = roll.developTotalMs > 0
+                            ? roll.developTotalMs : total;
+                    developRemainingMs = 0;
                 } else {
                     developTotalMs = total;
                     developRemainingMs = total;
