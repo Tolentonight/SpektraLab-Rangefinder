@@ -34,7 +34,13 @@ pages, instead of one selection per page.
   shows a fixed "直接扫描" note. `selectFilm`/`selectPaper`/
   `selectMedium` write the shared store and the shooting roll; the
   camera result now returns `EXTRA_FILM`, `EXTRA_PAPER` and
-  `EXTRA_PAPER_AUTO` with the finished photo.
+  `EXTRA_PAPER_AUTO` with the finished photo. The drawer is
+  multi-step: picking a film keeps it open (the content rebuilds in
+  place, scroll position kept) so the paper can be picked next, and
+  dismissing the paper sheet returns to the film sheet; the drawer
+  only closes on the scrim above it, the "完成" pill, a handle drag,
+  or Back (Back from the paper sheet goes up one level, to the film
+  sheet).
 - **Home editor (`MainActivity`)**: the camera result is opened through
   `openFinishedPhoto`, which files the film/paper with the new frame in
   `rememberFrame` — before the session is built, so the first render
@@ -97,6 +103,11 @@ pages, instead of one selection per page.
 6. In the darkroom, tap a developed frame: it opens in the home editor
    directly (no system chooser), with the roll's film and paper
    located.
+7. Drawer multi-step: open the camera film sheet, pick a film — the
+   sheet stays open, the picked card is highlighted and the paper row
+   follows; tap "更换", pick a paper — the film sheet comes back;
+   tap the blank area above the sheet and it closes. Back from the
+   paper sheet goes up one level, to the film sheet.
 7. Fotufilm: the film sheet's row shows the medium; changing it changes
    the render's medium; a roll still develops on the default medium.
 

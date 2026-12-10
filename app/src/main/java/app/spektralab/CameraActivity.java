@@ -156,6 +156,9 @@ public class CameraActivity extends Activity {
     private View flashView;
     private M3SheetView settingsSheet;
     private M3SheetView filmSheet;
+    /** The film sheet's scroll view, kept so a film tap can rebuild the
+     *  sheet without losing the scroll position. */
+    private android.widget.ScrollView filmSheetScroll;
     /** The paper/base sheet, opened from the film sheet's paper row. */
     private M3SheetView paperSheet;
     private View rootView;
@@ -759,6 +762,14 @@ public class CameraActivity extends Activity {
         filmSheet.setTheme(theme);
         paperSheet = new M3SheetView(this);
         paperSheet.setTheme(theme);
+        // The paper sheet is one level inside the film sheet: dismissing
+        // it (pick, scrim, drag or Back) returns to the film sheet, so
+        // film and paper can be picked in one drawer session. The film
+        // sheet itself closes on its own scrim, Done pill or Back.
+        paperSheet.setOnDismissListener(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            showFilmSheet();
+        });
 
         applySystemBars();
         root.requestApplyInsets();
@@ -1173,8 +1184,9 @@ public class CameraActivity extends Activity {
                         + (FilmRollStore.isPaperAuto(this) ? "（随胶片）" : ""),
                 Toast.LENGTH_SHORT).show();
         refreshRollUi();
+        // The paper sheet's dismiss listener brings the film sheet
+        // back, so film and paper can be picked in one drawer session.
         if (paperSheet != null) paperSheet.hide();
-        if (filmSheet != null && filmSheet.isShowing()) buildFilmSheetContent();
     }
 
     /** Apply a Fotufilm output medium from the medium sheet. The medium
@@ -1202,8 +1214,9 @@ public class CameraActivity extends Activity {
                 "介质：" + FotuFilm.mediumLabel(medium),
                 Toast.LENGTH_SHORT).show();
         refreshRollUi();
+        // The paper sheet's dismiss listener brings the film sheet
+        // back, so film and paper can be picked in one drawer session.
         if (paperSheet != null) paperSheet.hide();
-        if (filmSheet != null && filmSheet.isShowing()) buildFilmSheetContent();
     }
 
     /** The paper/base sheet (SpektraLab) or the medium sheet (Fotufilm),
@@ -2129,6 +2142,7 @@ public class CameraActivity extends Activity {
     private void buildFilmSheetContent() {
         final android.widget.ScrollView scroll =
                 new android.widget.ScrollView(this);
+        filmSheetScroll = scroll;
         final LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(14), dp(18), dp(26));
@@ -2209,8 +2223,20 @@ public class CameraActivity extends Activity {
                     : theme.onSurfaceVariant);
             card.addView(iso);
             card.setOnClickListener(v -> {
+                // Multi-step: the sheet stays open so the paper can be
+                // picked next; it closes on the scrim, the Done pill
+                // or Back. Rebuild to refresh the highlight and the
+                // paper row, keeping the scroll position.
+                final int keepY = filmSheetScroll == null ? 0
+                        : filmSheetScroll.getScrollY();
                 selectFilm(info.stockId, true);
-                filmSheet.hide();
+                if (filmSheet != null) {
+                    buildFilmSheetContent();
+                    if (filmSheetScroll != null) {
+                        filmSheetScroll.post(() ->
+                                filmSheetScroll.scrollTo(0, keepY));
+                    }
+                }
             });
             final GridLayout.LayoutParams cardLp =
                     new GridLayout.LayoutParams();
@@ -2241,6 +2267,11 @@ public class CameraActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (paperSheet != null && paperSheet.isShowing()) {
+            // One level up: the dismiss listener brings the film sheet back.
+            paperSheet.hide();
+            return;
+        }
         if (filmSheet != null && filmSheet.isShowing()) {
             filmSheet.hide();
             return;
