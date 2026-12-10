@@ -341,7 +341,34 @@ public final class FilmRenderService {
     public static Uri render(Context context, String sourcePath,
                              String filmStock, String printStock,
                              DevelopTemp.Profile profile) throws IOException {
+        // Phase 5 (defects): a shot with no roll gets a fresh solo seed
+        // and the live defect settings; a roll frame should use the
+        // 7-argument overload below with its stored seed instead.
+        return render(context, sourcePath, filmStock, printStock, profile,
+                "solo-" + System.currentTimeMillis(), -1, 0,
+                FilmDefects.Settings.read(context));
+    }
+
+    /**
+     * Phase 5 (defects): the full render entry. The defect overlay runs
+     * on the finished JPEG after export -- after the session is closed
+     * and the pool is trimmed on the SpektraLab path -- and before the
+     * album write, so the album only ever receives the defected file.
+     * The settings are a per-run snapshot (the develop service reads
+     * them once, like the temperature profile), never live prefs.
+     *
+     * @param defectSeed   the frame's stored seed ("rollId_frameIndex")
+     * @param frameIndex   the frame's index in its roll, or -1 with no roll
+     * @param frameCount   the roll's size, or 0 with no roll
+     * @param defects      the defect settings for this render, never null
+     */
+    public static Uri render(Context context, String sourcePath,
+                             String filmStock, String printStock,
+                             DevelopTemp.Profile profile, String defectSeed,
+                             int frameIndex, int frameCount,
+                             FilmDefects.Settings defects) throws IOException {
         if (profile == null) throw new IllegalArgumentException("profile is null");
+        if (defects == null) throw new IllegalArgumentException("defects is null");
         if (context == null) throw new IllegalArgumentException("context is null");
         if (sourcePath == null || sourcePath.isEmpty()) {
             throw new IllegalArgumentException("sourcePath is empty");
@@ -360,8 +387,12 @@ public final class FilmRenderService {
             rendering = true;
         }
         try {
-            if (fotu) return renderFotuLocked(context, source, film, paper, profile);
-            return renderLocked(context, engine, source, film, paper, profile);
+            if (fotu) {
+                return renderFotuLocked(context, source, film, paper, profile,
+                        defectSeed, frameIndex, frameCount, defects);
+            }
+            return renderLocked(context, engine, source, film, paper, profile,
+                    defectSeed, frameIndex, frameCount, defects);
         } finally {
             synchronized (RENDER_GATE) {
                 rendering = false;
@@ -394,7 +425,10 @@ public final class FilmRenderService {
      */
     private static Uri renderFotuLocked(Context context, File source,
                                         String filmStock, String paper,
-                                        DevelopTemp.Profile profile) throws IOException {
+                                        DevelopTemp.Profile profile,
+                                        String defectSeed, int frameIndex,
+                                        int frameCount,
+                                        FilmDefects.Settings defects) throws IOException {
         final String id = FotuFilm.idOf(filmStock);
         final String root;
         try {
@@ -439,6 +473,9 @@ public final class FilmRenderService {
                     + "（整幅浮点解码要一次装下）。关掉其它应用再试，或换 SpektraLab 引擎的胶片导出");
             throw new IOException("fotufilm 渲染失败（返回 " + rc + "）");
         }
+        // Phase 5 (defects): overlay on the finished JPEG, before the
+        // album write. A failed overlay leaves the clean file in place.
+        FilmDefects.applyToFile(out, defects, defectSeed, frameIndex, frameCount);
         return saveToAlbum(context, out,
                 "SpektraLab_" + System.currentTimeMillis() + ".jpg");
     }
@@ -475,7 +512,10 @@ public final class FilmRenderService {
 
     private static Uri renderLocked(Context context, SpektraLabEngine engine,
                                     File source, String film, String paper,
-                                    DevelopTemp.Profile profile) throws IOException {
+                                    DevelopTemp.Profile profile,
+                                    String defectSeed, int frameIndex,
+                                    int frameCount,
+                                    FilmDefects.Settings defects) throws IOException {
         final String lowerName = source.getName().toLowerCase(Locale.US);
         final boolean raw = lowerName.endsWith(".dng");
         final boolean jpeg = lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg");
@@ -511,8 +551,6 @@ public final class FilmRenderService {
             if (info == null || info.length < 2 || info[0] <= 0 || info[1] <= 0) {
                 throw new IOException("渲染引擎没有返回成片尺寸。");
             }
-            return saveToAlbum(context, tmp,
-                    "SpektraLab_" + System.currentTimeMillis() + ".jpg");
         } catch (RuntimeException e) {
             throw new IOException("渲染失败：" + String.valueOf(e.getMessage()), e);
         } finally {
@@ -528,6 +566,19 @@ public final class FilmRenderService {
                 engine.trimPool();
             } catch (Throwable ignored) {
             }
+        }
+        // Phase 5 (defects): the session is closed and the pool is
+        // trimmed, so the defect bitmap is the only large allocation
+        // alive. Overlay on the finished JPEG, then the album write.
+        // A failed overlay leaves the clean file in place. A
+        // RuntimeException from the album write is wrapped exactly as
+        // the old in-try return did.
+        try {
+            FilmDefects.applyToFile(tmp, defects, defectSeed, frameIndex, frameCount);
+            return saveToAlbum(context, tmp,
+                    "SpektraLab_" + System.currentTimeMillis() + ".jpg");
+        } catch (RuntimeException e) {
+            throw new IOException("渲染失败：" + String.valueOf(e.getMessage()), e);
         }
     }
 

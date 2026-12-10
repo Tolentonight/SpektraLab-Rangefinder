@@ -321,6 +321,10 @@ public class DevelopService extends Service {
             // Phase 4: the temperature profile for this whole run, read
             // once so every frame develops at the same temperature.
             final DevelopTemp.Profile tempProfile = DevelopTemp.currentProfile(this);
+            // Phase 5 (defects): the same rule -- read the defect
+            // settings once per run, so every frame of a roll gets the
+            // same switches and intensity.
+            final FilmDefects.Settings defectSettings = FilmDefects.Settings.read(this);
             phase = "scanning";
             final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
             for (FilmRollStore.ShotFrame frame : frames) {
@@ -337,7 +341,9 @@ public class DevelopService extends Service {
                 final Uri out;
                 try {
                     out = FilmRenderService.render(this, frame.originalPath,
-                            roll.filmStock, roll.printStock, tempProfile);
+                            roll.filmStock, roll.printStock, tempProfile,
+                            frame.seed, frame.frameIndex, roll.frames.size(),
+                            defectSettings);
                 } catch (Throwable t) {
                     fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
                             + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");

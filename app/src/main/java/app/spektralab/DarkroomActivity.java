@@ -2,6 +2,7 @@ package app.spektralab;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -468,7 +469,7 @@ public class DarkroomActivity extends Activity {
         developButton.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-            startDevelop();
+            showDevelopConfirm();
         });
         final LinearLayout.LayoutParams devLp =
                 new LinearLayout.LayoutParams(-1, -2);
@@ -573,6 +574,115 @@ public class DarkroomActivity extends Activity {
     // ------------------------------------------------------------------
     // Actions.
     // ------------------------------------------------------------------
+
+    /** Phase 5 (defects): the send-to-develop confirm dialog. The roll
+     *  summary, the three defect switches and the shared intensity
+     *  slider live here as well as in the camera settings -- both edit
+     *  the same prefs, so a pick in either place is the pick everywhere.
+     *  The switches write prefs at once; confirming only starts the
+     *  develop run, which snapshots the settings for the whole roll. */
+    private void showDevelopConfirm() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null) return;
+        if (!FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)
+                && !FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
+            return;
+        }
+        if ("developing".equals(DevelopService.phase)
+                || "scanning".equals(DevelopService.phase)) {
+            Toast.makeText(this, "正在冲洗中…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(8), dp(20), dp(4));
+        body.addView(defectRow("随机漏光", "暖红/琥珀光斑，片头片尾更重",
+                CameraSettings.isDefectLightLeak(this),
+                on -> CameraSettings.setDefectLightLeak(this, on)),
+                new LinearLayout.LayoutParams(-1, -2));
+        body.addView(defectRow("胶片划痕", "细微纵向划痕线，低对比度",
+                CameraSettings.isDefectScratches(this),
+                on -> CameraSettings.setDefectScratches(this, on)),
+                new LinearLayout.LayoutParams(-1, -2));
+        body.addView(defectRow("暗房微尘", "极小低透明度暗点/亮点",
+                CameraSettings.isDefectDust(this),
+                on -> CameraSettings.setDefectDust(this, on)),
+                new LinearLayout.LayoutParams(-1, -2));
+        final TextView intensityLabel = new TextView(this);
+        intensityLabel.setTextSize(14);
+        intensityLabel.setTextColor(theme.onSurface);
+        intensityLabel.setPadding(0, dp(10), 0, 0);
+        body.addView(intensityLabel,
+                new LinearLayout.LayoutParams(-1, -2));
+        final SeekBar intensitySeek = new SeekBar(this);
+        intensitySeek.setMax(100);
+        intensitySeek.setProgress(CameraSettings.getDefectIntensity(this));
+        intensitySeek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(SeekBar seekBar,
+                                                  int progress, boolean fromUser) {
+                        if (!fromUser) return;
+                        CameraSettings.setDefectIntensity(
+                                DarkroomActivity.this, progress);
+                        intensityLabel.setText("瑕疵强度 · " + progress + "%");
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(SeekBar seekBar) {
+                    }
+
+                    @Override
+                    public void onStopTrackingTouch(SeekBar seekBar) {
+                    }
+                });
+        intensityLabel.setText("瑕疵强度 · "
+                + CameraSettings.getDefectIntensity(this) + "%");
+        body.addView(intensitySeek,
+                new LinearLayout.LayoutParams(-1, -2));
+        final boolean resume = FilmRollStore.STATUS_DEVELOPING.equals(viewed.status);
+        new AlertDialog.Builder(this)
+                .setTitle(resume ? "继续冲洗" : "送冲确认")
+                .setMessage(viewed.name + " · " + viewed.frames.size() + " 张\n"
+                        + "瑕疵按每张底片的种子确定，同一张重冲图案不变；"
+                        + "已扫过的帧不再重扫。")
+                .setView(body)
+                .setNegativeButton("取消", null)
+                .setPositiveButton(resume ? "继续冲洗" : "开始冲洗",
+                        (d, w) -> startDevelop())
+                .show();
+    }
+
+    /** One defect switch row for the develop-confirm dialog: label on
+     *  the left, M3 switch on the right. */
+    private LinearLayout defectRow(String title, String desc, boolean checked,
+                                   M3SwitchView.OnCheckedChangeListener listener) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        final LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f));
+        final TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(14);
+        titleView.setTextColor(theme.onSurface);
+        textCol.addView(titleView);
+        final TextView descView = new TextView(this);
+        descView.setText(desc);
+        descView.setTextSize(11);
+        descView.setTextColor(theme.onSurfaceVariant);
+        textCol.addView(descView);
+        row.addView(textCol);
+        final M3SwitchView switchView = new M3SwitchView(this);
+        switchView.setTheme(theme);
+        switchView.setChecked(checked, false);
+        switchView.setOnCheckedChangeListener(listener);
+        row.addView(switchView);
+        return row;
+    }
 
     private void startDevelop() {
         // Multi-roll: develop the roll this page is showing, not "the"

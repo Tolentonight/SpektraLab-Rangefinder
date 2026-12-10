@@ -64,6 +64,17 @@ public final class CameraSettings {
      *  a recommendation must never move the film without being asked. */
     private static final String KEY_SCENE_AUTO = "scene_auto";
 
+    /** Phase 5 (defects): film-defect overlay switches, all off by
+     *  default -- an existing render must not change until the user
+     *  opts in -- plus one shared intensity (0-100, default 60). */
+    private static final String KEY_DEFECT_LEAK = "defect_light_leak";
+    private static final String KEY_DEFECT_SCRATCHES = "defect_scratches";
+    private static final String KEY_DEFECT_DUST = "defect_dust";
+    private static final String KEY_DEFECT_INTENSITY = "defect_intensity";
+    /** Default defect intensity (percent) when the user never touched
+     *  the slider. */
+    public static final int DEFECT_INTENSITY_DEFAULT = 60;
+
     /** Manual-focus detents: 9 stops from nearest to infinity, spaced
      *  evenly in diopters (1/distance), so the lens moves evenly and
      *  the distance labels spread naturally (0.25m, 0.5m, 1m, 2m, ∞). */
@@ -250,6 +261,44 @@ public final class CameraSettings {
 
     public static void setSceneAuto(Context context, boolean auto) {
         prefs(context).edit().putBoolean(KEY_SCENE_AUTO, auto).apply();
+    }
+
+    /** Phase 5 (defects): the three overlay switches. All default off,
+     *  so enabling a defect is always an explicit user choice. */
+    public static boolean isDefectLightLeak(Context context) {
+        return prefs(context).getBoolean(KEY_DEFECT_LEAK, false);
+    }
+
+    public static void setDefectLightLeak(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_DEFECT_LEAK, on).apply();
+    }
+
+    public static boolean isDefectScratches(Context context) {
+        return prefs(context).getBoolean(KEY_DEFECT_SCRATCHES, false);
+    }
+
+    public static void setDefectScratches(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_DEFECT_SCRATCHES, on).apply();
+    }
+
+    public static boolean isDefectDust(Context context) {
+        return prefs(context).getBoolean(KEY_DEFECT_DUST, false);
+    }
+
+    public static void setDefectDust(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_DEFECT_DUST, on).apply();
+    }
+
+    /** Phase 5 (defects): shared intensity, 0-100, clamped on read. */
+    public static int getDefectIntensity(Context context) {
+        final int v = prefs(context).getInt(KEY_DEFECT_INTENSITY,
+                DEFECT_INTENSITY_DEFAULT);
+        return Math.max(0, Math.min(100, v));
+    }
+
+    public static void setDefectIntensity(Context context, int intensity) {
+        prefs(context).edit().putInt(KEY_DEFECT_INTENSITY,
+                Math.max(0, Math.min(100, intensity))).apply();
     }
 
     /** Phase 3: fast capture -- skip the shutter press animation and the

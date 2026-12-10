@@ -173,6 +173,12 @@ public class CameraActivity extends Activity {
     private M3SwitchView soundSwitch;
     /** Phase 4 (weather-develop): the auto scene film pick switch. */
     private M3SwitchView sceneAutoSwitch;
+    /** Phase 5 (defects): the three overlay switches + intensity slider. */
+    private M3SwitchView leakSwitch;
+    private M3SwitchView scratchSwitch;
+    private M3SwitchView dustSwitch;
+    private android.widget.SeekBar defectIntensitySeek;
+    private TextView defectIntensityLabel;
     private M3SegmentedView meteringSegmented;
     private LinearLayout wbChipRow;
     private LinearLayout shutterChipRow;
@@ -2022,6 +2028,72 @@ public class CameraActivity extends Activity {
                 "打开相机时按当时天气与时段推荐胶片（手动换片后不再自动改）",
                 sceneAutoSwitch));
 
+        // Phase 5 (defects): three independent overlay switches, all
+        // off by default, plus one shared intensity slider. The switches
+        // write prefs at once; the render reads them at capture time.
+        content.addView(sectionTitle("胶片瑕疵"));
+        leakSwitch = new M3SwitchView(this);
+        leakSwitch.setTheme(theme);
+        leakSwitch.setOnCheckedChangeListener(on ->
+                CameraSettings.setDefectLightLeak(this, on));
+        content.addView(settingRow("随机漏光",
+                "暖红/琥珀光斑与边缘漏光，片头片尾更重", leakSwitch));
+        scratchSwitch = new M3SwitchView(this);
+        scratchSwitch.setTheme(theme);
+        scratchSwitch.setOnCheckedChangeListener(on ->
+                CameraSettings.setDefectScratches(this, on));
+        content.addView(settingRow("胶片划痕",
+                "细微纵向划痕线，低对比度不遮主体", scratchSwitch));
+        dustSwitch = new M3SwitchView(this);
+        dustSwitch.setTheme(theme);
+        dustSwitch.setOnCheckedChangeListener(on ->
+                CameraSettings.setDefectDust(this, on));
+        content.addView(settingRow("暗房微尘",
+                "极小低透明度暗点/亮点", dustSwitch));
+        defectIntensityLabel = new TextView(this);
+        defectIntensityLabel.setTextSize(14);
+        defectIntensityLabel.setTextColor(theme.onSurface);
+        defectIntensitySeek = new android.widget.SeekBar(this);
+        defectIntensitySeek.setMax(100);
+        defectIntensitySeek.setOnSeekBarChangeListener(
+                new android.widget.SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(
+                            android.widget.SeekBar seekBar, int progress,
+                            boolean fromUser) {
+                        if (!fromUser) return;
+                        CameraSettings.setDefectIntensity(
+                                CameraActivity.this, progress);
+                        syncDefectIntensityLabel(progress);
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(
+                            android.widget.SeekBar seekBar) {
+                    }
+
+                    @Override
+                    public void onStopTrackingTouch(
+                            android.widget.SeekBar seekBar) {
+                    }
+                });
+        final LinearLayout intensityRow = new LinearLayout(this);
+        intensityRow.setOrientation(LinearLayout.VERTICAL);
+        intensityRow.setPadding(dp(12), dp(12), dp(12), dp(12));
+        final android.graphics.drawable.GradientDrawable intensityBg =
+                new android.graphics.drawable.GradientDrawable();
+        intensityBg.setColor(theme.surfaceContainer);
+        intensityBg.setCornerRadius(dp(16));
+        intensityRow.setBackground(intensityBg);
+        intensityRow.addView(defectIntensityLabel,
+                new LinearLayout.LayoutParams(-1, -2));
+        intensityRow.addView(defectIntensitySeek,
+                new LinearLayout.LayoutParams(-1, -2));
+        final LinearLayout.LayoutParams intensityLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        intensityLp.bottomMargin = dp(8);
+        content.addView(intensityRow, intensityLp);
+
         // Skins: Haze / Forest / Leica (the prototype's three). Picking
         // one re-themes the camera page at once (applyTheme closes this
         // sheet; the page behind is already in the new skin).
@@ -2172,6 +2244,23 @@ public class CameraActivity extends Activity {
             sceneAutoSwitch.setChecked(
                     CameraSettings.isSceneAuto(this), false);
         }
+        if (leakSwitch != null) {
+            leakSwitch.setChecked(
+                    CameraSettings.isDefectLightLeak(this), false);
+        }
+        if (scratchSwitch != null) {
+            scratchSwitch.setChecked(
+                    CameraSettings.isDefectScratches(this), false);
+        }
+        if (dustSwitch != null) {
+            dustSwitch.setChecked(
+                    CameraSettings.isDefectDust(this), false);
+        }
+        final int defectIntensity = CameraSettings.getDefectIntensity(this);
+        if (defectIntensitySeek != null) {
+            defectIntensitySeek.setProgress(defectIntensity);
+        }
+        syncDefectIntensityLabel(defectIntensity);
         if (soundSwitch != null) {
             soundSwitch.setChecked(
                     CameraSettings.getShutterSound(this), false);
@@ -2195,6 +2284,13 @@ public class CameraActivity extends Activity {
         syncChipRow(wbChipRow, CameraSettings.getWb(this));
         syncChipRow(shutterChipRow, CameraSettings.getShutterNs(this));
         syncChipRow(isoChipRow, CameraSettings.getIso(this));
+    }
+
+    /** Phase 5 (defects): the intensity label above the slider. */
+    private void syncDefectIntensityLabel(int intensity) {
+        if (defectIntensityLabel != null) {
+            defectIntensityLabel.setText("瑕疵强度 · " + intensity + "%");
+        }
     }
 
     /** A signature of the device caps the chips depend on; when it
