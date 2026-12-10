@@ -77,9 +77,12 @@ public final class AppFonts {
                             ctx.getAssets(), HAN_PATH).build();
             // CustomFallbackBuilder takes a FontFamily, not a Font:
             // each side is wrapped in its own one-font family.
+            // setStyle takes a FontStyle object, not (weight, italic).
             return new Typeface.CustomFallbackBuilder(
                             new android.graphics.fonts.FontFamily.Builder(latin).build())
-                    .setStyle(weight, italic)
+                    .setStyle(new android.graphics.fonts.FontStyle(weight,
+                            italic ? android.graphics.fonts.FontStyle.FONT_SLANT_ITALIC
+                                    : android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT))
                     .addCustomFallback(
                             new android.graphics.fonts.FontFamily.Builder(han).build())
                     .build();
