@@ -52,7 +52,7 @@ public class TactileEngineSwitchView extends View {
         theme = TactileTheme.load(context);
         setClickable(true);
         textPaint.setTextSize(sp(TEXT_SP));
-        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        AppFonts.applyToPaint(getContext(), textPaint, android.graphics.Typeface.BOLD);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }
 

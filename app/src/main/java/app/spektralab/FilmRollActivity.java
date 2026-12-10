@@ -124,7 +124,7 @@ public class FilmRollActivity extends Activity {
 
         final TextView title = new TextView(this);
         title.setText("胶卷");
-        title.setTextSize(22);
+        title.setTextSize(24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(theme.onSurface);
         title.setPadding(0, dp(12), 0, 0);
@@ -132,7 +132,7 @@ public class FilmRollActivity extends Activity {
 
         final TextView subtitle = new TextView(this);
         subtitle.setText("暗房 · 装卷");
-        subtitle.setTextSize(13);
+        subtitle.setTextSize(14);
         subtitle.setTextColor(theme.onSurfaceVariant);
         subtitle.setPadding(0, dp(2), 0, 0);
         content.addView(subtitle, new LinearLayout.LayoutParams(-2, -2));
@@ -160,13 +160,13 @@ public class FilmRollActivity extends Activity {
         final LinearLayout statusCol = new LinearLayout(this);
         statusCol.setOrientation(LinearLayout.VERTICAL);
         statusTitle = new TextView(this);
-        statusTitle.setTextSize(16);
+        statusTitle.setTextSize(18);
         statusTitle.setTypeface(Typeface.DEFAULT_BOLD);
         statusTitle.setTextColor(theme.onSurface);
         statusCol.addView(statusTitle,
                 new LinearLayout.LayoutParams(-1, -2));
         statusDetail = new TextView(this);
-        statusDetail.setTextSize(13);
+        statusDetail.setTextSize(14);
         statusDetail.setTextColor(theme.onSurfaceVariant);
         statusDetail.setPadding(0, dp(4), 0, 0);
         statusCol.addView(statusDetail,
@@ -198,7 +198,7 @@ public class FilmRollActivity extends Activity {
         loadSection.setOrientation(LinearLayout.VERTICAL);
         final TextView loadLabel = new TextView(this);
         loadLabel.setText("装卷");
-        loadLabel.setTextSize(16);
+        loadLabel.setTextSize(18);
         loadLabel.setTypeface(Typeface.DEFAULT_BOLD);
         loadLabel.setTextColor(theme.onSurface);
         loadLabel.setPadding(0, dp(20), 0, dp(8));
@@ -219,12 +219,12 @@ public class FilmRollActivity extends Activity {
         final LinearLayout filmCol = new LinearLayout(this);
         filmCol.setOrientation(LinearLayout.VERTICAL);
         filmName = new TextView(this);
-        filmName.setTextSize(15);
+        filmName.setTextSize(17);
         filmName.setTypeface(Typeface.DEFAULT_BOLD);
         filmName.setTextColor(theme.onSurface);
         filmCol.addView(filmName, new LinearLayout.LayoutParams(-1, -2));
         filmSub = new TextView(this);
-        filmSub.setTextSize(12);
+        filmSub.setTextSize(13);
         filmSub.setTextColor(theme.onSurfaceVariant);
         filmSub.setPadding(0, dp(4), 0, 0);
         filmCol.addView(filmSub, new LinearLayout.LayoutParams(-1, -2));
@@ -261,7 +261,7 @@ public class FilmRollActivity extends Activity {
         loadSection.addView(sizeRow, new LinearLayout.LayoutParams(-1, -2));
         final TextView loadNote = new TextView(this);
         loadNote.setText("胶卷在冲洗前都可以换片，冲洗开始后锁定。3 张是测试规格，跑全流程用。");
-        loadNote.setTextSize(12);
+        loadNote.setTextSize(13);
         loadNote.setTextColor(theme.onSurfaceVariant);
         loadNote.setPadding(0, dp(8), 0, 0);
         loadSection.addView(loadNote, new LinearLayout.LayoutParams(-1, -2));
@@ -313,7 +313,7 @@ public class FilmRollActivity extends Activity {
     private TextView tonalPill(String text) {
         final TextView pill = new TextView(this);
         pill.setText(text);
-        pill.setTextSize(13);
+        pill.setTextSize(14);
         pill.setGravity(android.view.Gravity.CENTER);
         pill.setPadding(dp(14), dp(10), dp(14), dp(10));
         pill.setTextColor(theme.onSurface);
@@ -330,7 +330,7 @@ public class FilmRollActivity extends Activity {
     private TextView actionButton(String text, int bg, int fg) {
         final TextView b = new TextView(this);
         b.setText(text);
-        b.setTextSize(15);
+        b.setTextSize(17);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(android.view.Gravity.CENTER);
         b.setPadding(0, dp(14), 0, dp(14));
@@ -420,14 +420,14 @@ public class FilmRollActivity extends Activity {
                 0, LayoutParams.WRAP_CONTENT, 1f));
         final TextView title = new TextView(this);
         title.setText("胶片暗盒库");
-        title.setTextSize(16);
+        title.setTextSize(18);
         title.setTypeface(null, Typeface.BOLD);
         title.setTextColor(theme.onSurface);
         titleCol.addView(title);
         final TextView sub = new TextView(this);
         sub.setText(FilmRollStore.getEngine(this)
                 == FilmRollStore.ENGINE_FOTUFILM ? "Fotufilm" : "SpektraLab");
-        sub.setTextSize(11);
+        sub.setTextSize(12);
         sub.setTextColor(theme.onSurfaceVariant);
         titleCol.addView(sub);
         header.addView(titleCol);
@@ -476,14 +476,14 @@ public class FilmRollActivity extends Activity {
             colLp.setMargins(dp(12), 0, dp(8), 0);
             final TextView name = new TextView(this);
             name.setText(info.name);
-            name.setTextSize(15);
+            name.setTextSize(17);
             name.setTypeface(null, Typeface.BOLD);
             name.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurface);
             col.addView(name, new LinearLayout.LayoutParams(-1, -2));
             final TextView iso = new TextView(this);
             iso.setText(info.iso == null ? "" : info.iso);
-            iso.setTextSize(12);
+            iso.setTextSize(13);
             iso.setTextColor(selected ? theme.onPrimaryContainer
                     : theme.onSurfaceVariant);
             iso.setPadding(0, dp(2), 0, 0);
@@ -491,7 +491,7 @@ public class FilmRollActivity extends Activity {
             row.addView(col, colLp);
             final TextView mark = new TextView(this);
             mark.setText(selected ? "✓ 已装入" : "›");
-            mark.setTextSize(selected ? 13 : 18);
+            mark.setTextSize(selected ? 14 : 20);
             mark.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
             mark.setTextColor(selected ? theme.primary
                     : theme.onSurfaceVariant);

@@ -145,7 +145,7 @@ public class DarkroomActivity extends Activity {
 
         final TextView title = new TextView(this);
         title.setText("冲洗室");
-        title.setTextSize(22);
+        title.setTextSize(24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(theme.onSurface);
         title.setPadding(0, dp(12), 0, 0);
@@ -153,7 +153,7 @@ public class DarkroomActivity extends Activity {
 
         final TextView subtitle = new TextView(this);
         subtitle.setText("暗房 · 冲洗扫描");
-        subtitle.setTextSize(13);
+        subtitle.setTextSize(14);
         subtitle.setTextColor(theme.onSurfaceVariant);
         subtitle.setPadding(0, dp(2), 0, 0);
         content.addView(subtitle, new LinearLayout.LayoutParams(-2, -2));
@@ -175,12 +175,12 @@ public class DarkroomActivity extends Activity {
         statusCard.setBackground(cardBg(theme.surfaceContainer, dp(16)));
         statusCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         rollInfo = new TextView(this);
-        rollInfo.setTextSize(16);
+        rollInfo.setTextSize(18);
         rollInfo.setTypeface(Typeface.DEFAULT_BOLD);
         rollInfo.setTextColor(theme.onSurface);
         statusCard.addView(rollInfo, new LinearLayout.LayoutParams(-1, -2));
         statusDetail = new TextView(this);
-        statusDetail.setTextSize(13);
+        statusDetail.setTextSize(14);
         statusDetail.setTextColor(theme.onSurfaceVariant);
         statusDetail.setPadding(0, dp(4), 0, 0);
         statusCard.addView(statusDetail,
@@ -195,14 +195,14 @@ public class DarkroomActivity extends Activity {
         stageRow.setOrientation(LinearLayout.HORIZONTAL);
         stageRow.setGravity(Gravity.CENTER_VERTICAL);
         stageText = new TextView(this);
-        stageText.setTextSize(13);
+        stageText.setTextSize(14);
         stageText.setTextColor(theme.onSurfaceVariant);
         stageText.setSingleLine(true);
         stageText.setPadding(0, dp(8), 0, 0);
         stageRow.addView(stageText,
                 new LinearLayout.LayoutParams(0, -2, 1f));
         progressPct = new TextView(this);
-        progressPct.setTextSize(13);
+        progressPct.setTextSize(14);
         progressPct.setTypeface(Typeface.DEFAULT_BOLD);
         progressPct.setTextColor(theme.onSurface);
         progressPct.setPadding(dp(8), dp(8), 0, 0);
@@ -211,7 +211,7 @@ public class DarkroomActivity extends Activity {
         statusCard.addView(stageRow,
                 new LinearLayout.LayoutParams(-1, -2));
         stageDesc = new TextView(this);
-        stageDesc.setTextSize(12);
+        stageDesc.setTextSize(13);
         stageDesc.setTextColor(theme.onSurfaceVariant);
         stageDesc.setSingleLine(true);
         stageDesc.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -284,7 +284,7 @@ public class DarkroomActivity extends Activity {
     private TextView tonalPill(String text) {
         final TextView pill = new TextView(this);
         pill.setText(text);
-        pill.setTextSize(13);
+        pill.setTextSize(14);
         pill.setGravity(Gravity.CENTER);
         pill.setPadding(dp(14), dp(10), dp(14), dp(10));
         pill.setTextColor(theme.onSurface);
@@ -301,7 +301,7 @@ public class DarkroomActivity extends Activity {
     private TextView actionButton(String text, int bg, int fg) {
         final TextView b = new TextView(this);
         b.setText(text);
-        b.setTextSize(15);
+        b.setTextSize(17);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
         b.setPadding(0, dp(14), 0, dp(14));
@@ -573,7 +573,7 @@ public class DarkroomActivity extends Activity {
         } else if (frame != null) {
             final TextView box = new TextView(this);
             box.setText(String.valueOf(index + 1));
-            box.setTextSize(16);
+            box.setTextSize(18);
             box.setTextColor(theme.onSurface);
             box.setGravity(Gravity.CENTER);
             box.setBackground(cardBg(theme.surfaceContainerHighest, dp(8)));
@@ -581,7 +581,7 @@ public class DarkroomActivity extends Activity {
         } else {
             final TextView box = new TextView(this);
             box.setText("·");
-            box.setTextSize(16);
+            box.setTextSize(18);
             box.setTextColor(theme.outline);
             box.setGravity(Gravity.CENTER);
             box.setBackground(cardBg(theme.surfaceContainerLow, dp(8)));
@@ -589,7 +589,7 @@ public class DarkroomActivity extends Activity {
         }
         final TextView label = new TextView(this);
         label.setText("第 " + (index + 1) + " 张");
-        label.setTextSize(10);
+        label.setTextSize(11);
         label.setTextColor(theme.onSurfaceVariant);
         label.setGravity(Gravity.CENTER);
         cellView.addView(label, new LinearLayout.LayoutParams(-1, -2));

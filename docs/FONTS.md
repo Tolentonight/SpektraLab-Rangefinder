@@ -3,11 +3,12 @@
 App-wide typography is Newsreader, an open-source serif by Production
 Type (The Newsreader Project Authors). All Latin and digit text in the
 camera page, the roll page, the darkroom, and the editor renders in
-Newsreader; Chinese keeps the face the app already used for it (OPPO
-Sans in the editor, the platform font elsewhere), because Newsreader
-has no CJK glyphs at all -- that is a property of the font, not a
-missing file. Android draws every glyph a typeface lacks with the
-system fallback, so Chinese text is unaffected by the switch.
+Newsreader. Chinese renders in Noto Serif SC Light (see below):
+Newsreader has no CJK glyphs at all, so on Android 10+ each face is
+a composite built with `Typeface.CustomFallbackBuilder` -- Newsreader
+first, the Noto Serif SC Light subset as the custom fallback. On
+older Android the builder does not exist and Chinese falls back to
+the platform font.
 
 ## Source and license
 
@@ -42,16 +43,22 @@ Total: 734,952 bytes. The variable originals are not shipped.
 - `app.spektralab.AppFonts` (new): loads the four text faces from
   assets (Regular/Bold/Italic/BoldItalic), caches them, and applies
   them — `applyTo(View)` walks a screen/sheet/drawer and sets every
-  TextView to the Newsreader face matching its current style;
+  TextView to the face matching its current style;
   `applyToPaint` does the same for custom views that draw text with
   a Paint (and turns fake bold off, since the bold face is real).
-  If a font file is missing it degrades to the platform face the
-  code used before, so the app never crashes on a missing asset.
+  On API 29+ each face is a `CustomFallbackBuilder` composite:
+  Newsreader first, the Noto Serif SC Light subset as the custom
+  fallback, so mixed strings draw Latin in Newsreader and Chinese
+  in the light Song face from one typeface. If a font file is
+  missing it degrades to the platform face the code used before,
+  so the app never crashes on a missing asset.
 - `MainActivity.loadUiFonts()`: the editor's existing faces now load
   Newsreader instead of Inter — display 500 (Medium), body 400
   (Regular), semi 600 (SemiBold), bold derived from semi as before.
-  `tfHan` is unchanged (OPPO Sans for Chinese); `fixTypefaces`
-  keeps routing CJK text to it.
+  `tfHan` now loads the Noto Serif SC Light subset instead of
+  OPPO Sans; `fixTypefaces` and `mixedText` keep routing CJK text
+  to it, run by run. The single-weight fake-bold mechanism for
+  Chinese headings is unchanged (the subset has one weight).
 - Camera page (`CameraActivity` + sheets), roll page
   (`FilmRollActivity` + film sheet), darkroom (`DarkroomActivity`
   + frame grid): `AppFonts.applyTo` runs when each screen/sheet is
@@ -59,7 +66,37 @@ Total: 734,952 bytes. The variable originals are not shipped.
 - Paint-drawn text: `FilmBoxArt` (brand band, film name),
   `CameraOverlayView` (angle badge), `M3SegmentedView` (labels),
   `M3RollView` (badge, count, label), `TactileFilmWindowView`
-  (FILM/ISO/name/sub), `TactilePreviewView` (count/label).
+  (FILM/ISO/name/sub), `TactilePreviewView` (count/label),
+  `TactileEngineSwitchView` (SpektraLab/Fotufilm labels — this was
+  the one Paint site the first font pass missed).
+
+## Chinese: Noto Serif SC Light (subset)
+
+- Source: https://github.com/google/fonts/tree/main/ofl/notoserifsc
+  (`NotoSerifSC[wght].ttf`, variable, wght 200–900).
+- License: SIL Open Font License 1.1 (see
+  `app/src/main/assets/fonts/OFL-NotoSerifSC.txt`). Copyright 2012
+  Google Inc.
+- The Light static (wght 300) is cut from the variable font with
+  fonttools `varLib.instancer`, then subset with
+  `fontTools.subset` to the CJK characters this app can display
+  (see `subset_noto.py` in the workspace): every `.java` source
+  plus the text assets inside the reference APK (i18n tables).
+  1,080 unique CJK characters; the script asserts the subset
+  covers all of them.
+
+| File | Weight | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| NotoSerifSC-Light-subset.ttf | 300 (Light) | 417692 | dea20f06c0a42e8204089f2632670611ccebd5ba7d69ada88faddde21423d939 |
+| OFL-NotoSerifSC.txt | — | 4350 | 5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6 |
+
+- The subset is the only CJK face the app loads now. The full
+  Light static is 14,854,044 bytes and is not shipped.
+- A Chinese string outside the subset (e.g. a character no UI
+  string uses) has no glyph in the subset and falls through to the
+  platform font, so it still renders — it just will not be in the
+  Song face. User-typed Chinese (file names, notes) never goes
+  through `tfHan` and was already platform-rendered.
 
 ## Notes
 
@@ -71,3 +108,7 @@ Total: 734,952 bytes. The variable originals are not shipped.
   files were committed through the GitHub web UI (API upload), which
   does not consult `.gitignore`; once committed they stay tracked
   and the CI checkout includes them.
+- `OPPOSans.ttf` still ships inside the APK (it arrives with the
+  official APK's assets at build time) but no code loads it any
+  more; removing it would mean editing the asset-fetch script, so
+  it stays as dead weight for now.

@@ -967,7 +967,7 @@ public class MainActivity extends Activity {
      *  it by smearing the outline, and how far it smears is the platform's
      *  decision. These are real instances, so 8.5 sp reads the same everywhere. */
     private static Typeface tfSemi, tfBold;   // 600 / 700, real instances
-    private Typeface tfHan;          // OPPO Sans — Chinese, and anything mixed
+    private Typeface tfHan;          // Noto Serif SC Light (subset) — Chinese, and anything mixed
     private View emptyState, rawState;
     private TextView fileLabel, rawName, busyLabel, originalLabel, edgeValue, formatFootValue;
     /** The 尺度 page's foot caption -- it says who owns the frame's length. */
@@ -3729,9 +3729,9 @@ public class MainActivity extends Activity {
         }
         tfBold = Typeface.create(tfSemi, Typeface.BOLD);
         try {
-            tfHan = Typeface.createFromAsset(getAssets(), "fonts/OPPOSans.ttf");
+            tfHan = Typeface.createFromAsset(getAssets(), "fonts/NotoSerifSC-Light-subset.ttf");
         } catch (Throwable t) {
-            DebugSink.text("font", "oppo: " + t);
+            DebugSink.text("font", "han: " + t);
             tfHan = Typeface.create("sans-serif", Typeface.NORMAL);
         }
     }
@@ -3904,7 +3904,7 @@ public class MainActivity extends Activity {
             dialValue.setText(text == null ? "" : text);
             // White only while the panel is see-through; on paper it is blue.
             dialValue.setTextColor(dragRow != null ? 0xFFF6F3EA : UI_BLUE);
-            dialValue.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 22f * pop);
+            dialValue.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 23f * pop);
             dialValue.setAlpha(Math.min(1f, alpha));
             dialValue.measure(
                     android.view.View.MeasureSpec.makeMeasureSpec(0,
@@ -4097,11 +4097,14 @@ public class MainActivity extends Activity {
      * 15 would shrink the three biggest things in the app.
      */
     private static float snapSp(float sp) {
-        if (sp <= 7.0f) return TYPE_MICRO;
-        if (sp <= 8.0f) return TYPE_CAPTION;
-        if (sp <= 9.0f) return TYPE_BODY;
-        if (sp <= 10.0f) return TYPE_TITLE;
-        if (sp <= 11.0f) return TYPE_HEAD;
+        // Readability bump (2026-12-10): every UI level renders 1 sp larger
+        // than its scale constant. The shelf-card Paints read the constants
+        // directly and keep their designed sizes.
+        if (sp <= 7.0f) return TYPE_MICRO + 1f;
+        if (sp <= 8.0f) return TYPE_CAPTION + 1f;
+        if (sp <= 9.0f) return TYPE_BODY + 1f;
+        if (sp <= 10.0f) return TYPE_TITLE + 1f;
+        if (sp <= 11.0f) return TYPE_HEAD + 1f;
         // **11.5 and up are exact.** The ladder stopped quantising at 13, so a
         // 12.5 sp note came out at 11 and a 13.5 sp card value at 13 -- the two
         // sizes the readability pass asks for were the two it ate.
@@ -5752,7 +5755,7 @@ public class MainActivity extends Activity {
                 .start());
     }
 
-    /** The face a Paint should carry for `text`: Newsreader for Latin, OPPO for CJK. */
+    /** The face a Paint should carry for `text`: Newsreader for Latin, Noto Serif SC Light for CJK. */
     private Typeface faceFor(CharSequence text) {
         if (hasCjk(text)) return tfHan != null ? tfHan : tfBody;
         return tfBody;
@@ -5775,7 +5778,7 @@ public class MainActivity extends Activity {
     /** A real weight: 500 / 600 / 700 are three faces, not a boolean. */
     private void weight(TextView t, int w) {
         if (t == null) return;
-        // **OPPO Sans has one weight.** Handing a Chinese string to Newsreader drops
+        // **The Noto Serif SC Light subset has one weight.** Handing a Chinese string to Newsreader drops
         // it to the ROM's own face -- the exact bug `label` exists to prevent --
         // so a Chinese label is emboldened in the paint instead. Skia's outline
         // smear is the only weight a single-face font can have, and above 12 sp
@@ -5887,11 +5890,11 @@ public class MainActivity extends Activity {
             // no spans of its own is drawn in, so it is never left on the
             // platform default.
             t.setTypeface(tfBody);
-            t.setText(mixedText(s));       // Latin on Newsreader, Chinese on OPPO, run by run
+            t.setText(mixedText(s));       // Latin on Newsreader, Chinese on Noto Serif SC Light, run by run
         } else {
             t.setText(s);
             // **Newsreader for Latin.** Callers say `tfHan` for every row label; in
-            // English the text has no Chinese left, and OPPO's Latin is not the
+            // English the text has no Chinese left, and the CJK face's Latin is not the
             // face this interface is set in.
             final Typeface face = tf == tfHan ? tfBody : tf;
             if (face != null) t.setTypeface(face);
@@ -5902,7 +5905,7 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    /** A Mixed run keeps Latin on Newsreader and Chinese on OPPO Sans, so a title
+    /** A Mixed run keeps Latin on Newsreader and Chinese on Noto Serif SC Light, so a title
      *  like "PHYSICAL SCALE / 光学尺度" never falls back to the platform font. */
     private static boolean isCjk(char c) {
         return (c >= 0x2E80 && c <= 0x9FFF)
@@ -5974,11 +5977,11 @@ public class MainActivity extends Activity {
                 // app" (761).
                 if (hasCjk(text)) {
                     setTypeface(tfBody);        // the base under the runs
-                    text = mixedText(text.toString());   // OPPO per CJK run, Newsreader per Latin run
+                    text = mixedText(text.toString());   // Noto Serif SC Light per CJK run, Newsreader per Latin run
                 } else {
                     final Typeface cur = getTypeface();
                     // `tfDisplay` / `tfBold` are deliberate choices; the
-                    // untouched default, the platform's own default and OPPO's
+                    // untouched default, the platform's own default and the CJK face's
                     // Latin all have to become Newsreader.
                     if (cur == null || cur == tfHan || cur == Typeface.DEFAULT
                             || cur == Typeface.DEFAULT_BOLD) setTypeface(tfBody);
@@ -14107,7 +14110,7 @@ public class MainActivity extends Activity {
             busyLabel = new TextView(this);
         }
         busyLabel.setText("RENDERING");
-        busyLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 18f);
+        busyLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 19f);
         busyLabel.setTextColor(darkTheme ? UI_BLUE : uiOnCanvas());
         busyLabel.setTypeface(tfDisplay);
         busyLabel.setLetterSpacing(0.14f);
@@ -21984,7 +21987,7 @@ public class MainActivity extends Activity {
                 | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
         input.setText(String.format(java.util.Locale.US, "%.2f", current));
         input.setSelectAllOnFocus(true);
-        input.setTextSize(14f);
+        input.setTextSize(15f);
         // **The one EditText in the app.** Without this it was the only text on
         // screen in the ROM's own face.
         input.setTypeface(tfBody);
@@ -23233,7 +23236,7 @@ public class MainActivity extends Activity {
 
         final android.widget.EditText input = new android.widget.EditText(this);
         input.setText(initial == null ? "" : initial);
-        input.setTextSize(13);
+        input.setTextSize(14);
         input.setTextColor(UI_INK);
         // **The other EditText.** `editNumber` has had a face for a while; this
         // one -- the sheet that types a file name or a note -- was still the
@@ -34521,7 +34524,7 @@ public class MainActivity extends Activity {
                 "本仓库。Vulkan 后端、JNI、界面、分带渲染与显存管理、色相校正标定，"
                 + "同样以 GPL-3.0-or-later 分发。"));
         settingsBody.addView(licenceBlock("字体",
-                "Newsreader（SIL Open Font License 1.1）；中文为 OPPO Sans，随应用一并分发。"));
+                "Newsreader（SIL Open Font License 1.1）；中文为思源宋体 Light（Noto Serif SC，SIL Open Font License 1.1，按界面用字切分子集），随应用一并分发。"));
         settingsGroup("全文 \u00b7 LICENCE");
         settingsAdd(settingsRow("在仓库里读 LICENSE", "GPL-3.0-or-later、CC BY-SA 4.0、Apache-2.0",
                 null, true, this::openRepo));
