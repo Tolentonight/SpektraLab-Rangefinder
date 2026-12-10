@@ -36,7 +36,13 @@ import android.view.View;
  *       level (see LEVEL_ENTER_DEG / LEVEL_EXIT_DEG) the line and
  *       the dot turn green, and the activity is told once through
  *       OnLevelOkListener (it buzzes on entry) -- the overlay itself
- *       never vibrates.</li>
+ *       never vibrates. fix108: the level baseline is the current
+ *       orientation bucket's centre (landscape level is roll ~±90°),
+ *       the badge shows the deviation from that centre, and two
+ *       fixed reference segments run from the viewfinder edges to
+ *       the active line's endpoints (horizontal in portrait buckets,
+ *       vertical in landscape) -- at level the three read as one
+ *       continuous line.</li>
  * </ul>
  *
  * <p>The view never consumes touches (no onTouchEvent override, not
@@ -54,6 +60,18 @@ public class CameraOverlayView extends View {
     private boolean levelEnabled = false;
     /** Smoothed roll, in degrees (positive = tilted right). */
     private float rollDeg = 0f;
+    /** fix108: the orientation bucket the level baseline follows
+     *  (the same OrientationEventListener value the activity feeds
+     *  the capture orientation and the direction indicator -- 0
+     *  upright, 90 top-to-left, 180 upside-down, 270 top-to-right).
+     *  The level test and the angle badge use the deviation from
+     *  this bucket's centre, so landscape and upside-down can reach
+     *  level too; the old test (|roll| <= 1°) only ever fired in
+     *  upright portrait. */
+    private int orientationBucket = 0;
+    /** The smoothed roll's deviation from the bucket centre, in
+     *  degrees -- what the angle badge shows. */
+    private float rollDeviationDeg = 0f;
 
     /** Phase 6 level feedback: the line and the dot turn this green
      *  while the roll is level (Material Green 500 -- it reads on
@@ -144,6 +162,32 @@ public class CameraOverlayView extends View {
         invalidate();
     }
 
+    /** fix108: the roll at level for an orientation bucket --
+     *  upright 0°, top-to-left -90°, upside-down ±180°,
+     *  top-to-right +90° (the #108 landscape screenshot showed the
+     *  badge at +88.6° while level with the top to the right). */
+    private static float bucketCentreDeg(int bucket) {
+        switch (bucket) {
+            case 90: return -90f;
+            case 180: return 180f;
+            case 270: return 90f;
+            default: return 0f;
+        }
+    }
+
+    /** fix108: set the orientation bucket the level baseline
+     *  follows. Unknown values fall back to upright. The next roll
+     *  reading re-evaluates the level state against the new centre;
+     *  this only repaints, so the fixed reference segments turn with
+     *  the bucket at once. */
+    public void setOrientationBucket(int bucket) {
+        final int b = (bucket == 90 || bucket == 180 || bucket == 270)
+                ? bucket : 0;
+        if (b == orientationBucket) return;
+        orientationBucket = b;
+        postInvalidate();
+    }
+
     /** Feed the roll angle (degrees). Low-passed here; redraws only when
      *  the smoothed value actually moved, so a 60 Hz sensor stream does
      *  not repaint the overlay 60 times a second for nothing.
@@ -156,18 +200,37 @@ public class CameraOverlayView extends View {
      *  levelling. The notification is posted (the sensor callback
      *  may arrive off the UI thread), carrying the transition's own
      *  value, not the field's -- a later transition must not rewrite
-     *  an earlier one still in the queue. */
+     *  an earlier one still in the queue.
+     *
+     *  <p>fix108: the test runs on the deviation from the current
+     *  orientation bucket's centre (see bucketCentreDeg), not on the
+     *  absolute roll -- landscape level is roll ~±90°, upside-down
+     *  ~±180°, and the old |roll| test could never fire there. The
+     *  smoothing is wrap-aware: near ±180 (upside-down) the raw roll
+     *  flips sign on sensor noise, and a naive average would swing
+     *  through 0 and never settle -- the low-pass averages the
+     *  shortest angular step instead, which is algebraically the
+     *  same 0.8/0.2 filter away from the wrap. */
     public void setRoll(float deg) {
-        final float next = rollDeg * 0.8f + deg * 0.2f;
+        float step = deg - rollDeg;
+        while (step > 180f) step -= 360f;
+        while (step < -180f) step += 360f;
+        float next = rollDeg + step * 0.2f;
+        while (next > 180f) next -= 360f;
+        while (next <= -180f) next += 360f;
         if (Math.abs(next - rollDeg) > 0.15f) {
             rollDeg = next;
             postInvalidate();
         } else {
             rollDeg = next;
         }
+        float dev = rollDeg - bucketCentreDeg(orientationBucket);
+        while (dev > 180f) dev -= 360f;
+        while (dev < -180f) dev += 360f;
+        rollDeviationDeg = dev;
         final boolean nowOk = levelOk
-                ? Math.abs(rollDeg) <= LEVEL_EXIT_DEG
-                : Math.abs(rollDeg) <= LEVEL_ENTER_DEG;
+                ? Math.abs(dev) <= LEVEL_EXIT_DEG
+                : Math.abs(dev) <= LEVEL_ENTER_DEG;
         if (nowOk != levelOk) {
             levelOk = nowOk;
             final boolean report = nowOk;
@@ -297,9 +360,35 @@ public class CameraOverlayView extends View {
             paint.setStrokeWidth(dp(1.5f));
             canvas.restore();
 
+            // fix108: fixed reference segments. They run from the
+            // viewfinder edges inward and meet the active line's
+            // endpoints exactly when level: portrait buckets draw
+            // horizontal segments at y=cy (left x 0..cx-half, right
+            // cx+half..w); landscape buckets draw vertical segments
+            // at x=cx (top y 0..cy-half, bottom cy+half..h). The
+            // active line keeps its own length (half = w*0.3f) and
+            // rotates with the absolute roll, so at level the three
+            // segments read as one continuous line and a tilt visibly
+            // breaks the active line away from them. Plain white at
+            // ~60% opacity, the active line's width, never green.
+            paint.setColor(0x99FFFFFF);
+            paint.setStrokeWidth(dp(1.5f));
+            paint.setStyle(Paint.Style.STROKE);
+            if (orientationBucket == 90 || orientationBucket == 270) {
+                canvas.drawLine(cx, 0, cx, cy - half, paint);
+                canvas.drawLine(cx, cy + half, cx, h, paint);
+            } else {
+                canvas.drawLine(0, cy, cx - half, cy, paint);
+                canvas.drawLine(cx + half, cy, w, cy, paint);
+            }
+
             // Angle badge, bottom-right (inverseSurface pill).
+            // fix108: it shows the deviation from the current
+            // bucket's centre, not the absolute roll -- landscape
+            // level reads near 0°, not +88.6°.
             final String badge = String.format(java.util.Locale.US,
-                    "%s%.1f°", rollDeg >= 0 ? "+" : "", rollDeg);
+                    "%s%.1f°", rollDeviationDeg >= 0 ? "+" : "",
+                    rollDeviationDeg);
             paint.setStyle(Paint.Style.FILL);
             paint.setTextSize(dp(10));
             AppFonts.applyToPaint(getContext(), paint, android.graphics.Typeface.BOLD);

@@ -291,6 +291,29 @@ public class CameraActivity extends Activity {
     /** Phase 6: resolveZoomLenses failed once already -- the retry in
      *  its catch runs a single second attempt, never a loop. */
     private boolean zoomResolveRetried = false;
+    /** fix108: the camera service briefly reports an empty camera
+     *  list right after a HAL crash (the #108 lens-diag shows
+     *  cameras=[] for under a second, then cameras=[0,1] again), so
+     *  an empty list / throw is not yet "no camera": one delayed
+     *  retry runs ~700 ms later. zoomResolveRetryPending is true
+     *  while that retry is outstanding, and startCamera refuses to
+     *  report "no camera" until it settles. */
+    private boolean zoomResolveDelayedRetried = false;
+    private boolean zoomResolveRetryPending = false;
+    private final Runnable zoomResolveRetryRunnable = () -> {
+        zoomResolveRetryPending = false;
+        if (isFinishing() || isDestroyed()) return;
+        resolveZoomLenses();
+        if (mainId != null) {
+            // Only open while resumed: opening the camera under a
+            // paused page would hold the camera in the background,
+            // and onResume's reopen path opens it anyway once the
+            // page is back. (mainId is recovered either way.)
+            if (resumed && permissionGranted) startCameraWhenReady();
+        } else {
+            showErrorAndFinish("这台设备没有摄像头。");
+        }
+    };
     /** Phase 6 lens diagnosis (step 0 -- no switching logic reads
      *  any of this): the 35 mm reference focal the zoom table was
      *  built against (the equiv focal closest to 24 mm), one equiv
@@ -405,6 +428,33 @@ public class CameraActivity extends Activity {
     private boolean zoomRefreshPending = false;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
+    /** fix108: session generation. createSession is asynchronous --
+     *  onConfigured lands ~500 ms later, and a second createSession
+     *  in that window (another segment tap, a fallback rebuild, a
+     *  restore, a reopen) used to swap the previewSurface field under
+     *  the first session's onConfigured, which then built its preview
+     *  request with a Surface its session never saw and died with
+     *  IllegalArgumentException (unconfigured Surface) in
+     *  startPreview -- build #108's segment-switch crash. Every
+     *  createSession now bumps this generation and captures its own
+     *  Surface; a callback only honours its own generation. Bumped
+     *  in closeCamera too, so a stale callback can never outlive the
+     *  open it belonged to. */
+    private volatile int sessionGeneration = 0;
+    /** fix108: true from createSession until that session's
+     *  onConfigured / onConfigureFailed settles. A segment tap in
+     *  this window queues its target (pendingZoomRatio) instead of
+     *  starting a second rebuild. */
+    private volatile boolean sessionConfiguring = false;
+    /** fix108: the segment ratio tapped while a session was still
+     *  configuring (Float.NaN = none). Applied once the current
+     *  session settles; a direct tap supersedes it. */
+    private float pendingZoomRatio = Float.NaN;
+    /** fix108: a preview-start retry was already spent for this
+     *  failure chain (see startPreview). Cleared on a successful
+     *  preview start and on closeCamera, so a broken session is
+     *  rebuilt at most once instead of looping. */
+    private volatile boolean previewStartRetryUsed = false;
     private ImageReader captureReader;
     /** A second still reader (JPEG) for zoomed shots: a zoomed RAW
      *  still is rejected by the HAL (build #51: "拍摄失败 (0)"), so
@@ -578,6 +628,10 @@ public class CameraActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // fix108: a delayed lens re-enumeration must not land on a
+        // dead page (its runnable calls resolveZoomLenses and may
+        // show an error on a finished activity).
+        mainHandler.removeCallbacks(zoomResolveRetryRunnable);
         if (deviceOrientationListener != null) {
             try {
                 deviceOrientationListener.disable();
@@ -756,19 +810,19 @@ public class CameraActivity extends Activity {
         badgeLp.topMargin = dp(12);
         screen.addView(vfBadge, badgeLp);
 
-        // Phase 6: the output-direction indicator (top-centre): a
-        // triangle pointing at the finished photo's "up" + the
-        // "照片输出方向" label. Driven by the same
-        // OrientationEventListener bucket as the capture orientation,
-        // so it can never disagree with the finished photo. Top-left
-        // is the film badge, bottom-centre the status pill -- the
-        // centre top is free, and the indicator is small enough not
-        // to cover the subject.
+        // Phase 6: the output-direction indicator: a triangle
+        // pointing at the finished photo's "up" + the "照片输出方向"
+        // label. Driven by the same OrientationEventListener bucket
+        // as the capture orientation, so it can never disagree with
+        // the finished photo. fix108: its anchor moves with the
+        // bucket (see updateDirectionIndicator) -- the initial
+        // position here is upright portrait, pushed below the film
+        // badge row (the badge fills the top row at top-left).
         directionIndicator = new OutputDirectionView(this);
         final FrameLayout.LayoutParams dirLp =
                 new FrameLayout.LayoutParams(-2, -2,
                         Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        dirLp.topMargin = dp(12);
+        dirLp.topMargin = dp(56);
         screen.addView(directionIndicator, dirLp);
 
         // Transient capture states ("拍摄中…", "渲染中…", failures) as
@@ -2053,6 +2107,19 @@ public class CameraActivity extends Activity {
             return;
         }
         final float clamped = clampZoom(ratio);
+        // fix108: a direct tap supersedes any queued target.
+        pendingZoomRatio = Float.NaN;
+        if (sessionConfiguring) {
+            // A session is still configuring (~500 ms window): a
+            // second rebuild now would swap previewSurface under the
+            // first session's onConfigured and crash it (see
+            // sessionGeneration). Queue the latest target instead --
+            // onConfigured applies it once the current session
+            // settles. The segment UI already shows the tapped
+            // segment; the lens follows within one configuration.
+            pendingZoomRatio = clamped;
+            return;
+        }
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
         // Phase 6 lens diagnosis: the next preview result logs which
@@ -3062,18 +3129,41 @@ public class CameraActivity extends Activity {
         } catch (Throwable ignored) {
             // The open path reports the same failure loudly; here the
             // controls just stay in their defaults (caps null = hidden).
-            // Phase 6: one retry, not a death sentence -- a transient
-            // camera-service hiccup at launch used to leave the page
-            // with a lone 1x and no main camera at all.
-            if (!zoomResolveRetried) {
-                zoomResolveRetried = true;
-                resolveZoomLenses();
-                return;
-            }
-            android.util.Log.w("CameraActivity",
-                    "resolveZoomLenses failed twice, mainId=null");
-            mainId = null;
+            onZoomResolveFailed();
         }
+        if (mainId == null && !zoomResolveRetryPending) {
+            // An empty camera list without a throw (the camera service
+            // briefly reports cameras=[] right after a HAL crash) is
+            // the same failure as a throw -- retry, don't conclude
+            // "no camera" yet.
+            onZoomResolveFailed();
+        }
+    }
+
+    /** fix108: what happens when the lens enumeration fails (a throw
+     *  or an empty camera list). Three stages, never a loop: one
+     *  immediate re-enumeration (the old Phase 6 retry), one delayed
+     *  retry ~700 ms later (the camera service recovers within a
+     *  second of a HAL crash -- the #108 lens-diag shows cameras=[]
+     *  for under a second, then cameras=[0,1] again), and only then
+     *  give up with mainId null. Idempotent: a call while a delayed
+     *  retry is already pending does nothing. */
+    private void onZoomResolveFailed() {
+        if (!zoomResolveRetried) {
+            zoomResolveRetried = true;
+            resolveZoomLenses();
+            return;
+        }
+        if (!zoomResolveDelayedRetried) {
+            zoomResolveDelayedRetried = true;
+            zoomResolveRetryPending = true;
+            mainHandler.postDelayed(zoomResolveRetryRunnable, 700);
+            return;
+        }
+        if (zoomResolveRetryPending) return;
+        android.util.Log.w("CameraActivity",
+                "resolveZoomLenses failed, mainId=null");
+        mainId = null;
     }
 
     /**
@@ -5023,6 +5113,13 @@ public class CameraActivity extends Activity {
             // Zoom is a crop on this camera, never a camera switch.
             final String cameraId = mainId;
             if (cameraId == null) {
+                // fix108: a delayed enumeration retry is still
+                // outstanding (the camera service may just be
+                // recovering from a HAL crash) -- don't conclude
+                // "no camera" yet; the retry opens the camera when
+                // it lands. Returning silently leaves the page
+                // usable in the meantime.
+                if (zoomResolveRetryPending) return;
                 showErrorAndFinish("这台设备没有摄像头。");
                 return;
             }
@@ -5253,6 +5350,12 @@ public class CameraActivity extends Activity {
         try {
             final SurfaceTexture texture = previewView.getSurfaceTexture();
             if (texture == null || cameraDevice == null) return;
+            // fix108: this build's generation, and its own Surface.
+            // onConfigured lands ~500 ms later; a second createSession
+            // in that window must not let the first session's callback
+            // read the new build's Surface (see sessionGeneration).
+            final int generation = ++sessionGeneration;
+            sessionConfiguring = true;
             if (previewSize != null) {
                 texture.setDefaultBufferSize(
                         previewSize.getWidth(), previewSize.getHeight());
@@ -5268,6 +5371,11 @@ public class CameraActivity extends Activity {
                 finderHousing.post(() -> layoutHousing());
             }
             previewSurface = new Surface(texture);
+            // fix108: the Surface this session was built with, frozen
+            // here -- the callback must use this one, never the live
+            // previewSurface field (a newer build may have replaced
+            // it by the time onConfigured lands).
+            final Surface sessionSurface = previewSurface;
             // Phase 6 Scheme A: a routed session goes through
             // SessionConfiguration + OutputConfiguration
             // .setPhysicalCameraId (API 28+) -- every stream is routed
@@ -5298,7 +5406,7 @@ public class CameraActivity extends Activity {
                         command -> {
                             cameraHandler.post(command);
                         },
-                        newSessionStateCallback());
+                        newSessionStateCallback(generation, sessionSurface));
                 cameraDevice.createCaptureSession(config);
                 return;
             }
@@ -5310,8 +5418,13 @@ public class CameraActivity extends Activity {
             if (captureReader != null) targets.add(captureReader.getSurface());
             if (jpegReader != null) targets.add(jpegReader.getSurface());
             cameraDevice.createCaptureSession(targets,
-                    newSessionStateCallback(), cameraHandler);
+                    newSessionStateCallback(generation, sessionSurface),
+                    cameraHandler);
         } catch (CameraAccessException e) {
+            // fix108: no session was built, so release the
+            // configuring lock -- otherwise a later segment tap would
+            // queue forever against a session that never settles.
+            sessionConfiguring = false;
             showErrorAndFinish("相机打不开：" + e.getMessage());
         }
     }
@@ -5325,30 +5438,73 @@ public class CameraActivity extends Activity {
     }
 
     /** The session callback, shared by the routed and the legacy
-     *  session builds. On a configured session the preview starts and
-     *  the controls re-sync on the main thread (the lens may have
-     *  changed the flash/MF availability -- the initial open applies
-     *  the stored lens's caps, and no sync follows it otherwise). A
-     *  routed session the HAL refuses falls back to the legacy logical
-     *  session once -- the lens stays selected, only the routing goes
-     *  -- and a second refusal reports, never loops. */
-    private CameraCaptureSession.StateCallback newSessionStateCallback() {
+     *  session builds. fix108: the callback is bound to the
+     *  generation and the Surface its createSession built -- a
+     *  callback from an older build (a second createSession ran while
+     *  this one was still configuring) is ignored outright, and the
+     *  preview request is built with the frozen Surface, never the
+     *  live previewSurface field. On a configured session the preview
+     *  starts and the controls re-sync on the main thread (the lens
+     *  may have changed the flash/MF availability -- the initial open
+     *  applies the stored lens's caps, and no sync follows it
+     *  otherwise). A routed session the HAL refuses falls back to the
+     *  legacy logical session once -- the lens stays selected, only
+     *  the routing goes -- and a second refusal reports, never loops. */
+    private CameraCaptureSession.StateCallback newSessionStateCallback(
+            final int generation, final Surface sessionSurface) {
         return new CameraCaptureSession.StateCallback() {
             @Override
             public void onConfigured(CameraCaptureSession session) {
+                // fix108: stale build (a newer createSession already
+                // ran), or the camera / page is gone -- this session
+                // is not ours any more; the newer build's own
+                // callback starts the preview.
+                if (generation != sessionGeneration) return;
+                if (cameraDevice == null || isFinishing() || isDestroyed()) {
+                    sessionConfiguring = false;
+                    return;
+                }
                 captureSession = session;
-                startPreview(previewSurface);
+                if (!startPreview(sessionSurface)) {
+                    // The preview could not start (see startPreview:
+                    // it already retried once or toasted). Release
+                    // the configuring lock so the page stays usable --
+                    // a segment tap rebuilds the session.
+                    sessionConfiguring = false;
+                    return;
+                }
+                sessionConfiguring = false;
+                previewStartRetryUsed = false;
                 // The post can run after the page died (a session
                 // configuring across onDestroy): a destroyed page has
                 // no controls to sync, and syncAllControls would
                 // re-register the level sensor on a dead page.
                 mainHandler.post(() -> {
-                    if (!isFinishing() && !isDestroyed()) syncAllControls();
+                    if (isFinishing() || isDestroyed()) return;
+                    // fix108: a segment tap queued while this session
+                    // was configuring -- apply the latest target
+                    // BEFORE syncing the controls, so the segment UI
+                    // never flickers back to the old lens first.
+                    final float pending = pendingZoomRatio;
+                    pendingZoomRatio = Float.NaN;
+                    if (!Float.isNaN(pending)
+                            && Math.abs(pending - zoomFactor) > 0.01f) {
+                        setZoomRatio(pending);
+                    }
+                    syncAllControls();
                 });
             }
 
             @Override
             public void onConfigureFailed(CameraCaptureSession session) {
+                // fix108: a stale build's failure must not trigger
+                // the fallback -- the newer build owns the session now.
+                if (generation != sessionGeneration) return;
+                if (cameraDevice == null || isFinishing() || isDestroyed()) {
+                    sessionConfiguring = false;
+                    return;
+                }
+                sessionConfiguring = false;
                 if (routedPhysicalId != null && !routedFallbackTried) {
                     // The HAL refused the routed session (a size this
                     // lens cannot take, or routing it will not do).
@@ -5382,13 +5538,62 @@ public class CameraActivity extends Activity {
         };
     }
 
-    private void startPreview(Surface previewSurface) {
+    /** Start the repeating preview request on one session's own
+     *  Surface. Returns false when the request could not be issued.
+     *  fix108: the #108 crash was an IllegalArgumentException here
+     *  (a Surface the session never saw, after a second createSession
+     *  swapped the field) that only CameraAccessException was caught
+     *  for -- the exception escaped and killed the process. Now an
+     *  IllegalArgumentException / RuntimeException rebuilds the
+     *  session once, and only a second failure toasts and stays on
+     *  the camera page -- a failed preview must never kill the app. */
+    private boolean startPreview(Surface previewSurface) {
         try {
             captureSession.setRepeatingRequest(
                     buildPreviewRequest(previewSurface), previewCaptureCallback,
                     cameraHandler);
+            return true;
         } catch (CameraAccessException e) {
             showErrorAndFinish("相机预览启动失败：" + e.getMessage());
+            return false;
+        } catch (IllegalArgumentException | RuntimeException e) {
+            android.util.Log.w("CameraActivity",
+                    "startPreview failed: " + e);
+            if (rendering) {
+                // A shot is in flight (the fallback still's own
+                // onConfigured can land here): never rebuild the
+                // session under the still -- the shot flow's restore
+                // rebuilds it after the still lands.
+                return false;
+            }
+            if (!previewStartRetryUsed) {
+                previewStartRetryUsed = true;
+                mainHandler.post(() -> {
+                    if (cameraDevice == null || isFinishing()
+                            || isDestroyed()) return;
+                    if (rendering) {
+                        // A shot started between the failure and this
+                        // post: rebuilding the session under the still
+                        // would leak the shot's session and let the
+                        // fallback close the wrong one. Try once more
+                        // after the shot should have settled; if a
+                        // long (DNG) shot is still running then, give
+                        // up -- the page stays alive and the next
+                        // segment tap rebuilds the session.
+                        mainHandler.postDelayed(() -> {
+                            if (cameraDevice == null || isFinishing()
+                                    || isDestroyed() || rendering) return;
+                            createSession();
+                        }, 1000);
+                        return;
+                    }
+                    createSession();
+                });
+            } else {
+                runOnUiThread(() -> Toast.makeText(getApplicationContext(),
+                        "相机预览启动失败。", Toast.LENGTH_SHORT).show());
+            }
+            return false;
         }
     }
 
@@ -5421,6 +5626,12 @@ public class CameraActivity extends Activity {
 
     private void closeCamera() {
         cameraOpening = false;
+        // fix108: retire every in-flight session build -- a
+        // configure callback landing after this close is stale and
+        // must not touch captureSession or start a preview.
+        sessionGeneration++;
+        sessionConfiguring = false;
+        previewStartRetryUsed = false;
         // Phase 6 Scheme A: the routing and direct-open state belong
         // to the open camera; a stale route (or a direct open in
         // flight) must not survive into the next open. The next
@@ -5701,7 +5912,11 @@ public class CameraActivity extends Activity {
                     name.substring(0, name.length() - 4) + ".jpg");
         }
         final List<Surface> targets = new ArrayList<>();
-        if (previewSurface != null) targets.add(previewSurface);
+        // fix108: the Surface this session was built with -- the
+        // callback uses this frozen one, never the live
+        // previewSurface field (same race as the normal session).
+        final Surface fallbackPreviewSurface = previewSurface;
+        if (fallbackPreviewSurface != null) targets.add(fallbackPreviewSurface);
         targets.add(fallbackStillReader.getSurface());
         try {
             cameraDevice.createCaptureSession(targets,
@@ -5709,7 +5924,9 @@ public class CameraActivity extends Activity {
                         @Override
                         public void onConfigured(CameraCaptureSession session) {
                             captureSession = session;
-                            if (previewSurface != null) startPreview(previewSurface);
+                            if (fallbackPreviewSurface != null) {
+                                startPreview(fallbackPreviewSurface);
+                            }
                             doStillCapture(session);
                         }
 
@@ -5864,12 +6081,23 @@ public class CameraActivity extends Activity {
             deviceOrientationBucket = candidate;
             orientationBucketInit = true;
             updateDirectionIndicator();
+            updateLevelBucket();
             return;
         }
         if (candidate == deviceOrientationBucket) return;
         if (angularDistance(orientation, candidate) > 35) return;
         deviceOrientationBucket = candidate;
         updateDirectionIndicator();
+        updateLevelBucket();
+    }
+
+    /** fix108: the level baseline follows the same orientation
+     *  bucket as the capture orientation and the direction
+     *  indicator -- one judgment, three readers. */
+    private void updateLevelBucket() {
+        if (overlayView != null) {
+            overlayView.setOrientationBucket(deviceOrientationBucket);
+        }
     }
 
     /** The shortest angular distance between two headings (0-180). */
@@ -5879,16 +6107,53 @@ public class CameraActivity extends Activity {
     }
 
     /** Point the viewfinder direction indicator at the finished
-     *  photo's "up": the device's clockwise rotation from natural
-     *  (the same bucket the capture orientation reads -- 0 tip up, 90
-     *  tip right, 180 tip down, 270 tip left). Posted to the UI
-     *  thread; the listener may arrive off it. */
+     *  photo's "up" -- and anchor it to the edge that is currently
+     *  up. fix108: the indicator no longer sits fixed at top-centre
+     *  rotating in place (in landscape it stayed on the portrait top
+     *  edge, and in upright portrait it overlapped the film badge).
+     *  It now anchors at the centre of the up edge: top in upright
+     *  portrait (pushed 56 dp down to clear the badge row), right
+     *  edge when the phone's top points right (bucket 270), bottom
+     *  edge upside-down (bucket 180, 56 dp up to clear the status
+     *  pill row), left edge when the top points left (bucket 90).
+     *  The triangle's rotation mapping is unchanged (the same bucket
+     *  the capture orientation reads -- 0 tip up, 90 tip right, 180
+     *  tip down, 270 tip left -- so the apex always points at the
+     *  edge the indicator sits on). Posted to the UI thread; the
+     *  listener may arrive off it. */
     private void updateDirectionIndicator() {
-        final int target = (360 - deviceOrientationBucket) % 360;
+        final int bucket = deviceOrientationBucket;
+        final int target = (360 - bucket) % 360;
         runOnUiThread(() -> {
-            if (directionIndicator != null) {
-                directionIndicator.setDirectionRotation(target);
+            if (directionIndicator == null) return;
+            final int edgeClear = dp(56);
+            final int sideClear = dp(12);
+            final FrameLayout.LayoutParams lp;
+            switch (bucket) {
+                case 270: // landscape, phone top to the right: right edge
+                    lp = new FrameLayout.LayoutParams(-2, -2,
+                            Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+                    lp.rightMargin = sideClear;
+                    break;
+                case 180: // upside-down portrait: bottom edge
+                    lp = new FrameLayout.LayoutParams(-2, -2,
+                            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                    lp.bottomMargin = edgeClear;
+                    break;
+                case 90: // landscape, phone top to the left: left edge
+                    lp = new FrameLayout.LayoutParams(-2, -2,
+                            Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                    lp.leftMargin = sideClear;
+                    break;
+                case 0: // upright portrait: top edge, below the badge
+                default:
+                    lp = new FrameLayout.LayoutParams(-2, -2,
+                            Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                    lp.topMargin = edgeClear;
+                    break;
             }
+            directionIndicator.setLayoutParams(lp);
+            directionIndicator.setDirectionRotation(target);
         });
     }
 
