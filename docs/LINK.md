@@ -1,19 +1,31 @@
 # Camera / home editor / darkroom linkage
 
-One current selection — film + paper/base + engine — shared by the three
-pages, instead of one selection per page.
+The camera owns the shooting selection — film + paper/base + engine.
+The home editor's picks are per-photo only: they change the picture on
+screen, never the next shot. A shot carries its own film/paper to the
+editor in the result intent, so the editor adopts the pair for that
+photo.
+
+> 2026-12-10 (`fix/camera-owns-shooting`): the original linkage shared
+> one selection both ways, so an editor pick also changed what the
+> camera shot next. That direction is removed: the editor is for
+> editing photos, it cannot decide the shoot. See "State model".
 
 ## State model
 
-`FilmRollStore` (`film_mode` prefs) holds the one current selection:
+`FilmRollStore` (`film_mode` prefs) holds the shooting selection,
+written only by the camera page:
 
 - film: `KEY_FILM` (SpektraLab) / `KEY_FILM_FOTU` (Fotufilm), engine:
-  `KEY_ENGINE` — both already existed; the home editor already wrote
-  them through `onStockChanged`, the camera already read them.
-- paper: `KEY_PAPER` (new) + `KEY_PAPER_AUTO` (new, default true).
+  `KEY_ENGINE`.
+- paper: `KEY_PAPER` + `KEY_PAPER_AUTO` (default true).
   `effectivePaper(ctx, film)` resolves the paper the selection actually
   prints on: the hand-picked paper while it still fits the film, else
   the film's declared paper, else no paper (`__scan__`) for a slide.
+- The editor keeps its own per-photo selection in its session fields
+  (`filmStock` / `printStock` + the frame `Look`). It never writes the
+  prefs above. When a shot or a darkroom tap arrives, the editor adopts
+  the arriving pair for that photo only, through the intent extras.
 - `FilmPresets` is the paper catalogue for the camera side: it reads the
   same `assets/resources/stock_catalog.json` the home editor reads
   (`prints` for the 9 papers, `films[].targetPrint` for each film's
@@ -45,10 +57,11 @@ pages, instead of one selection per page.
   `openFinishedPhoto`, which files the film/paper with the new frame in
   `rememberFrame` — before the session is built, so the first render
   already uses them — instead of the old "fresh import with no film".
-  `onResume` syncs the shared selection when the camera changed it
-  without shooting (skipped with no frame, and while a photo is in
-  flight). Home film/paper/medium picks write the shared store back
-  (including the session-null gap `onStockChanged` cannot cover).
+  Home film/paper/medium picks change only the photo on screen (the
+  session + frame `Look`); they never write the shared shooting
+  selection, and there is no `onResume` sync from the camera any more
+  (removed with `syncExternalSelection`): a film change made on the
+  camera page without shooting leaves the editor's photo untouched.
   `onNewIntent` keeps darkroom taps for `onResume`, which consumes the
   extras once. The shelf also lists the 2383/2393 print stocks as
   films (appended after the catalogue films in `loadStockCatalog`), so
@@ -97,9 +110,11 @@ pages, instead of one selection per page.
    photo with Portra 400 highlighted on the shelf and the paper row
    showing the shot's paper — not a fresh original.
 4. Change film/paper in the camera without shooting, press back: the
-   home editor switches to the same film and paper.
+   home editor keeps the photo's own film and paper (no reverse sync).
 5. Pick a film/paper on the home editor, open the camera: the camera
-   starts on the same pair.
+   keeps its own last shooting pair; the editor's pick did not move it.
+   Shoot with it: the home editor opens the photo with the shot's film
+   and paper located.
 6. In the darkroom, tap a developed frame: it opens in the home editor
    directly (no system chooser), with the roll's film and paper
    located.

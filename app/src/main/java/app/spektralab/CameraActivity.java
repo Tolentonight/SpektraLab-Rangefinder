@@ -1176,9 +1176,10 @@ public class CameraActivity extends Activity {
                 FilmRollStore.setFilmPreset(this, stock);
                 // The paper follows the film while auto; a hand-picked
                 // paper survives when it still fits (the home editor's
-                // rule). The shared store holds the one current
-                // selection, so the home page reads the same film and
-                // paper instead of filing the shot as a fresh original.
+                // rule). The shared store is the camera's shooting
+                // selection: the shot carries its film/paper to the home
+                // page in the result intent, so the editor adopts the
+                // pair for that photo without reading the shared store.
                 selectedPaper = FilmRollStore.effectivePaper(this, selectedFilm);
             }
             // A shooting (or ready) roll takes the new film: the film is a

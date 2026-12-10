@@ -19724,11 +19724,10 @@ public class MainActivity extends Activity {
      *  render or the skeleton lookup fails. */
     private void selectFotuStock(String id) {
         filmStock = id;
-        // Linkage: same session-null gap as selectSpkStock (see there).
-        try {
-            FilmRollStore.setEngine(this, FilmRollStore.ENGINE_FOTUFILM);
-            FilmRollStore.setFotuFilmPreset(this, filmStock);
-        } catch (Throwable ignored) { }
+        // Camera-owns-shooting: an editor pick changes only this photo's
+        // look (filmStock + the render below). It must not write the
+        // shared shooting selection -- the camera decides what the next
+        // shot uses, and it reads its own last choice on open.
         // **The film is the gauge.** Official `FilmFormat.nativeID(forStockID:)`:
         // picking a stock picks the cut it is coated on (35 mm, Super 35, an
         // Instax sheet), and a border already on is re-cut to that gate's shape.
@@ -19773,13 +19772,8 @@ public class MainActivity extends Activity {
             if (index < 0) return;
         }
         filmStock = filmIds.get(index);
-        // Linkage: onStockChanged below only writes the shared preset
-        // once a session exists; a pick made with no photo loaded would
-        // otherwise never reach the camera.
-        try {
-            FilmRollStore.setEngine(this, FilmRollStore.ENGINE_SPEKTRALAB);
-            FilmRollStore.setFilmPreset(this, filmStock);
-        } catch (Throwable ignored) { }
+        // Camera-owns-shooting: see selectFotuStock -- an editor pick is
+        // per-photo only and never writes the shared shooting selection.
         // **A fotufilm medium is not a SpektraLab paper.** Switching back left
         // `print_stock = "crystal-archive"` in the delta, and the engine
         // refuses a paper it does not know -- which reads as E-9000 on the
@@ -20435,12 +20429,9 @@ public class MainActivity extends Activity {
                     final int i = names.indexOf(picked);
                     if (i < 0 || printStock.equals(ids.get(i))) return;
                     printStock = ids.get(i);
-                    // Linkage: a hand-picked paper is a manual choice;
-                    // share it so the camera reads the same paper.
-                    try {
-                        FilmRollStore.setPaperPreset(this, printStock);
-                        FilmRollStore.setPaperAuto(this, false);
-                    } catch (Throwable ignored) { }
+                    // Camera-owns-shooting: a hand-picked paper is a
+                    // manual choice for this photo only; the camera's
+                    // shooting paper is untouched.
                     refreshPaperLabel();
                     showingOriginal = false;
                     onStockChanged();
@@ -35461,8 +35452,9 @@ public class MainActivity extends Activity {
     }
 
     /** Adopt an arriving film/paper as the editor's selection: the shelf
-     *  locates the film, the paper row shows the paper, and the shared
-     *  store is updated so the camera reads the same pair next time.
+     *  locates the film, the paper row shows the paper. The pair belongs
+     *  to this photo only -- it is not written to the shared shooting
+     *  selection, which the camera owns (it shot with this pair already).
      *  The paper the shot was rendered on wins over the survivor rule:
      *  this is the selection arriving, not a film pick keeping a sheet. */
     private void applyExternalFilmPaper(String film, String paper,
@@ -35474,10 +35466,6 @@ public class MainActivity extends Activity {
                 printStock = paper;
                 refreshPaperLabel();
             }
-            try {
-                FilmRollStore.setPaperPreset(this, printStock);
-                FilmRollStore.setPaperAuto(this, false);
-            } catch (Throwable ignored) { }
             return;
         }
         if (paper != null && !paper.isEmpty()
@@ -35497,15 +35485,6 @@ public class MainActivity extends Activity {
             refreshPaperLabel();
             onStockChanged();
         }
-        try {
-            FilmRollStore.setFilmPreset(this, filmStock);
-            if (paperAuto) {
-                FilmRollStore.setPaperAuto(this, true);
-            } else {
-                FilmRollStore.setPaperPreset(this, printStock);
-                FilmRollStore.setPaperAuto(this, false);
-            }
-        } catch (Throwable ignored) { }
     }
 
     /** A darkroom tap arrives as intent extras (see onNewIntent). The
@@ -35523,43 +35502,6 @@ public class MainActivity extends Activity {
         intent.removeExtra(EXTRA_OPEN_PHOTO_FILM);
         intent.removeExtra(EXTRA_OPEN_PHOTO_PAPER);
         openFinishedPhoto(Uri.parse(uri), film, paper, false);
-    }
-
-    /** The paper the shared selection prints on, resolved per engine:
-     *  a SpektraLab film takes the shared effective paper; a Fotufilm
-     *  stock takes the stored medium when the stock ships it, else its
-     *  default medium. */
-    private String effectiveExternalPaper(String film) {
-        if (film == null) return null;
-        if (film.startsWith("fotu:")) {
-            final String stored = FilmRollStore.getPaperPreset(this);
-            if (stored != null && FotuFilm.indexOfMedium(stored) >= 0) return stored;
-            return FotuFilm.defaultMedium(FotuFilm.idOf(film));
-        }
-        return FilmRollStore.effectivePaper(this, film);
-    }
-
-    /** The camera changed the selection without shooting (or this page
-     *  was never told): adopt the shared film/paper when they differ
-     *  from the editor's, so a bare return from the camera still lands
-     *  on the same film and paper. Skipped with no frame on screen, so
-     *  a fresh launch never invents a selection, and skipped while a
-     *  photo is on its way in -- the frame hook applies that one. */
-    private void syncExternalSelection() {
-        if (pendingExternalFilm != null) return;
-        if (frames == null || frames.isEmpty()
-                || currentFrame < 0 || currentFrame >= frames.size()) return;
-        final int engine = FilmRollStore.getEngine(this);
-        final String sharedFilm = engine == FilmRollStore.ENGINE_FOTUFILM
-                ? FilmRollStore.getFotuFilmPreset(this)
-                : FilmRollStore.getFilmPreset(this);
-        if (sharedFilm == null || sharedFilm.isEmpty()) return;
-        final String paper = effectiveExternalPaper(sharedFilm);
-        final boolean paperDiffers = paper != null && !paper.equals(printStock);
-        if (!sharedFilm.equals(filmStock) || paperDiffers) {
-            applyExternalFilmPaper(sharedFilm, paper,
-                    FilmRollStore.isPaperAuto(this));
-        }
     }
 
     private void loadImage(Uri uri) {
@@ -37582,25 +37524,10 @@ public class MainActivity extends Activity {
             showInAppToast("选择一张胶片开始渲染");
             return;
         }
-        // Detail pass: the camera page reads the same shared preset, so a
-        // film tapped on the home strip is the film the camera shoots with
-        // -- no separate choice on the camera page. Both engines now: a
-        // fotu: stock sets the Fotufilm engine and its preset, an engine-1
-        // stock sets the SpektraLab engine and its preset. The camera
-        // renders both (FilmRenderService), so the strip and the camera can
-        // never disagree about which film is in use.
-        try {
-            if (filmStock.startsWith("fotu:")) {
-                FilmRollStore.setEngine(this, FilmRollStore.ENGINE_FOTUFILM);
-                FilmRollStore.setFotuFilmPreset(this, filmStock);
-            } else {
-                FilmRollStore.setEngine(this, FilmRollStore.ENGINE_SPEKTRALAB);
-                FilmRollStore.setFilmPreset(this, filmStock);
-            }
-        } catch (Throwable ignored) {
-            // SharedPreferences apply() does not throw in practice; the
-            // camera keeps its last preset if the write ever fails.
-        }
+        // Camera-owns-shooting: a film tapped on the home strip changes
+        // only this photo's look (the render below). It is not written
+        // to the shared shooting selection, so the camera keeps shooting
+        // with its own last choice until the camera page changes it.
         // No `applySessionParams()` here any more: it wrote the engine from the
         // UI thread, which both raced the catalogue queue and could park the UI
         // behind a long render's lock. `renderImage` applies the stock under the
@@ -40544,11 +40471,9 @@ public class MainActivity extends Activity {
                     final String want = media.get(i);
                     if (want.equals(fotuMedium())) return;
                     printStock = want;
-                    // Linkage: the medium rides the shared paper slot.
-                    try {
-                        FilmRollStore.setPaperPreset(this, printStock);
-                        FilmRollStore.setPaperAuto(this, false);
-                    } catch (Throwable ignored) { }
+                    // Camera-owns-shooting: the medium is this photo's
+                    // output medium only; the camera's shooting medium
+                    // is untouched.
                     refreshPaperLabel();
                     showingOriginal = false;
                     onStockChanged();
@@ -46033,13 +45958,12 @@ public class MainActivity extends Activity {
         // Same reason, for the shelf: coming back is a moment when a pass may
         // have been retired by an import that landed while we were away.
         ensureShelfQueue();
-        // Linkage: a darkroom tap arrives as intent extras (see
-        // onNewIntent), and a film/paper change made on the camera page
-        // without shooting arrives as shared prefs. Both land here, on
-        // every return, so the editor never keeps showing the selection
-        // the camera left behind.
+        // A darkroom tap arrives as intent extras (see onNewIntent) and
+        // lands here on every return. A film/paper change made on the
+        // camera page without shooting no longer lands here:
+        // camera-owns-shooting -- the editor keeps the photo's own look
+        // until the user picks another film or a shot arrives.
         handleExternalPhotoIntent();
-        syncExternalSelection();
     }
 
     /**

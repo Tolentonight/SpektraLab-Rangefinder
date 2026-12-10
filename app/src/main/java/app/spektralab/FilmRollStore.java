@@ -218,6 +218,12 @@ public final class FilmRollStore {
         prefs(ctx).edit().putBoolean(KEY_REALISTIC, on).apply();
     }
 
+    /** The shooting selection (film / engine / paper / paper-auto) is
+     *  owned by the camera page: only the camera writes these keys.
+     *  The home editor never writes them -- an editor pick changes only
+     *  the photo on screen. A shot carries its own film/paper to the
+     *  editor in the result intent; the editor adopts the pair for that
+     *  photo and never for the next shot. */
     public static String getFilmPreset(Context ctx) {
         return prefs(ctx).getString(KEY_FILM, "kodak_portra_400");
     }
