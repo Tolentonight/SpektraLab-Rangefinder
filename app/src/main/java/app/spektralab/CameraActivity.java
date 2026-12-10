@@ -2717,7 +2717,7 @@ public class CameraActivity extends Activity {
             hasFlash = flash != null && flash;
             awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
             noiseReductionModes =
-                    c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_MODES);
+                    c.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
             final Integer maxRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
             canMeterRegions = maxRegions != null && maxRegions >= 1;
             activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
