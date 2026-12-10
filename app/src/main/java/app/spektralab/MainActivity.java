@@ -34983,6 +34983,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** One film the catalogue files under "prints", not "films": a
+     *  2383/2393 print stock the camera lists as a film. Appended after
+     *  the catalogue films so the shelf shows them last. The type is
+     *  "negative" so the paper step applies and a colour paper fits,
+     *  the same treatment the camera gives them. */
+    private void addShelfFilm(String id, String label, String declaredPaper) {
+        if (filmIds.contains(id)) return;
+        filmIds.add(id);
+        filmLabels.add(label);
+        filmTypes.add("negative");
+        filmTargetPrints.put(id, declaredPaper);
+    }
+
     /** Reads assets/resources/stock_catalog.json (generated from the engine's profiles). */
     private void loadStockCatalog() {
         try (InputStream in = getAssets().open("resources/stock_catalog.json")) {
@@ -34992,6 +35005,14 @@ public class MainActivity extends Activity {
             org.json.JSONObject root = new org.json.JSONObject(new String(buf, java.nio.charset.StandardCharsets.UTF_8));
             filmTargetPrints.clear();
             readStocks(root.optJSONArray("films"), filmIds, filmLabels, filmTypes, filmTargetPrints);
+            // Linkage gap 1: the camera lists the 2383/2393 print stocks
+            // as films, and the engine has profiles for them; the shelf
+            // lists them too so a shot on one can be located. Their
+            // declared paper is Portra Endura, the same default the
+            // camera uses for them. Guarded: readStocks appends without
+            // clearing, so a second catalog load must not duplicate them.
+            addShelfFilm("kodak_2383", "Kodak 2383 · 电影拷贝片", "kodak_portra_endura");
+            addShelfFilm("kodak_2393", "Kodak 2393 · 电影拷贝片", "kodak_portra_endura");
             readStocks(root.optJSONArray("prints"), printIds, printLabels, null, null);
         } catch (Throwable t) {
             // **Not `Log.w`.** Everything else in the app goes through DebugSink's

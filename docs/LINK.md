@@ -44,7 +44,9 @@ pages, instead of one selection per page.
   flight). Home film/paper/medium picks write the shared store back
   (including the session-null gap `onStockChanged` cannot cover).
   `onNewIntent` keeps darkroom taps for `onResume`, which consumes the
-  extras once.
+  extras once. The shelf also lists the 2383/2393 print stocks as
+  films (appended after the catalogue films in `loadStockCatalog`), so
+  a shot on one is located and highlighted like any other film.
 - **Darkroom (`DarkroomActivity`)**: tapping a developed frame no longer
   fires implicit `ACTION_VIEW` (the system "open with" chooser). It
   sends an explicit intent to `MainActivity`
@@ -100,9 +102,9 @@ pages, instead of one selection per page.
 
 ## Known limits
 
-- A 2383/2393 shot (print stocks the camera lists as films) has no
-  card on the home shelf, so the film is adopted but nothing is
-  highlighted; the paper row still shows the shot's paper.
+- (Fixed in the shelf follow-up.) 2383/2393 now have shelf cards; the
+  direct-adopt fallback in `applyExternalFilmPaper` remains for any
+  future film id the shelf does not know.
 - If a camera/darkroom photo fails to load (unreadable Uri), its
   film/paper pair is dropped when the next, different photo loads
   instead of landing on an unrelated picture.
