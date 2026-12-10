@@ -664,7 +664,7 @@ public class DarkroomActivity extends Activity {
         final LinearLayout textCol = new LinearLayout(this);
         textCol.setOrientation(LinearLayout.VERTICAL);
         textCol.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 1f));
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         final TextView titleView = new TextView(this);
         titleView.setText(title);
         titleView.setTextSize(14);
