@@ -460,6 +460,37 @@ public class CameraActivity extends Activity {
      *  preview start and on closeCamera, so a broken session is
      *  rebuilt at most once instead of looping. */
     private volatile boolean previewStartRetryUsed = false;
+    /** fix111: a lens rebuild is waiting for the old session's
+     *  onClosed. rebuildSessionForLens is now two-phase: phase 1
+     *  validates the target lens and closes the old session; phase 2
+     *  (runRebuildSecondHalf, always on the main thread) tears the
+     *  old readers/Surface down and builds the new session -- but
+     *  only after the HAL has actually closed the old session.
+     *  Closing the old session and immediately releasing its
+     *  Surfaces while its frames were still in flight made the
+     *  Xiaomi HAL error the device (build #111: every segment
+     *  switch exited the camera with "相机出错（N）。"). onClosed
+     *  is the HAL's signal that the old session is really gone. */
+    private boolean rebuildPending = false;
+    /** fix111: the physical lens the pending rebuild is moving to
+     *  (null = back to the logical camera). */
+    private String rebuildTargetPhysicalId = null;
+    /** fix111: the session the pending rebuild closed. onClosed
+     *  must belong to THIS session -- a late onClosed from an
+     *  earlier rebuild (its timeout already fired) must not
+     *  consume a newer rebuild's flag and run its second half
+     *  before that rebuild's own session has closed. */
+    private CameraCaptureSession rebuildClosingSession = null;
+    /** fix111: forces phase 2 when onClosed does not arrive in
+     *  time (see REBUILD_CLOSED_TIMEOUT_MS). */
+    private final Runnable rebuildTimeoutRunnable =
+            () -> runRebuildSecondHalf();
+    /** fix111: how long to wait for onClosed before forcing phase 2.
+     *  The old session was still producing frames 328 ms after the
+     *  rebuild started (lens-diag, build #111), and a session takes
+     *  ~500 ms to configure -- 800 ms leaves margin while keeping a
+     *  stuck rebuild from hanging the page. */
+    private static final long REBUILD_CLOSED_TIMEOUT_MS = 800;
     private ImageReader captureReader;
     /** A second still reader (JPEG) for zoomed shots: a zoomed RAW
      *  still is rejected by the HAL (build #51: "拍摄失败 (0)"), so
@@ -4876,6 +4907,19 @@ public class CameraActivity extends Activity {
         }
     }
 
+    /** fix111: phase 1 of a lens rebuild. Validates the target
+     *  lens, drops the fallback reader, then stops and closes the
+     *  old session -- and STOPS there. The teardown of the old
+     *  session's Surfaces/readers and the new session build are
+     *  phase 2 (runRebuildSecondHalf), which runs only after the
+     *  old session's onClosed, or after the 800 ms timeout. The
+     *  old code did all of it synchronously: close, release,
+     *  rebuild in one call, while the old session's frames were
+     *  still in flight -- the HAL errored the device on every
+     *  segment switch (build #111). While a rebuild is pending,
+     *  sessionConfiguring stays true, so a segment tap queues
+     *  (pendingZoomRatio, see setZoomRatio) instead of starting a
+     *  second rebuild. */
     private void rebuildSessionForLens(String physicalId) {
         if (cameraDevice == null) return;
         // Resolve and validate the new lens BEFORE tearing the old
@@ -4897,12 +4941,61 @@ public class CameraActivity extends Activity {
             fallbackStillReader = null;
             fallbackStillNoZoom = false;
         }
-        if (captureSession != null) {
+        sessionConfiguring = true;
+        rebuildPending = true;
+        rebuildTargetPhysicalId = physicalId;
+        final CameraCaptureSession oldSession = captureSession;
+        rebuildClosingSession = oldSession;
+        if (oldSession != null) {
             try {
-                captureSession.close();
+                // fix111 (C): stop the repeating request first, so
+                // the HAL sees a clean stop before the session goes
+                // away, instead of a session torn down mid-frame.
+                oldSession.stopRepeating();
+            } catch (Throwable ignored) {
+            }
+            try {
+                oldSession.close();
             } catch (Throwable ignored) {
             }
             captureSession = null;
+        }
+        if (oldSession == null) {
+            // No session to wait for: run phase 2 now instead of
+            // waiting for an onClosed that will never come.
+            runRebuildSecondHalf();
+            return;
+        }
+        // fix111: if onClosed does not arrive in time, force phase 2
+        // (the old session is most likely dead already; createSession
+        // then takes the onConfigureFailed / onError path).
+        mainHandler.postDelayed(rebuildTimeoutRunnable,
+                REBUILD_CLOSED_TIMEOUT_MS);
+    }
+
+    /** fix111: phase 2 of a lens rebuild -- runs on the main thread,
+     *  once, after the old session's onClosed (or the timeout).
+     *  Tears the old session's Surface/readers down and builds the
+     *  new session on the target lens. The rebuildPending flag is
+     *  the single authority: whoever runs first (onClosed or the
+     *  timeout) consumes it, the other becomes a no-op -- both
+     *  funnel through here on the main thread, so the check-and-
+     *  clear cannot race. */
+    private void runRebuildSecondHalf() {
+        mainHandler.removeCallbacks(rebuildTimeoutRunnable);
+        if (!rebuildPending) return;
+        rebuildPending = false;
+        final String physicalId = rebuildTargetPhysicalId;
+        rebuildTargetPhysicalId = null;
+        rebuildClosingSession = null;
+        if (cameraDevice == null || isFinishing() || isDestroyed()) {
+            // The page went away while the old session was closing
+            // (onPause / onError / onDisconnected): the pending
+            // rebuild is dropped, and the configuring lock is
+            // released so a later segment tap does not queue forever
+            // against a rebuild that will never settle.
+            sessionConfiguring = false;
+            return;
         }
         if (previewSurface != null) {
             try {
@@ -5354,7 +5447,17 @@ public class CameraActivity extends Activity {
     private void createSession() {
         try {
             final SurfaceTexture texture = previewView.getSurfaceTexture();
-            if (texture == null || cameraDevice == null) return;
+            if (texture == null || cameraDevice == null) {
+                // fix111: no session was built, so release the
+                // configuring lock -- otherwise a later segment tap
+                // would queue forever against a session that never
+                // settles (same reason the catch below clears it).
+                // A rebuild's phase 2 reaches here after the old
+                // session closed; the preview surface can be gone
+                // if the view tore down in that window.
+                sessionConfiguring = false;
+                return;
+            }
             // fix108: this build's generation, and its own Surface.
             // onConfigured lands ~500 ms later; a second createSession
             // in that window must not let the first session's callback
@@ -5501,6 +5604,26 @@ public class CameraActivity extends Activity {
             }
 
             @Override
+            public void onClosed(CameraCaptureSession session) {
+                // fix111: the old session is really gone now -- the
+                // HAL has finished tearing it down. If a lens rebuild
+                // is waiting for this, run its second half on the
+                // main thread (it touches the preview view and may
+                // toast). A close that was NOT a rebuild (closeCamera,
+                // the fallback restore) leaves rebuildPending false,
+                // so this is a no-op for those. No generation check
+                // here: closeCamera bumps the generation AND clears
+                // rebuildPending, so a stale onClosed can only arrive
+                // with the flag already false; and onClosed is never
+                // called for a session that was never closed. This
+                // must not call closeCamera (it would bump the
+                // generation under the rebuild's feet) -- it only
+                // advances the rebuild.
+                if (!rebuildPending || session != rebuildClosingSession) return;
+                mainHandler.post(() -> runRebuildSecondHalf());
+            }
+
+            @Override
             public void onConfigureFailed(CameraCaptureSession session) {
                 // fix108: a stale build's failure must not trigger
                 // the fallback -- the newer build owns the session now.
@@ -5637,6 +5760,15 @@ public class CameraActivity extends Activity {
         sessionGeneration++;
         sessionConfiguring = false;
         previewStartRetryUsed = false;
+        // fix111: cancel a pending lens rebuild -- its onClosed
+        // will still arrive (the close was already issued), but
+        // with the flag false it becomes a no-op instead of
+        // building a session for a dead page. The timeout goes
+        // with it.
+        rebuildPending = false;
+        rebuildTargetPhysicalId = null;
+        rebuildClosingSession = null;
+        mainHandler.removeCallbacks(rebuildTimeoutRunnable);
         // Phase 6 Scheme A: the routing and direct-open state belong
         // to the open camera; a stale route (or a direct open in
         // flight) must not survive into the next open. The next
