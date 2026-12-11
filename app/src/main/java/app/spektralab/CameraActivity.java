@@ -2210,6 +2210,18 @@ public class CameraActivity extends Activity {
             rebuildSessionForLens(physical);
             return;
         }
+        // Diagnostic build (threshold test): the target is a test
+        // ratio (2.7x / 3.0x / 5.0x) with no lens behind it. Do NOT
+        // rebuild the session -- just change the ratio and let the
+        // scheduled preview refresh re-issue the request on the
+        // current session, like Open Camera's zoom slider. The
+        // session stays on whatever lens it had, so a threshold
+        // reading is only valid when the switch starts from the
+        // logical camera (1x); the lens-diag route field shows which
+        // lens was behind the shot. Remove after the test.
+        if (idx >= 0 && isThresholdTestRatio(zoomRatios[idx])) {
+            return;
+        }
         // No routable lens (or routing unavailable on this API level):
         // the logical session with HAL zoom. Unroute if a route is
         // active, so the next request does not carry a stale lens.
@@ -3150,6 +3162,58 @@ public class CameraActivity extends Activity {
                             zoomMinFocus[i] = minFocusForRatio(
                                     manager, ids, merged.get(i), ref);
                         }
+                        // Diagnostic build (threshold test): append
+                        // unrouted test ratios 2.7x / 3.0x / 5.0x. They
+                        // have no physical or direct lens (null/null),
+                        // so switching to one never rebuilds the
+                        // session -- it only sends CONTROL_ZOOM_RATIO
+                        // on the logical camera (see switchLensForZoom).
+                        // The still's active physical id then reveals
+                        // the HAL's telephoto-switch threshold. A test
+                        // ratio already in the table (a real 5x lens)
+                        // is skipped, so no segment is duplicated.
+                        // Remove after the test.
+                        final java.util.ArrayList<Float> testToAdd =
+                                new java.util.ArrayList<>();
+                        for (float r : new float[]{2.7f, 3.0f, 5.0f}) {
+                            boolean dup = false;
+                            for (float m : merged) {
+                                if (Math.abs(m - r) < 0.05f) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) testToAdd.add(r);
+                        }
+                        if (!testToAdd.isEmpty()) {
+                            final int base = merged.size();
+                            final int n = base + testToAdd.size();
+                            final float[] ratios2 = new float[n];
+                            final String[] labels2 = new String[n];
+                            final float[] focus2 = new float[n];
+                            final String[] physical2 = new String[n];
+                            final String[] direct2 = new String[n];
+                            System.arraycopy(zoomRatios, 0, ratios2, 0, base);
+                            System.arraycopy(zoomLabels, 0, labels2, 0, base);
+                            System.arraycopy(zoomMinFocus, 0, focus2, 0, base);
+                            System.arraycopy(zoomPhysicalIds, 0, physical2, 0, base);
+                            System.arraycopy(zoomDirectIds, 0, direct2, 0, base);
+                            for (int j = 0; j < testToAdd.size(); j++) {
+                                final float r = testToAdd.get(j);
+                                ratios2[base + j] = r;
+                                labels2[base + j] =
+                                        CameraSettings.zoomLabel(r);
+                                focus2[base + j] = minFocusForRatio(
+                                        manager, ids, r, ref);
+                                physical2[base + j] = null;
+                                direct2[base + j] = null;
+                            }
+                            zoomRatios = ratios2;
+                            zoomLabels = labels2;
+                            zoomMinFocus = focus2;
+                            zoomPhysicalIds = physical2;
+                            zoomDirectIds = direct2;
+                        }
                     }
                 }
             }
@@ -3300,6 +3364,15 @@ public class CameraActivity extends Activity {
             if (Math.abs(zoomRatios[i] - ratio) < 0.05f) return i;
         }
         return -1;
+    }
+
+    /** Diagnostic build: true for the temporary threshold-test
+     *  ratios (2.7x / 3.0x / 5.0x), which have no lens behind them.
+     *  Remove after the test. */
+    private boolean isThresholdTestRatio(float ratio) {
+        return Math.abs(ratio - 2.7f) < 0.05f
+                || Math.abs(ratio - 3.0f) < 0.05f
+                || Math.abs(ratio - 5.0f) < 0.05f;
     }
 
     /**
@@ -4997,13 +5070,16 @@ public class CameraActivity extends Activity {
             sessionConfiguring = false;
             return;
         }
-        if (previewSurface != null) {
-            try {
-                previewSurface.release();
-            } catch (Throwable ignored) {
-            }
-            previewSurface = null;
-        }
+        // Diagnostic build (D3): do NOT release the old preview
+        // Surface -- just drop the reference and let the GC take it,
+        // like Open Camera does when it rebuilds a session
+        // (CameraController2.createCaptureSession builds a new
+        // Surface(texture) and never releases the old one). The
+        // Xiaomi HAL may still hold the Surface's BufferQueue briefly
+        // after onClosed, and an explicit release in that window is
+        // suspected of tripping ERROR_CAMERA_DEVICE on the rebuild.
+        // Remove after the test if it makes no difference.
+        previewSurface = null;
         routedPhysicalId = physicalId;
         routedFallbackTried = false;
         routedLensChars = physicalId != null
