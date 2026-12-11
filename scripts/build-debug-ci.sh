@@ -297,6 +297,22 @@ package_ci() {
   log "package: CI port of build-apk.sh (aapt2 link, DI tables dropped, sign, check-libs)"
   local stage="$ROOT/app/build/apk" out="$ROOT/app/build/SpektraLab-debug.apk" tmp="$ROOT/app/build/SpektraLab-complete.apk"
   cp "$ROOT/app/src/main/AndroidManifest.xml" "$stage/AndroidManifest.xml"
+  # Update-style iteration: every CI build gets a higher versionCode
+  # (base + GITHUB_RUN_NUMBER) and a versionName stamped with the run,
+  # so it installs over the previous build instead of needing an
+  # uninstall. The staged manifest is a copy -- the repo's manifest
+  # is never touched. Local builds (no GITHUB_RUN_NUMBER) keep 839 /
+  # 1.7.4t. A re-run keeps the same run number, hence the same
+  # versionCode, which is fine: same signature + same versionCode is
+  # a reinstall, not a downgrade.
+  if [ -n "$GITHUB_RUN_NUMBER" ]; then
+    base_vc=$(sed -n 's/.*android:versionCode="\([0-9]*\)".*/\1/p' "$stage/AndroidManifest.xml" | head -1)
+    base_vc=${base_vc:-839}
+    new_vc=$((base_vc + GITHUB_RUN_NUMBER))
+    sed -i "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$new_vc\"/" "$stage/AndroidManifest.xml"
+    sed -i "s/android:versionName=\"\([^\"]*\)\"/android:versionName=\"\1+r$GITHUB_RUN_NUMBER\"/" "$stage/AndroidManifest.xml"
+    log "versionCode $base_vc -> $new_vc (run $GITHUB_RUN_NUMBER)"
+  fi
   mkdir -p "$ROOT/app/src/main/assets/i18n"
   cp "$ROOT/tools/i18n/en.tsv" "$ROOT/tools/i18n/phrases.tsv" "$ROOT/app/src/main/assets/i18n/" 2>/dev/null || true
   cp -a "$ROOT/app/src/main/res/." "$stage/res/"
@@ -325,9 +341,24 @@ with zipfile.ZipFile(src) as a, zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) 
             print('pack', f.name, f.stat().st_size)
             z.write(f, 'lib/arm64-v8a/' + f.name)
 PY
+  # Stable debug keystore: every CI build signs with the same key, so
+  # the APK installs over the previous build (same package, same
+  # signature, higher versionCode) instead of needing an uninstall.
+  # scripts/debug.keystore.b64 is the keystore base64-encoded (text,
+  # so it can live in git); it is decoded here only when no
+  # $ROOT/debug.keystore exists yet. A developer's own keystore is
+  # never overwritten. If neither exists, fall back to generating a
+  # fresh one (old behaviour). The debug key is public in the repo --
+  # anyone can sign a debug APK with it -- so it must never be used
+  # for a release build; it only ever signs debug builds.
   if [ ! -f "$ROOT/debug.keystore" ]; then
-    log "generating debug.keystore (alias androiddebugkey, password android)"
-    keytool -genkeypair -keystore "$ROOT/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+    if [ -f "$ROOT/scripts/debug.keystore.b64" ]; then
+      log "restoring stable debug.keystore from scripts/debug.keystore.b64"
+      base64 -d "$ROOT/scripts/debug.keystore.b64" > "$ROOT/debug.keystore"
+    else
+      log "generating debug.keystore (alias androiddebugkey, password android)"
+      keytool -genkeypair -keystore "$ROOT/debug.keystore" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
+    fi
   fi
   apksigner sign --ks "$ROOT/debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --v1-signing-enabled true "$tmp"
   cp "$tmp" "$out"
