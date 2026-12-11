@@ -291,6 +291,12 @@ public class CameraActivity extends Activity {
     /** Phase 6: resolveZoomLenses failed once already -- the retry in
      *  its catch runs a single second attempt, never a loop. */
     private boolean zoomResolveRetried = false;
+    /** fix108: declared here (not with the other camera fields below)
+     *  because zoomResolveRetryRunnable's initializer reads it -- a
+     *  field initializer may not reference a field declared later in
+     *  the class (JLS 8.3.3 illegal forward reference; this is what
+     *  failed build #110). */
+    private boolean permissionGranted = false;
     /** fix108: the camera service briefly reports an empty camera
      *  list right after a HAL crash (the #108 lens-diag shows
      *  cameras=[] for under a second, then cameras=[0,1] again), so
@@ -416,7 +422,6 @@ public class CameraActivity extends Activity {
         }
     };
 
-    private boolean permissionGranted = false;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     /** Phase 6: main-thread handler for the zoom throttle (see
