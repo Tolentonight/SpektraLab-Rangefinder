@@ -23,10 +23,28 @@ import android.content.SharedPreferences;
  *       white, active #E30613, accent #0057B8, shutter core black,
  *       with a halftone-dot panel pattern and a starburst selected
  *       segment (see panelPattern).</li>
- *   <li>自定义 (light): Haze as the base, with four user-picked
- *       colours (switch / chassis / viewfinder frame lines / level
- *       line) stored in the same prefs; see custom().</li>
+ *   <li>自定义档位 ("custom:&lt;id&gt;"): user-saved palettes in the
+ *       "我的自定义" drawer (see CustomSlots) -- Haze as the base,
+ *       with four user-picked colours (switch / chassis /
+ *       viewfinder frame lines / level line). The old single
+ *       "custom" id resolves to the first slot (or Haze).</li>
  * </ul>
+ *
+ * <p>Auto-contrast: custom and workshop skins are built by
+ * fromRoles() from a Haze base, so a dark chassis no longer leaves
+ * Haze's dark text unreadable -- the text roles (onSurface,
+ * onSurfaceVariant, outline, outlineVariant, the inverse pair) and
+ * the container ladder are derived from the resolved surface
+ * luminance. Explicitly supplied colours always win over the
+ * derivation. The built-in presets and Pop keep their hand-tuned
+ * colours untouched.
+ *
+ * <p>Shutter patterns: every skin carries a shutterPattern id
+ * ("solid" / "dots" / "rings" / "starburst" / "checker" /
+ * "stripes"); Pop defaults to starburst, everything else to solid.
+ * The user can override it in the settings sheet (prefs key
+ * "shutter_pattern"); the override wins over the skin default.
+ * TactileShutterView draws the pattern on the shutter core.
  *
  * <p>Workshop skins (see WorkshopSkinStore and
  * docs/WORKSHOP-SKIN-SPEC.md) are user-submitted JSON files installed
@@ -55,14 +73,20 @@ public class TactileTheme extends M3Theme {
     public static final String SKIN_LEICA = "leica";
     /** v1 celebration preset: pop art, halftone panel, starburst switch. */
     public static final String SKIN_POP = "pop";
-    /** User-picked palette: Haze base, four colours overridden. */
+    /** Legacy single-custom id. It is NOT in SKINS any more -- custom
+     *  palettes live in slots ("custom:&lt;id&gt;", see CustomSlots)
+     *  -- but a stored "custom" still resolves to the first slot
+     *  (or Haze), so users who set it before slots keep their
+     *  colours. isBuiltin("custom") stays true so a workshop skin
+     *  can never take this id. */
     public static final String SKIN_CUSTOM = "custom";
-    /** The built-in skins, in settings-sheet order. Workshop skins are
-     *  listed separately (see allSkinIds) and are not in this array. */
+    /** The built-in skins, in settings-sheet order. Custom slots and
+     *  workshop skins are listed separately (see allSkinIds and the
+     *  "我的自定义" drawer) and are not in this array. */
     public static final String[] SKINS = {SKIN_HAZE, SKIN_FOREST, SKIN_LEICA,
-            SKIN_POP, SKIN_CUSTOM};
+            SKIN_POP};
     public static final String[] SKIN_LABELS = {"Haze 粉灰", "Forest 绿机",
-            "Leica 黑银", "Pop 波普", "自定义"};
+            "Leica 黑银", "Pop 波普"};
 
     private static final String PREFS = "tactile_theme";
     private static final String KEY_SKIN = "skin";
@@ -71,6 +95,24 @@ public class TactileTheme extends M3Theme {
     private static final String KEY_CUSTOM_CHASSIS = "custom_chassis";
     private static final String KEY_CUSTOM_FRAME_LINE = "custom_frameLine";
     private static final String KEY_CUSTOM_LEVEL_LINE = "custom_levelLine";
+    /** Shutter-pattern user override (a pattern id string, same
+     *  prefs). Absent means "follow the skin's own default". */
+    private static final String KEY_SHUTTER_PATTERN = "shutter_pattern";
+
+    /** Shutter pattern ids (drawn on the shutter core by
+     *  TactileShutterView). */
+    public static final String SHUTTER_PATTERN_SOLID = "solid";
+    public static final String SHUTTER_PATTERN_DOTS = "dots";
+    public static final String SHUTTER_PATTERN_RINGS = "rings";
+    public static final String SHUTTER_PATTERN_STAR = "starburst";
+    public static final String SHUTTER_PATTERN_CHECKER = "checker";
+    public static final String SHUTTER_PATTERN_STRIPES = "stripes";
+    public static final String[] SHUTTER_PATTERNS = {
+            SHUTTER_PATTERN_SOLID, SHUTTER_PATTERN_DOTS,
+            SHUTTER_PATTERN_RINGS, SHUTTER_PATTERN_STAR,
+            SHUTTER_PATTERN_CHECKER, SHUTTER_PATTERN_STRIPES};
+    public static final String[] SHUTTER_PATTERN_LABELS = {
+            "纯色", "半调圆点", "同心圆", "星芒", "棋盘格", "斜条纹"};
 
     /** The skin's id ("haze" / "forest" / "leica" / "pop" / "custom" /
      *  a workshop name). */
@@ -110,6 +152,11 @@ public class TactileTheme extends M3Theme {
      *  thick black border + starburst on the selected segment
      *  (M3SegmentedView). Only Pop sets this. */
     public final boolean panelPattern;
+    /** The skin's default shutter pattern id (one of
+     *  SHUTTER_PATTERNS). Pop defaults to starburst, everything else
+     *  to solid. A user override in prefs ("shutter_pattern") wins
+     *  over this; see effectiveShutterPattern(). */
+    public final String shutterPattern;
 
     private TactileTheme(String skin, int panelActive, int accent,
                          int shutterCore, int shutterRing, int shadowLight,
@@ -127,7 +174,8 @@ public class TactileTheme extends M3Theme {
                          int onErrorContainer, int scrim, int inverseSurface,
                          int inverseOnSurface, int inversePrimary,
                          int shutter, boolean dark,
-                         int frameLine, int levelLine, boolean panelPattern) {
+                         int frameLine, int levelLine, boolean panelPattern,
+                         String shutterPattern) {
         super(primary, onPrimary, primaryContainer, onPrimaryContainer,
                 secondary, secondaryContainer, onSecondaryContainer,
                 tertiary, tertiaryContainer, onTertiaryContainer, surface,
@@ -151,6 +199,9 @@ public class TactileTheme extends M3Theme {
         this.frameLine = frameLine;
         this.levelLine = levelLine;
         this.panelPattern = panelPattern;
+        this.shutterPattern = shutterPattern != null
+                && isValidShutterPattern(shutterPattern)
+                ? shutterPattern : SHUTTER_PATTERN_SOLID;
     }
 
     /** Haze 粉灰: light, pink-grey chassis, pink active. */
@@ -166,7 +217,7 @@ public class TactileTheme extends M3Theme {
                 0xFF232227, 0xFF6C6770, 0xFFA79BA2, 0xFFD8CFD5,
                 0xFFB3261E, 0xFFF9DEDC, 0xFF601410, 0x80000000,
                 0xFF2C2D32, 0xFFF7F1F4, 0xFFE58AC4, 0xFF2C2D32, false,
-                0xCCFFFFFF, 0xFFF3B5DC, false);
+                0xCCFFFFFF, 0xFFF3B5DC, false, SHUTTER_PATTERN_SOLID);
     }
 
     /** Forest 绿机: dark green chassis, pale-yellow active. */
@@ -182,7 +233,7 @@ public class TactileTheme extends M3Theme {
                 0xFFF4F7F4, 0xFFB7CDB9, 0xFF7FA387, 0xFF3D6B4A,
                 0xFFFFB4AB, 0xFF93000A, 0xFFFFDAD6, 0x80000000,
                 0xFFF4F7F4, 0xFF2F5D3E, 0xFFEB6A38, 0xFFF3D68A, true,
-                0xCCFFFFFF, 0xFFF2D488, false);
+                0xCCFFFFFF, 0xFFF2D488, false, SHUTTER_PATTERN_SOLID);
     }
 
     /** Leica 旁轴黑银: dark grey chassis, red active and red shutter. */
@@ -198,7 +249,7 @@ public class TactileTheme extends M3Theme {
                 0xFFF2F2F4, 0xFFA3A7B2, 0xFF6E727C, 0xFF494D56,
                 0xFFFFB4AB, 0xFF93000A, 0xFFFFDAD6, 0x80000000,
                 0xFFF2F2F4, 0xFF2C2E33, 0xFFD93829, 0xFFD93829, true,
-                0xCCFFFFFF, 0xFFD93829, false);
+                0xCCFFFFFF, 0xFFD93829, false, SHUTTER_PATTERN_SOLID);
     }
 
     /** Pop 波普: v1 celebration preset. Loud pop-art colours -- bright
@@ -218,7 +269,7 @@ public class TactileTheme extends M3Theme {
                 0xFF111111, 0xFF4A4A4A, 0xFF111111, 0xFF8A8A8A,
                 0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B, 0x80000000,
                 0xFF111111, 0xFFFFFFFF, 0xFFE30613, 0xFF111111, false,
-                0xCCFFFFFF, 0xFF0057B8, true);
+                0xCCFFFFFF, 0xFF0057B8, true, SHUTTER_PATTERN_STAR);
     }
 
     /** The theme for a built-in skin id; unknown ids fall back to Haze.
@@ -232,9 +283,16 @@ public class TactileTheme extends M3Theme {
         return haze();
     }
 
-    /** The theme for any skin id, including custom and workshop skins.
-     *  A missing or unreadable workshop file falls back to Haze. */
+    /** The theme for any skin id, including custom slots and workshop
+     *  skins. A missing slot or unreadable workshop file falls back
+     *  to Haze. */
     public static TactileTheme forSkin(Context ctx, String skin) {
+        if (skin != null && skin.startsWith("custom:")) {
+            final CustomSlots.Slot slot =
+                    CustomSlots.get(ctx, skin.substring(7));
+            if (slot != null) return slotTheme(slot);
+            return haze();
+        }
         if (SKIN_CUSTOM.equals(skin)) return custom(ctx);
         if (skin != null && !isBuiltin(skin)) {
             final TactileTheme w = WorkshopSkinStore.load(ctx, skin);
@@ -244,8 +302,12 @@ public class TactileTheme extends M3Theme {
         return forSkin(skin);
     }
 
-    /** True for the five built-in ids. */
+    /** True for the built-in ids. "custom" (the legacy single-custom
+     *  id) stays reserved even though it is no longer in SKINS, so a
+     *  workshop skin can never take it. Slot ids ("custom:c1") are
+     *  not built-in. */
     public static boolean isBuiltin(String skin) {
+        if (SKIN_CUSTOM.equals(skin)) return true;
         for (String s : SKINS) {
             if (s.equals(skin)) return true;
         }
@@ -341,19 +403,13 @@ public class TactileTheme extends M3Theme {
                 .edit().putInt(CUSTOM_KEYS[index], color).apply();
     }
 
-    /** The custom skin: Haze as the base, only the four palette colours
-     *  overridden (a deliberate decision -- the rest of the M3 roles
-     *  stay Haze's, so the custom skin always reads as one coherent
-     *  light theme). The switch colour also drives primary and
-     *  primaryContainer (the three are equal in every preset, and the
-     *  selected segment is filled from primaryContainer); the
-     *  selected-segment text is picked by the switch colour's
-     *  luminance so dark text never lands on a dark switch colour.
-     *  dark follows the chassis luminance, so the status-bar icons
-     *  stay readable. Note: the remaining text colours stay Haze's
-     *  dark ones, so a very dark chassis will read poorly -- pick a
-     *  light chassis, or a future pass can flip the text roles too. */
+    /** The legacy "custom" skin: the first slot when any exists
+     *  (the migration turns the old single custom into slot "c1"),
+     *  otherwise the old single-custom colours (or the Haze
+     *  defaults when the user never picked any). */
     public static TactileTheme custom(Context ctx) {
+        final CustomSlots.Slot first = CustomSlots.first(ctx);
+        if (first != null) return slotTheme(first);
         final java.util.Map<String, Integer> colors =
                 new java.util.HashMap<>();
         colors.put("panelActive", getCustomColor(ctx, 0));
@@ -363,22 +419,46 @@ public class TactileTheme extends M3Theme {
         return fromRoles(SKIN_CUSTOM, colors);
     }
 
+    /** A slot's theme: Haze as the base, the slot's four colours
+     *  overridden (auto-contrast included, via fromRoles). */
+    public static TactileTheme slotTheme(CustomSlots.Slot slot) {
+        final java.util.Map<String, Integer> colors =
+                new java.util.HashMap<>();
+        colors.put("panelActive", slot.panelActive);
+        colors.put("chassis", slot.chassis);
+        colors.put("frameLine", slot.frameLine);
+        colors.put("levelLine", slot.levelLine);
+        return fromRoles("custom:" + slot.id, colors);
+    }
+
     /** Build a theme from a colour map, defaulting every missing role to
      *  Haze. Keys are the role names ("primary", "surface", "accent",
      *  "panelActive", "frameLine", "levelLine", ...); the aliases
      *  "switch" (= panelActive) and "chassis" (= surface) are also
-     *  accepted. "dark" and "panelPattern" are not colours: pass them
-     *  as the two trailing arguments (workshop skins read them from
-     *  the JSON top level). A supplied switch colour also drives
-     *  primary and primaryContainer unless those are given explicitly,
-     *  and picks the selected-segment text colour by luminance. */
+     *  accepted. "dark", "panelPattern" and "shutterPattern" are not
+     *  colours: pass them as the trailing arguments (workshop skins
+     *  read them from the JSON top level). A supplied switch colour
+     *  also drives primary and primaryContainer unless those are
+     *  given explicitly, and picks the selected-segment text colour
+     *  by luminance.
+     *
+     * <p>Auto-contrast: the text roles (onSurface, onSurfaceVariant,
+     *  outline, outlineVariant, the inverse pair) and the container
+     *  ladder are derived from the resolved surface when the map
+     *  does not give them explicitly -- a dark chassis gets light
+     *  text on matching dark panels, a light chassis gets dark text
+     *  on light panels, and a mid chassis gets whichever text reads
+     *  better (see takesLightText). Explicitly supplied colours
+     *  always win, so a workshop skin that sets its own text or
+     *  container colours is untouched. */
     public static TactileTheme fromRoles(String skin,
             java.util.Map<String, Integer> colors, boolean dark,
-            boolean panelPattern) {
+            boolean panelPattern, String shutterPattern) {
         final TactileTheme base = haze();
         final int panelActive = role(colors, "panelActive", "switch",
                 base.panelActive);
         final int surface = role(colors, "surface", "chassis", base.surface);
+        final int accent = role(colors, "accent", null, base.accent);
         final int onPrimaryContainer;
         final int onPrimary;
         if (colors.containsKey("onPrimaryContainer")) {
@@ -398,8 +478,48 @@ public class TactileTheme extends M3Theme {
         } else {
             onPrimary = base.onPrimary;
         }
+        // Auto-contrast (see takesLightText): the text family and
+        // the container ladder follow the resolved surface together,
+        // so text and the panels it sits on can never disagree -- a
+        // dark chassis gets light text on dark panels, a light
+        // chassis gets dark text on light panels.
+        final boolean lightText = takesLightText(surface);
+        final int onSurface = role(colors, "onSurface", null,
+                lightText ? TEXT_LIGHT : TEXT_DARK);
+        final int onSurfaceVariant = role(colors, "onSurfaceVariant",
+                null, lightText ? 0xFFB7CDB9 : 0xFF6C6770);
+        final int outline = role(colors, "outline", null,
+                lightText ? 0xFF7FA387 : 0xFFA79BA2);
+        final int outlineVariant = role(colors, "outlineVariant", null,
+                lightText ? 0xFF3D6B4A : 0xFFD8CFD5);
+        final int inverseSurface = role(colors, "inverseSurface", null,
+                lightText ? TEXT_LIGHT : 0xFF2C2D32);
+        final int inverseOnSurface = role(colors, "inverseOnSurface",
+                null, lightText ? TEXT_DARK : 0xFFF7F1F4);
+        // Containers: the ladder is built from the surface so panels
+        // track the chassis (dark chassis -> dark panels). Explicit
+        // values win; the factors mirror the Haze/Forest ladders
+        // (lowest is the extreme, container sits near the surface).
+        final int surfaceDim = role(colors, "surfaceDim", null,
+                shade(surface, lightText ? -0.12f : -0.08f));
+        final int surfaceBright = role(colors, "surfaceBright", null,
+                shade(surface, lightText ? 0.14f : 0.06f));
+        final int surfaceContainerLowest = role(colors,
+                "surfaceContainerLowest", null,
+                shade(surface, lightText ? -0.28f : 0.28f));
+        final int surfaceContainerLow = role(colors,
+                "surfaceContainerLow", null,
+                shade(surface, lightText ? -0.14f : 0.14f));
+        final int surfaceContainer = role(colors, "surfaceContainer",
+                null, shade(surface, lightText ? -0.06f : 0.03f));
+        final int surfaceContainerHigh = role(colors,
+                "surfaceContainerHigh", null,
+                shade(surface, lightText ? 0.10f : -0.06f));
+        final int surfaceContainerHighest = role(colors,
+                "surfaceContainerHighest", null,
+                shade(surface, lightText ? 0.20f : -0.14f));
         return new TactileTheme(skin,
-                panelActive, role(colors, "accent", null, base.accent),
+                panelActive, accent,
                 role(colors, "shutterCore", null, base.shutterCore),
                 role(colors, "shutterRing", null, base.shutterRing),
                 role(colors, "shadowLight", null, base.shadowLight),
@@ -419,37 +539,40 @@ public class TactileTheme extends M3Theme {
                 role(colors, "onTertiaryContainer", null,
                         base.onTertiaryContainer),
                 surface,
-                role(colors, "surfaceDim", null, base.surfaceDim),
-                role(colors, "surfaceBright", null, base.surfaceBright),
-                role(colors, "surfaceContainerLowest", null,
-                        base.surfaceContainerLowest),
-                role(colors, "surfaceContainerLow", null,
-                        base.surfaceContainerLow),
-                role(colors, "surfaceContainer", null,
-                        base.surfaceContainer),
-                role(colors, "surfaceContainerHigh", null,
-                        base.surfaceContainerHigh),
-                role(colors, "surfaceContainerHighest", null,
-                        base.surfaceContainerHighest),
-                role(colors, "onSurface", null, base.onSurface),
-                role(colors, "onSurfaceVariant", null,
-                        base.onSurfaceVariant),
-                role(colors, "outline", null, base.outline),
-                role(colors, "outlineVariant", null, base.outlineVariant),
+                surfaceDim,
+                surfaceBright,
+                surfaceContainerLowest,
+                surfaceContainerLow,
+                surfaceContainer,
+                surfaceContainerHigh,
+                surfaceContainerHighest,
+                onSurface,
+                onSurfaceVariant,
+                outline,
+                outlineVariant,
                 role(colors, "error", null, base.error),
                 role(colors, "errorContainer", null, base.errorContainer),
                 role(colors, "onErrorContainer", null,
                         base.onErrorContainer),
                 role(colors, "scrim", null, base.scrim),
-                role(colors, "inverseSurface", null, base.inverseSurface),
-                role(colors, "inverseOnSurface", null,
-                        base.inverseOnSurface),
-                role(colors, "inversePrimary", null, base.inversePrimary),
+                inverseSurface,
+                inverseOnSurface,
+                role(colors, "inversePrimary", null, accent),
                 role(colors, "shutter", null, base.shutter),
                 dark,
                 role(colors, "frameLine", null, base.frameLine),
                 role(colors, "levelLine", null, base.levelLine),
-                panelPattern);
+                panelPattern,
+                shutterPattern);
+    }
+
+    /** fromRoles with a solid shutter pattern (the custom palette's
+     *  form; the user override in prefs still applies on top). */
+    public static TactileTheme fromRoles(String skin,
+            java.util.Map<String, Integer> colors, boolean dark,
+            boolean panelPattern) {
+        return fromRoles(skin, colors, dark, panelPattern,
+                SHUTTER_PATTERN_SOLID);
     }
 
     /** fromRoles with dark derived from the resolved surface colour and
@@ -474,11 +597,127 @@ public class TactileTheme extends M3Theme {
         return fallback;
     }
 
-    /** True when a colour reads as dark (luminance below half). */
+    /** The two text extremes auto-contrast picks between: Haze's
+     *  onSurface (near-black) and Forest's onSurface (near-white).
+     *  Text is always one of these two, never a mid grey and never
+     *  the surface's inverse -- the extremes give the best contrast
+     *  on any surface. */
+    private static final int TEXT_DARK = 0xFF232227;
+    private static final int TEXT_LIGHT = 0xFFF4F7F4;
+
+    /** WCAG relative luminance of an ARGB colour, 0..1 (sRGB
+     *  channels linearised first). */
+    public static double relativeLuminance(int color) {
+        final double r = linearChannel(((color >> 16) & 0xFF) / 255.0);
+        final double g = linearChannel(((color >> 8) & 0xFF) / 255.0);
+        final double b = linearChannel((color & 0xFF) / 255.0);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double linearChannel(double c) {
+        return c <= 0.04045 ? c / 12.92
+                : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    /** WCAG contrast ratio between two relative luminances. */
+    private static double contrastRatio(double l1, double l2) {
+        final double hi = Math.max(l1, l2);
+        final double lo = Math.min(l1, l2);
+        return (hi + 0.05) / (lo + 0.05);
+    }
+
+    /** True when a colour reads as dark: relative luminance below
+     *  0.5, the midpoint of the luminance scale. 0.5 is the
+     *  theme-level dark/light classification (the `dark` flag,
+     *  status-bar icons, the switch's text). It is NOT the text
+     *  rule: a 0.5 threshold would give only ~2:1 contrast on a
+     *  mid-luminance surface, so text is picked by max contrast
+     *  instead (see takesLightText). Both use relativeLuminance --
+     *  one function, two decisions. */
     public static boolean isDarkColor(int color) {
+        return relativeLuminance(color) < 0.5;
+    }
+
+    /** True when the surface takes light text: the light text
+     *  extreme has the better contrast ratio against it. Dark
+     *  surfaces get light text, light surfaces get dark text, and a
+     *  mid surface gets whichever reads better -- never worse than
+     *  ~4:1 for these two extremes (the two candidates tie at a
+     *  surface luminance of ~0.18, where both give ~4.5:1). */
+    private static boolean takesLightText(int surface) {
+        final double l = relativeLuminance(surface);
+        return contrastRatio(l, relativeLuminance(TEXT_LIGHT))
+                >= contrastRatio(l, relativeLuminance(TEXT_DARK));
+    }
+
+    /** Blend a colour toward white (f > 0) or black (f < 0) by |f|.
+     *  Builds the container ladder from an arbitrary surface. */
+    private static int shade(int color, float f) {
         final int r = (color >> 16) & 0xFF;
         final int g = (color >> 8) & 0xFF;
         final int b = color & 0xFF;
-        return (0.299 * r + 0.587 * g + 0.114 * b) < 128.0;
+        final float a = Math.abs(f);
+        final int t = f >= 0 ? 255 : 0;
+        final int nr = Math.round(r + (t - r) * a);
+        final int ng = Math.round(g + (t - g) * a);
+        final int nb = Math.round(b + (t - b) * a);
+        return 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+    }
+
+    // ------------------------------------------------------------------
+    // Shutter patterns.
+    // ------------------------------------------------------------------
+
+    /** True for a known shutter pattern id. */
+    public static boolean isValidShutterPattern(String id) {
+        if (id == null) return false;
+        for (String p : SHUTTER_PATTERNS) {
+            if (p.equals(id)) return true;
+        }
+        return false;
+    }
+
+    /** Display label for a shutter pattern id ("纯色" for unknown). */
+    public static String shutterPatternLabel(String id) {
+        for (int i = 0; i < SHUTTER_PATTERNS.length; i++) {
+            if (SHUTTER_PATTERNS[i].equals(id)) {
+                return SHUTTER_PATTERN_LABELS[i];
+            }
+        }
+        return SHUTTER_PATTERN_LABELS[0];
+    }
+
+    /** The user's shutter-pattern override, or null when the user
+     *  never picked one (follow the skin's default). */
+    public static String getShutterPatternOverride(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_SHUTTER_PATTERN, null);
+    }
+
+    /** Store a shutter-pattern override; null clears it (follow the
+     *  skin's default again). */
+    public static void setShutterPatternOverride(Context ctx, String id) {
+        final SharedPreferences.Editor e = ctx.getSharedPreferences(
+                PREFS, Context.MODE_PRIVATE).edit();
+        if (id == null) {
+            e.remove(KEY_SHUTTER_PATTERN);
+        } else {
+            e.putString(KEY_SHUTTER_PATTERN, id);
+        }
+        e.apply();
+    }
+
+    /** The shutter pattern in effect: the user's override when one is
+     *  stored (and valid), otherwise the skin's own default. */
+    public static String effectiveShutterPattern(Context ctx,
+            TactileTheme theme) {
+        final String override = getShutterPatternOverride(ctx);
+        if (override != null && isValidShutterPattern(override)) {
+            return override;
+        }
+        if (theme != null && isValidShutterPattern(theme.shutterPattern)) {
+            return theme.shutterPattern;
+        }
+        return SHUTTER_PATTERN_SOLID;
     }
 }

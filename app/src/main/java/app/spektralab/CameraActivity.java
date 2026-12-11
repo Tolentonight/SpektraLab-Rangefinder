@@ -109,18 +109,36 @@ public class CameraActivity extends Activity {
      *  of rows (built-ins first, then installed workshop skins),
      *  rebuilt whenever the sheet opens or the list changes. */
     private LinearLayout skinListContainer;
-    /** The custom-palette rows container in the settings sheet (the
-     *  four adjustable colours), rebuilt with the skin list. */
-    private LinearLayout customPaletteContainer;
-    /** The colour picker sheet (custom palette): HSV board + hex
-     *  input, opened from a custom-palette row. */
+    /** The "我的自定义" drawer rows container in the settings sheet
+     *  (one row per saved custom slot + the "新建自定义" row),
+     *  rebuilt with the skin list. */
+    private LinearLayout slotListContainer;
+    /** Whether the custom-slots drawer is expanded (default true). */
+    private boolean slotExpanded = true;
+    /** The shutter-pattern rows container in the settings sheet. */
+    private LinearLayout shutterPatternContainer;
+    /** The slot editor sheet (new / edit a custom slot): four colour
+     *  rows bound to the working copy below. */
+    private M3SheetView slotEditorSheet;
+    private LinearLayout slotEditorRowsContainer;
+    /** The slot editor's working copy of the four colours
+     *  (TactileTheme.CUSTOM_KEYS order). Saved only when the
+     *  editor's "完成" is tapped. */
+    private int[] slotEditorColors;
+    /** The slot being edited, or null for a new slot. */
+    private String slotEditorId;
+    /** The colour picker sheet: HSV board + hex input. It edits one
+     *  colour at a time -- the slot editor's working copy when
+     *  colorPickerForSlot is true. */
     private M3SheetView colorPickerSheet;
     private HsvColorPickerView colorPickerView;
     /** The picker preview swatch background (setColor to update). */
     private GradientDrawable colorPickerPreviewBg;
     private EditText colorPickerHex;
-    /** Which custom colour the picker is editing (0..3), or -1. */
+    /** Which colour the picker is editing (0..3), or -1. */
     private int colorPickerIndex = -1;
+    /** True while the picker edits the slot editor's working copy. */
+    private boolean colorPickerForSlot = false;
 
     /** Phase 2 linkage: the result extra carrying the finished photo's album
      *  Uri back to MainActivity, which opens it in the editor. Realistic
@@ -2355,6 +2373,9 @@ public class CameraActivity extends Activity {
         if (colorPickerSheet != null && colorPickerSheet.isShowing()) {
             colorPickerSheet.hide();
         }
+        if (slotEditorSheet != null && slotEditorSheet.isShowing()) {
+            slotEditorSheet.hide();
+        }
         if (filmSheet != null && filmSheet.isShowing()) filmSheet.hide();
         syncAllControls();
         refreshRollUi();
@@ -2593,16 +2614,25 @@ public class CameraActivity extends Activity {
         buildSkinList(skinListContainer);
         content.addView(skinListContainer);
 
-        // Custom palette: the four adjustable colours of the 自定义
-        // skin (switch / chassis / viewfinder frame lines / level
-        // line). Each row opens the HSV picker; the rows show the
-        // stored colours and stay live even when another skin is
-        // active, so the user can tune before switching.
-        content.addView(sectionTitle("自定义调色"));
-        customPaletteContainer = new LinearLayout(this);
-        customPaletteContainer.setOrientation(LinearLayout.VERTICAL);
-        buildCustomPaletteRows(customPaletteContainer);
-        content.addView(customPaletteContainer);
+        // "我的自定义" drawer: the saved custom slots, kept apart
+        // from the built-in presets (see buildSlotList). The header
+        // toggles the drawer; the rows live in slotListContainer.
+        content.addView(customDrawerHeader());
+        slotListContainer = new LinearLayout(this);
+        slotListContainer.setOrientation(LinearLayout.VERTICAL);
+        buildSlotList(slotListContainer);
+        slotListContainer.setVisibility(
+                slotExpanded ? View.VISIBLE : View.GONE);
+        content.addView(slotListContainer);
+
+        // Shutter pattern: six presets + "follow skin". Stored as a
+        // user override; changing it re-tints the page at once (the
+        // shutter button is on the page, the sheet stays open).
+        content.addView(sectionTitle("快门图案"));
+        shutterPatternContainer = new LinearLayout(this);
+        shutterPatternContainer.setOrientation(LinearLayout.VERTICAL);
+        buildShutterPatternRows(shutterPatternContainer);
+        content.addView(shutterPatternContainer);
 
         // Creative workshop: import a skin file. The picker hands back
         // a JSON file; it is validated and installed by
@@ -2778,8 +2808,11 @@ public class CameraActivity extends Activity {
         if (skinListContainer != null) {
             buildSkinList(skinListContainer);
         }
-        if (customPaletteContainer != null) {
-            buildCustomPaletteRows(customPaletteContainer);
+        if (slotListContainer != null) {
+            buildSlotList(slotListContainer);
+        }
+        if (shutterPatternContainer != null) {
+            buildShutterPatternRows(shutterPatternContainer);
         }
         final boolean soundOn = CameraSettings.getShutterSound(this);
         if (timbreSegmented != null) {
@@ -2927,17 +2960,283 @@ public class CameraActivity extends Activity {
                 .show();
     }
 
-    /** Rebuilds the four custom-palette rows (one per adjustable
-     *  colour): title, current-colour swatch, hex value. Tapping a row
-     *  opens the colour picker. */
-    private void buildCustomPaletteRows(LinearLayout parent) {
+    // ---- Custom slots ("我的自定义" drawer) ----
+
+    /** The drawer header: title + expand/collapse chevron. Tapping
+     *  it toggles the drawer (default expanded). */
+    private LinearLayout customDrawerHeader() {
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setText("我的自定义");
+        title.setTextSize(13);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        title.setLayoutParams(titleLp);
+        header.addView(title);
+        final TextView chevron = new TextView(this);
+        chevron.setText(slotExpanded ? "▾" : "▸");
+        chevron.setTextSize(14);
+        chevron.setTextColor(theme.onSurfaceVariant);
+        header.addView(chevron);
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(16);
+        lp.bottomMargin = dp(8);
+        header.setLayoutParams(lp);
+        header.setOnClickListener(v -> {
+            slotExpanded = !slotExpanded;
+            chevron.setText(slotExpanded ? "▾" : "▸");
+            if (slotListContainer != null) {
+                slotListContainer.setVisibility(
+                        slotExpanded ? View.VISIBLE : View.GONE);
+            }
+        });
+        return header;
+    }
+
+    /** Rebuilds the drawer rows: one row per saved slot (name + four
+     *  colour dots + selected state), then the "新建自定义" row.
+     *  The current slot's row is highlighted; when a built-in or
+     *  workshop skin is in use, no slot row is highlighted (and no
+     *  main-list row is, either, for a slot). */
+    private void buildSlotList(LinearLayout parent) {
+        parent.removeAllViews();
+        final java.util.List<CustomSlots.Slot> slots =
+                CustomSlots.list(this);
+        final String current = TactileTheme.getSkin(this);
+        // The slot in use: "custom:<id>" names it directly; a bare
+        // stored "custom" (pre-slots) resolves to the first slot.
+        final String currentSlotId;
+        if (current != null && current.startsWith("custom:")) {
+            currentSlotId = current.substring(7);
+        } else if (TactileTheme.SKIN_CUSTOM.equals(current)
+                && !slots.isEmpty()) {
+            currentSlotId = slots.get(0).id;
+        } else {
+            currentSlotId = null;
+        }
+        if (slots.isEmpty()) {
+            final TextView empty = new TextView(this);
+            empty.setText("还没有自定义，点新建做一个");
+            empty.setTextSize(12);
+            empty.setTextColor(theme.onSurfaceVariant);
+            final LinearLayout.LayoutParams emptyLp =
+                    new LinearLayout.LayoutParams(-1, -2);
+            emptyLp.bottomMargin = dp(6);
+            empty.setLayoutParams(emptyLp);
+            parent.addView(empty);
+        }
+        for (CustomSlots.Slot s : slots) {
+            parent.addView(slotRow(s, s.id.equals(currentSlotId)));
+        }
+        parent.addView(newSlotRow());
+    }
+
+    private LinearLayout slotRow(final CustomSlots.Slot slot,
+            boolean selected) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? theme.primaryContainer
+                : theme.surfaceContainer);
+        bg.setCornerRadius(dp(16));
+        row.setBackground(bg);
+        // The four colour dots: tapping them opens the colour editor
+        // (a child click consumes the touch, so the row's own
+        // switch-on-tap does not fire).
+        final LinearLayout dots = skinSwatch(new int[]{
+                slot.panelActive, slot.chassis,
+                slot.frameLine, slot.levelLine});
+        dots.setOnClickListener(v -> showSlotEditor(slot.id));
+        row.addView(dots);
+        final TextView labelView = new TextView(this);
+        labelView.setText(slot.name);
+        labelView.setTextSize(14);
+        if (selected) {
+            labelView.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+        }
+        labelView.setTextColor(selected ? theme.onPrimaryContainer
+                : theme.onSurface);
+        final LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        labelView.setLayoutParams(labelLp);
+        row.addView(labelView);
+        if (selected) {
+            final TextView check = new TextView(this);
+            check.setText("✓");
+            check.setTextSize(16);
+            check.setTextColor(theme.onPrimaryContainer);
+            check.setPadding(dp(4), 0, dp(4), 0);
+            row.addView(check);
+        }
+        final TextView edit = new TextView(this);
+        edit.setText("编辑");
+        edit.setTextSize(12);
+        edit.setTextColor(theme.onSurfaceVariant);
+        edit.setPadding(dp(8), dp(4), dp(8), dp(4));
+        edit.setOnClickListener(v -> showSlotEditor(slot.id));
+        row.addView(edit);
+        final TextView del = new TextView(this);
+        del.setText("删除");
+        del.setTextSize(12);
+        del.setTextColor(theme.error);
+        del.setPadding(dp(8), dp(4), dp(8), dp(4));
+        del.setOnClickListener(v -> deleteSlot(slot.id, slot.name));
+        row.addView(del);
+        row.setOnClickListener(v -> {
+            TactileTheme.setSkin(this, "custom:" + slot.id);
+            buzz(15);
+            applyTheme();
+        });
+        row.setOnLongClickListener(v -> {
+            renameSlotDialog(slot);
+            return true;
+        });
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /** The "新建自定义" row at the bottom of the drawer, with the
+     *  used / max count. */
+    private LinearLayout newSlotRow() {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(16));
+        row.setBackground(bg);
+        final TextView plus = new TextView(this);
+        plus.setText("+");
+        plus.setTextSize(16);
+        plus.setTextColor(theme.onSurfaceVariant);
+        plus.setPadding(0, 0, dp(8), 0);
+        row.addView(plus);
+        final TextView labelView = new TextView(this);
+        labelView.setText("新建自定义");
+        labelView.setTextSize(14);
+        labelView.setTextColor(theme.onSurface);
+        final LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        labelView.setLayoutParams(labelLp);
+        row.addView(labelView);
+        final TextView count = new TextView(this);
+        count.setText(CustomSlots.list(this).size() + " / "
+                + CustomSlots.MAX_SLOTS);
+        count.setTextSize(12);
+        count.setTextColor(theme.onSurfaceVariant);
+        row.addView(count);
+        row.setOnClickListener(v -> {
+            if (CustomSlots.list(this).size() >= CustomSlots.MAX_SLOTS) {
+                Toast.makeText(getApplicationContext(),
+                        "自定义已满 8 个，先删一个再建",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            showSlotEditor(null);
+        });
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /** Opens the slot editor sheet: four colour rows for a new slot
+     *  (starting from the current skin's colours) or an existing
+     *  slot (its stored colours). "完成" saves the slot; "取消"
+     *  discards the working copy. */
+    private void showSlotEditor(final String slotId) {
+        final CustomSlots.Slot slot = slotId == null ? null
+                : CustomSlots.get(this, slotId);
+        if (slotId != null && slot == null) return;
+        slotEditorId = slotId;
+        if (slot != null) {
+            slotEditorColors = slot.colors();
+        } else {
+            slotEditorColors = new int[]{theme.panelActive, theme.surface,
+                    theme.frameLine, theme.levelLine};
+        }
+        if (slotEditorSheet == null) {
+            slotEditorSheet = new M3SheetView(this);
+        }
+        slotEditorSheet.setTheme(theme);
+        final ScrollView scroll = new ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setText(slot == null ? "新建自定义"
+                : "编辑「" + slot.name + "」");
+        title.setTextSize(16);
+        title.setTextColor(theme.onSurface);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        final LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        title.setLayoutParams(titleLp);
+        header.addView(title);
+        final TextView cancel = tonalPill("取消");
+        cancel.setOnClickListener(v -> slotEditorSheet.hide());
+        header.addView(cancel);
+        final TextView done = tonalPill("完成");
+        done.setOnClickListener(v -> saveSlotEditor());
+        header.addView(done);
+        content.addView(header);
+
+        slotEditorRowsContainer = new LinearLayout(this);
+        slotEditorRowsContainer.setOrientation(LinearLayout.VERTICAL);
+        buildSlotEditorRows(slotEditorRowsContainer);
+        final LinearLayout.LayoutParams rowsLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        rowsLp.topMargin = dp(14);
+        slotEditorRowsContainer.setLayoutParams(rowsLp);
+        content.addView(slotEditorRowsContainer);
+
+        final TextView note = new TextView(this);
+        note.setText("点一行改一个颜色，四个颜色改完点“完成”保存。"
+                + "深机身会自动配浅色文字，不用另外调。");
+        note.setTextSize(12);
+        note.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams noteLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        noteLp.topMargin = dp(12);
+        content.addView(note, noteLp);
+
+        scroll.addView(content);
+        AppFonts.applyTo(scroll);
+        slotEditorSheet.setContent(scroll);
+        slotEditorSheet.show((android.view.ViewGroup) rootView);
+    }
+
+    /** Rebuilds the four colour rows in the slot editor (one per
+     *  adjustable colour, bound to the working copy). */
+    private void buildSlotEditorRows(LinearLayout parent) {
         parent.removeAllViews();
         for (int i = 0; i < TactileTheme.CUSTOM_TITLES.length; i++) {
-            parent.addView(customColorRow(i));
+            parent.addView(slotColorRow(i));
         }
     }
 
-    private LinearLayout customColorRow(final int index) {
+    private LinearLayout slotColorRow(final int index) {
         final LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -2957,7 +3256,7 @@ public class CameraActivity extends Activity {
         row.addView(labelView);
         final View swatch = new View(this);
         final GradientDrawable swBg = new GradientDrawable();
-        swBg.setColor(TactileTheme.getCustomColor(this, index));
+        swBg.setColor(slotEditorColors[index]);
         swBg.setCornerRadius(dp(6));
         swatch.setBackground(swBg);
         final LinearLayout.LayoutParams swLp =
@@ -2966,11 +3265,14 @@ public class CameraActivity extends Activity {
         swatch.setLayoutParams(swLp);
         row.addView(swatch);
         final TextView hexView = new TextView(this);
-        hexView.setText(toHex(TactileTheme.getCustomColor(this, index)));
+        hexView.setText(toHex(slotEditorColors[index]));
         hexView.setTextSize(13);
         hexView.setTextColor(theme.onSurfaceVariant);
         row.addView(hexView);
-        row.setOnClickListener(v -> showColorPicker(index));
+        row.setOnClickListener(v -> {
+            colorPickerForSlot = true;
+            showColorPicker(index);
+        });
         final LinearLayout.LayoutParams lp =
                 new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(6);
@@ -2978,12 +3280,175 @@ public class CameraActivity extends Activity {
         return row;
     }
 
-    /** Opens the colour picker sheet for one custom colour: an HSV
+    /** Saves the slot editor's working copy. A new slot gets the
+     *  next auto-name and becomes the current skin; editing a slot
+     *  keeps its name and re-tints the page at once when it is in
+     *  use (the settings sheet stays open). */
+    private void saveSlotEditor() {
+        if (slotEditorColors == null) return;
+        final int[] colors = slotEditorColors.clone();
+        if (slotEditorId == null) {
+            if (CustomSlots.list(this).size() >= CustomSlots.MAX_SLOTS) {
+                Toast.makeText(getApplicationContext(),
+                        "自定义已满 8 个，先删一个再建",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            final String id = CustomSlots.createSlot(this, colors);
+            if (id == null) {
+                Toast.makeText(getApplicationContext(),
+                        "自定义已满 8 个，先删一个再建",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            slotEditorSheet.hide();
+            final CustomSlots.Slot slot = CustomSlots.get(this, id);
+            TactileTheme.setSkin(this, "custom:" + id);
+            buzz(15);
+            applyTheme();
+            Toast.makeText(getApplicationContext(),
+                    "已保存「" + (slot == null ? "自定义" : slot.name)
+                            + "」，正在使用", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String id = slotEditorId;
+        if (!CustomSlots.updateSlot(this, id, null, colors)) {
+            slotEditorSheet.hide();
+            return;
+        }
+        slotEditorSheet.hide();
+        if (slotListContainer != null) {
+            buildSlotList(slotListContainer);
+        }
+        if (("custom:" + id).equals(TactileTheme.getSkin(this))) {
+            retintPage();
+            syncAllControls();
+        }
+    }
+
+    /** Rename a slot (long-press its row). An empty name leaves the
+     *  old name in place. */
+    private void renameSlotDialog(final CustomSlots.Slot slot) {
+        final EditText input = new EditText(this);
+        input.setText(slot.name);
+        input.setSingleLine(true);
+        input.setTextColor(theme.onSurface);
+        input.setHintTextColor(theme.onSurfaceVariant);
+        input.setPadding(dp(16), dp(8), dp(16), dp(8));
+        new AlertDialog.Builder(this)
+                .setTitle("重命名")
+                .setView(input)
+                .setPositiveButton("确定", (d, w) -> {
+                    final String name = input.getText() == null ? ""
+                            : input.getText().toString().trim();
+                    if (name.isEmpty()) return;
+                    if (CustomSlots.updateSlot(this, slot.id, name, null)
+                            && slotListContainer != null) {
+                        buildSlotList(slotListContainer);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** Delete a slot. Deleting the slot in use falls back to Haze
+     *  (like the workshop delete) so no stored skin can point at a
+     *  slot that no longer exists. No confirmation dialog. */
+    private void deleteSlot(final String id, final String name) {
+        final boolean wasCurrent =
+                ("custom:" + id).equals(TactileTheme.getSkin(this));
+        CustomSlots.deleteSlot(this, id);
+        if (wasCurrent) {
+            TactileTheme.setSkin(this, TactileTheme.SKIN_HAZE);
+            applyTheme();
+        } else if (slotListContainer != null) {
+            buildSlotList(slotListContainer);
+        }
+        Toast.makeText(getApplicationContext(),
+                "已删除「" + name + "」", Toast.LENGTH_SHORT).show();
+    }
+
+    // ---- Shutter patterns ----
+
+    /** Rebuilds the shutter-pattern rows: the six patterns, then
+     *  "跟随皮肤" (selected when no override is stored; it names
+     *  the current skin's default pattern). */
+    private void buildShutterPatternRows(LinearLayout parent) {
+        parent.removeAllViews();
+        final String override =
+                TactileTheme.getShutterPatternOverride(this);
+        for (int i = 0; i < TactileTheme.SHUTTER_PATTERNS.length; i++) {
+            final String id = TactileTheme.SHUTTER_PATTERNS[i];
+            parent.addView(shutterPatternRow(id,
+                    TactileTheme.SHUTTER_PATTERN_LABELS[i],
+                    id.equals(override)));
+        }
+        parent.addView(shutterPatternRow(null,
+                "跟随皮肤（"
+                        + TactileTheme.shutterPatternLabel(
+                                theme.shutterPattern) + "）",
+                override == null));
+    }
+
+    private LinearLayout shutterPatternRow(final String id,
+            String label, boolean selected) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? theme.primaryContainer
+                : theme.surfaceContainer);
+        bg.setCornerRadius(dp(16));
+        row.setBackground(bg);
+        final TextView labelView = new TextView(this);
+        labelView.setText(label);
+        labelView.setTextSize(14);
+        if (selected) {
+            labelView.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+        }
+        labelView.setTextColor(selected ? theme.onPrimaryContainer
+                : theme.onSurface);
+        final LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        labelView.setLayoutParams(labelLp);
+        row.addView(labelView);
+        if (selected) {
+            final TextView check = new TextView(this);
+            check.setText("✓");
+            check.setTextSize(16);
+            check.setTextColor(theme.onPrimaryContainer);
+            check.setPadding(dp(4), 0, dp(4), 0);
+            row.addView(check);
+        }
+        row.setOnClickListener(v -> {
+            TactileTheme.setShutterPatternOverride(this, id);
+            buzz(15);
+            retintPage();
+            if (shutterPatternContainer != null) {
+                buildShutterPatternRows(shutterPatternContainer);
+            }
+        });
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /** Opens the colour picker sheet for one colour: an HSV
      *  board (hue bar + saturation/value square) and a hex input. The
-     *  picker live-updates the preview; "完成" saves the colour. */
+     *  picker live-updates the preview; "完成" saves the colour --
+     *  into the slot editor's working copy when it was opened from
+     *  there (colorPickerForSlot), otherwise into the legacy single
+     *  custom colour. */
     private void showColorPicker(final int index) {
         colorPickerIndex = index;
-        final int current = TactileTheme.getCustomColor(this, index);
+        final int current = colorPickerForSlot && slotEditorColors != null
+                ? slotEditorColors[index]
+                : TactileTheme.getCustomColor(this, index);
         if (colorPickerSheet == null) {
             colorPickerSheet = new M3SheetView(this);
         }
@@ -3009,11 +3474,21 @@ public class CameraActivity extends Activity {
         final TextView done = tonalPill("完成");
         done.setOnClickListener(v -> {
             final int color = colorPickerView.getColor();
-            TactileTheme.setCustomColor(this, colorPickerIndex, color);
             colorPickerSheet.hide();
-            if (customPaletteContainer != null) {
-                buildCustomPaletteRows(customPaletteContainer);
+            if (colorPickerForSlot) {
+                // Slot editor: write into the working copy and
+                // rebuild the editor rows. Nothing is saved yet --
+                // the editor's own "完成" saves the slot (and
+                // re-tints when the edited slot is in use).
+                if (slotEditorColors != null) {
+                    slotEditorColors[colorPickerIndex] = color;
+                }
+                if (slotEditorRowsContainer != null) {
+                    buildSlotEditorRows(slotEditorRowsContainer);
+                }
+                return;
             }
+            TactileTheme.setCustomColor(this, colorPickerIndex, color);
             // If the custom skin is in use, the new colour shows on
             // the camera page at once (retint only -- the settings
             // sheet stays open for the next colour).
@@ -3203,6 +3678,13 @@ public class CameraActivity extends Activity {
         TactileTheme.setSkin(this, name);
         buzz(15);
         applyTheme();
+        // Refresh the skin list at once, so the newly installed skin
+        // is visible in the (rebuilt) list without reopening the
+        // settings sheet -- the same rebuild the delete flow does
+        // after removing a skin.
+        if (skinListContainer != null) {
+            buildSkinList(skinListContainer);
+        }
         Toast.makeText(getApplicationContext(),
                 "已安装「" + label + "」，正在使用", Toast.LENGTH_SHORT).show();
     }

@@ -129,7 +129,11 @@ public class WorkshopSkinStore {
                 dark = TactileTheme.isDarkColor(s);
             }
             final boolean pattern = json.optBoolean("pattern", false);
-            return TactileTheme.fromRoles(name, colors, dark, pattern);
+            final String shutterPattern =
+                    json.optString("shutterPattern",
+                            TactileTheme.SHUTTER_PATTERN_SOLID);
+            return TactileTheme.fromRoles(name, colors, dark, pattern,
+                    shutterPattern);
         } catch (Throwable t) {
             Log.w(TAG, "load workshop skin " + name + " failed: "
                     + t.getMessage());
@@ -213,6 +217,14 @@ public class WorkshopSkinStore {
         if (json.has("pattern")
                 && !(json.opt("pattern") instanceof Boolean)) {
             return "\"pattern\" 应为 true 或 false";
+        }
+        if (json.has("shutterPattern")) {
+            final Object sp = json.opt("shutterPattern");
+            if (!(sp instanceof String)
+                    || !TactileTheme.isValidShutterPattern((String) sp)) {
+                return "shutterPattern 应为 "
+                        + "solid/dots/rings/starburst/checker/stripes 之一";
+            }
         }
         return null;
     }

@@ -4,6 +4,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -35,6 +36,11 @@ public class TactileShutterView extends View {
     private TactileTheme theme;
     private OnShutterListener listener;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /** The pattern drawn on the core disc (one of
+     *  TactileTheme.SHUTTER_PATTERNS). setTheme() resolves it from
+     *  the skin default + the user's override, so the view is
+     *  always in sync after a re-theme. */
+    private String pattern = TactileTheme.SHUTTER_PATTERN_SOLID;
 
     private boolean pressed;
     private float discScale = 1f;
@@ -50,6 +56,7 @@ public class TactileShutterView extends View {
     public void setTheme(TactileTheme t) {
         if (t == null) return;
         theme = t;
+        pattern = TactileTheme.effectiveShutterPattern(getContext(), t);
         invalidate();
     }
 
@@ -104,8 +111,24 @@ public class TactileShutterView extends View {
         // Core disc, scaled while pressed.
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(t.shutterCore);
-        canvas.drawCircle(cx, cy,
-                (outerR - dp(RING_DP)) * discScale, paint);
+        final float discR = (outerR - dp(RING_DP)) * discScale;
+        canvas.drawCircle(cx, cy, discR, paint);
+        // Pattern on the core disc, clipped to the disc so nothing
+        // escapes the circle (the disc is round; the pattern is
+        // drawn inside its radius, which also tracks the press
+        // scale). The pattern colour is the inverse of the core --
+        // light on a dark core, dark on a light core -- at a faint
+        // alpha, so the key still reads as a button.
+        if (!TactileTheme.SHUTTER_PATTERN_SOLID.equals(pattern)) {
+            final int patternColor = TactileTheme.isDarkColor(t.shutterCore)
+                    ? 0x4DFFFFFF : 0x40000000;
+            canvas.save();
+            final Path clip = new Path();
+            clip.addCircle(cx, cy, discR, Path.Direction.CW);
+            canvas.clipPath(clip);
+            drawShutterPattern(canvas, cx, cy, discR, patternColor);
+            canvas.restore();
+        }
         // Inner micro-ring: 1dp white at 16% alpha, inset 6dp.
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(Math.max(1f, dp(1)));
@@ -113,6 +136,107 @@ public class TactileShutterView extends View {
         canvas.drawCircle(cx, cy,
                 (outerR - dp(MICRO_INSET_DP)) * discScale, paint);
         canvas.restore();
+    }
+
+    /** Draw the shutter pattern inside the core disc (the caller
+     *  clips to the disc). All geometry is relative to the disc
+     *  radius r, so the pattern tracks the press scale. */
+    private void drawShutterPattern(Canvas canvas, float cx, float cy,
+            float r, int color) {
+        paint.setColor(color);
+        switch (pattern) {
+            case TactileTheme.SHUTTER_PATTERN_DOTS: {
+                // Halftone dots (Pop panel's staggered layout), 8dp
+                // apart, 1.2dp radius, faint.
+                paint.setStyle(Paint.Style.FILL);
+                final float step = dp(8f);
+                final float dotR = dp(1.2f);
+                int row = 0;
+                for (float y = cy - r + step / 2f; y <= cy + r;
+                        y += step, row++) {
+                    final float xOff = (row % 2 == 0) ? 0f : step / 2f;
+                    for (float x = cx - r + step / 2f + xOff;
+                            x <= cx + r; x += step) {
+                        canvas.drawCircle(x, y, dotR, paint);
+                    }
+                }
+                break;
+            }
+            case TactileTheme.SHUTTER_PATTERN_RINGS: {
+                // Three thin concentric rings.
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(1f)));
+                canvas.drawCircle(cx, cy, r * 0.30f, paint);
+                canvas.drawCircle(cx, cy, r * 0.60f, paint);
+                canvas.drawCircle(cx, cy, r * 0.88f, paint);
+                break;
+            }
+            case TactileTheme.SHUTTER_PATTERN_STAR: {
+                // One centre star + three small stars (Pop's
+                // starburst flourish, shrunk onto the key).
+                paint.setStyle(Paint.Style.FILL);
+                canvas.drawPath(starPath(cx, cy, r * 0.30f), paint);
+                canvas.drawPath(starPath(
+                        cx + r * 0.55f, cy - r * 0.45f, r * 0.11f), paint);
+                canvas.drawPath(starPath(
+                        cx - r * 0.58f, cy + r * 0.30f, r * 0.10f), paint);
+                canvas.drawPath(starPath(
+                        cx + r * 0.30f, cy + r * 0.58f, r * 0.09f), paint);
+                break;
+            }
+            case TactileTheme.SHUTTER_PATTERN_CHECKER: {
+                // Fine checkerboard, centre only (never to the edge):
+                // a square of half-side 0.55r, 4dp cells.
+                paint.setStyle(Paint.Style.FILL);
+                final float cell = dp(4f);
+                final float half = r * 0.55f;
+                int iy = 0;
+                for (float y = cy - half; y < cy + half; y += cell, iy++) {
+                    int ix = 0;
+                    for (float x = cx - half; x < cx + half;
+                            x += cell, ix++) {
+                        if ((ix + iy) % 2 == 0) {
+                            canvas.drawRect(x, y,
+                                    Math.min(x + cell, cx + half),
+                                    Math.min(y + cell, cy + half), paint);
+                        }
+                    }
+                }
+                break;
+            }
+            case TactileTheme.SHUTTER_PATTERN_STRIPES: {
+                // 45-degree thin stripes, 2dp wide, 6dp apart,
+                // clipped to the disc by the caller.
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, dp(2f)));
+                final float step = dp(6f);
+                for (float d = -2f * r; d <= 2f * r; d += step) {
+                    canvas.drawLine(cx - r + d, cy - r,
+                            cx + r + d, cy + r, paint);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /** A 4-point star (sparkle) path centred at (cx, cy) with outer
+     *  radius r -- the same flourish M3SegmentedView draws on the
+     *  Pop selected segment. */
+    private static Path starPath(float cx, float cy, float r) {
+        final float inner = r * 0.32f;
+        final Path p = new Path();
+        for (int i = 0; i < 8; i++) {
+            final double a = Math.PI / 4 * i - Math.PI / 2;
+            final float rr = (i % 2 == 0) ? r : inner;
+            final float x = cx + (float) (Math.cos(a) * rr);
+            final float y = cy + (float) (Math.sin(a) * rr);
+            if (i == 0) p.moveTo(x, y);
+            else p.lineTo(x, y);
+        }
+        p.close();
+        return p;
     }
 
     @Override

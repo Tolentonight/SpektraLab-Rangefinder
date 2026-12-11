@@ -21,6 +21,7 @@
 | `colors` | 是 | 颜色表，见第 3 节；至少要有一个颜色 |
 | `dark` | 否 | 布尔值。`true` 表示深色底（状态栏图标变白），`false` 表示浅色底。不写时按机身颜色的亮度自动判断 |
 | `pattern` | 否 | 布尔值。`true` 会在相机面板上加半调圆点图案（和 Pop 皮肤一样的效果）。不写时为 `false` |
+| `shutterPattern` | 否 | 字符串。快门按钮上的图案：`solid`（纯色）、`dots`（半调圆点）、`rings`（同心圆）、`starburst`（星芒）、`checker`（棋盘格）、`stripes`（斜条纹）。不写时为 `solid` |
 
 ## 3. 颜色表（`colors`）
 
@@ -59,7 +60,7 @@
 | `shutterCore`、`shutterRing` | 快门芯与快门环 |
 | `shadowLight`、`shadowDark` | 阴影亮部/暗部 |
 
-注意：文字色（`onSurface` 等）默认是 Haze 的深色字。如果机身（`chassis`）选了很深的颜色，请同时把 `onSurface`、`onSurfaceVariant` 改成浅色，不然文字看不清。
+注意：文字色（`onSurface` 等）会按机身（`chassis`）的亮度自动反色——深底配浅字，浅底配深字，面板颜色也会跟着机身走，所以机身选深色不用另外调文字。只有明确写了 `onSurface` 等键时，才用你写的颜色。
 
 不认识的键会被忽略（为了以后加新键不破坏旧文件），不会报错。
 
@@ -84,7 +85,8 @@
 - `label` 缺失或为空；
 - `colors` 缺失、不是对象、或一个颜色都没有；
 - 某个颜色值不是字符串，或不是 `#RRGGBB` / `#AARRGGBB` 格式；
-- `dark` / `pattern` 写了但不是布尔值。
+- `dark` / `pattern` 写了但不是布尔值；
+- `shutterPattern` 写了但不是 `solid` / `dots` / `rings` / `starburst` / `checker` / `stripes` 之一。
 
 读不到已安装文件时（比如文件被别的清理工具删了），皮肤列表会自动跳过它，正在用的则回退到 Haze，不会崩溃。
 
