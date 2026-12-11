@@ -226,6 +226,32 @@ public final class CameraSettings {
         prefs(context).edit().putInt(KEY_ISO, iso).apply();
     }
 
+    /** Max ISO for the capped auto-exposure strategy (see
+     *  CameraActivity.cappedAutoExposure): the auto ISO never goes
+     *  above this, whatever the HAL would do to hold the shutter.
+     *  1600 / 3200 / 6400, default 6400. */
+    private static final String KEY_MAX_ISO = "max_iso";
+    public static final int[] MAX_ISO_OPTIONS = {1600, 3200, 6400};
+    public static final int MAX_ISO_DEFAULT = 6400;
+
+    /** The stored max ISO, or the default when nothing (or an
+     *  unrecognised value) was stored. */
+    public static int getMaxIso(Context context) {
+        final int v = prefs(context).getInt(KEY_MAX_ISO, MAX_ISO_DEFAULT);
+        for (int o : MAX_ISO_OPTIONS) if (o == v) return v;
+        return MAX_ISO_DEFAULT;
+    }
+
+    public static void setMaxIso(Context context, int iso) {
+        prefs(context).edit().putInt(KEY_MAX_ISO, iso).apply();
+    }
+
+    /** Whether a value is one of the offered max-ISO options. */
+    public static boolean isValidMaxIso(int iso) {
+        for (int o : MAX_ISO_OPTIONS) if (o == iso) return true;
+        return false;
+    }
+
     /** Zoom ratio to the main lens (1.0 = 1x). */
     public static float getZoomRatio(Context context) {
         return prefs(context).getFloat(KEY_ZOOM_RATIO, 1f);

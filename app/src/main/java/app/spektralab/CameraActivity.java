@@ -235,6 +235,7 @@ public class CameraActivity extends Activity {
     private LinearLayout wbChipRow;
     private LinearLayout shutterChipRow;
     private LinearLayout isoChipRow;
+    private LinearLayout maxIsoChipRow;
     private boolean settingsBuilt = false;
     private String chipCapsSignature = "";
 
@@ -267,11 +268,29 @@ public class CameraActivity extends Activity {
     private Range<Integer> isoRange;
     private float maxZoom = 1f;
     private long minFrameDurationNs = 33_333_333L;
-    /** Last metered ISO / exposure from the preview, for the dark-scene
-     *  still override (see darkSceneOverride). Written on the camera
-     *  handler thread, read when building the still request: volatile. */
+    /** Last metered ISO / exposure from the preview, for the capped
+     *  auto exposure (see cappedAutoExposure). Only AE-on frames
+     *  update it: a manual (capped) preview frame just echoes the
+     *  values the app set, which say nothing about the scene. Written
+     *  on the camera handler thread, read when building capture
+     *  requests: volatile. */
     private volatile int lastMeteredIso = -1;
     private volatile long lastMeteredExposureNs = -1L;
+    /** Whether the repeating preview is currently running the capped
+     *  auto exposure (AE off, manual capped values) rather than HAL
+     *  AE or the user's own manual exposure. Set when the preview
+     *  request is built (see buildPreviewRequest), read on the camera
+     *  handler thread by the preview callback to decide whether the
+     *  scene needs re-metering. Volatile. */
+    private volatile boolean cappedPreviewActive = false;
+    /** A re-meter burst is in flight (see remeterExposure). Guard so
+     *  the preview callback cannot stack bursts. Volatile: written
+     *  and read on the camera handler thread. */
+    private volatile boolean remeterInFlight = false;
+    /** When the last re-meter ran (ms since epoch). 0 forces one at
+     *  the next preview frame (see invalidateMetering). Volatile:
+     *  written on the UI thread, read on the camera handler thread. */
+    private volatile long lastRemeterAtMs = 0L;
     /** CONTROL_ZOOM_RATIO range (API 30+), null when the device does
      *  not offer it. With it, ratios below 1x actually zoom out: the
      *  HAL switches to the ultra-wide physical lens. Without it only
@@ -322,21 +341,29 @@ public class CameraActivity extends Activity {
     private long tapDownMs;
     /** Four focal segments, Snapseed style, on the one logical rear
      *  camera. mainId is the CDD primary rear camera (lowest numeric
-     *  rear id). zoomRatios are [widest, 1, 2, 3], where widest is the
-     *  widest equivalent focal the device reports divided by the
-     *  reference focal (Xiaomi 15: 14.3 / 23.1 = 0.619); a device with
-     *  no ultrawide has [1, 2, 3]. zoomLabels are the 35 mm equivalent
-     *  focals in millimetres ("14mm", "23mm", "46mm", "69mm" on a
-     *  Xiaomi 15), computed at runtime from ratio x refFocal -- never
-     *  hardcoded, so another device's refFocal moves every label with
-     *  it. No camera switching any more: the zoom is
-     *  CONTROL_ZOOM_RATIO when the device offers it, otherwise a
-     *  SCALER_CROP_REGION on the logical camera, and the HAL itself
-     *  decides which physical lens takes the shot. The ratios come
-     *  from every rear physical lens, not just the logical camera's
-     *  focal list -- several OEMs report a single focal for the
-     *  logical camera, which left build #37 with a lone "1×".
-     *  zoomFactor is the ratio actually applied. */
+     *  rear id). The segments are target equivalent focals, not fixed
+     *  multiples: [widest, main, 2x main, 3x main], where main is the
+     *  logical camera's own equivalent focal (Xiaomi 15: 23.1 mm,
+     *  vivo X200 Ultra: 34.9 mm) and widest is the widest equivalent
+     *  focal the device reports (Xiaomi 15: 14.3 mm, vivo: 14.0 mm).
+     *  zoomRatios are target / ref, where ref is the reference focal
+     *  -- the equivalent focal closest to 24 mm, which is the HAL's
+     *  zoom-ratio base. On most devices ref IS the main lens, so the
+     *  ratios come out [widest, 1, 2, 3] as before; on vivo the
+     *  logical camera takes ratio 1.0 as its 14 mm ultra-wide, so ref
+     *  is 14.0 and the ratios are [1.0, 2.49, 4.99, 7.48] instead.
+     *  zoomLabels are the target focals in millimetres ("14mm",
+     *  "23mm", "46mm", "69mm" on a Xiaomi 15; "14mm", "35mm",
+     *  "70mm", "105mm" on a vivo X200 Ultra), computed at runtime
+     *  from ratio x ref -- never hardcoded. A device with no
+     *  ultrawide has [main, 2x main, 3x main]. No camera switching
+     *  any more: the zoom is CONTROL_ZOOM_RATIO when the device
+     *  offers it, otherwise a SCALER_CROP_REGION on the logical
+     *  camera, and the HAL itself decides which physical lens takes
+     *  the shot. The ratios come from every rear physical lens, not
+     *  just the logical camera's focal list -- several OEMs report a
+     *  single focal for the logical camera, which left build #37
+     *  with a lone "1×". zoomFactor is the ratio actually applied. */
     private String mainId;
     private float[] zoomRatios = {1f};
     private String[] zoomLabels = {"1×"};
@@ -2062,6 +2089,7 @@ public class CameraActivity extends Activity {
         if (v > hi) v = hi;
         CameraSettings.setEv(this, v);
         if (evReadout != null) evReadout.setText(formatEvValue(v));
+        invalidateMetering();
         refreshPreview();
     }
 
@@ -2076,6 +2104,7 @@ public class CameraActivity extends Activity {
         // still fires it as a torch (see applyCaptureSettings); the old
         // refusal ("手动曝光下闪光灯不可用") is gone.
         CameraSettings.setFlash(this, flash);
+        invalidateMetering();
         refreshPreview();
         syncAllControls();
     }
@@ -2097,6 +2126,7 @@ public class CameraActivity extends Activity {
             return;
         }
         CameraSettings.setMetering(this, metering);
+        invalidateMetering();
         refreshPreview();
         syncSettingsSheet();
     }
@@ -2176,6 +2206,19 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
+    /** The max ISO the capped auto exposure may use (see
+     *  cappedAutoExposure). A lower cap trades a darker frame for
+     *  less noise in the dark; the shutter floor stays 1/4 s either
+     *  way. The metering is invalidated so the capped preview
+     *  re-exposes from the new cap within one frame. */
+    private void setMaxIso(int maxIso) {
+        if (!CameraSettings.isValidMaxIso(maxIso)) return;
+        CameraSettings.setMaxIso(this, maxIso);
+        invalidateMetering();
+        refreshPreview();
+        syncSettingsSheet();
+    }
+
     /** Switch the zoom ratio (Google Camera style). Four-segment
      *  design: a segment switch only changes the ratio -- the session
      *  is never rebuilt and no physical lens is ever specified; the
@@ -2216,6 +2259,7 @@ public class CameraActivity extends Activity {
         }
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
+        invalidateMetering();
         // Phase 6 lens diagnosis: the next preview result logs which
         // physical lens the HAL actually switched to for this segment.
         lensDiagPendingZoom = true;
@@ -2686,6 +2730,11 @@ public class CameraActivity extends Activity {
         wbChipRow = chipSection(content, "白平衡");
         shutterChipRow = chipSection(content, "快门");
         isoChipRow = chipSection(content, "ISO");
+        // Capped auto exposure: the highest ISO the auto strategy
+        // may use in the dark (see cappedAutoExposure). Below the
+        // cap the strategy slows the shutter to 1/4 s instead of
+        // raising the ISO; past the cap it accepts a dark frame.
+        maxIsoChipRow = chipSection(content, "最高 ISO");
 
         // Close camera.
         final TextView closeCamera = tonalPill("关闭相机");
@@ -2829,6 +2878,10 @@ public class CameraActivity extends Activity {
         syncChipRow(wbChipRow, CameraSettings.getWb(this));
         syncChipRow(shutterChipRow, CameraSettings.getShutterNs(this));
         syncChipRow(isoChipRow, CameraSettings.getIso(this));
+        // The effective cap, not the stored one: on a sensor that
+        // tops out below the stored value the row shows the cap that
+        // actually applies (see effectiveMaxIso).
+        syncChipRow(maxIsoChipRow, effectiveMaxIso());
     }
 
     /** Phase 5 (defects): the intensity label above the slider. */
@@ -3760,6 +3813,19 @@ public class CameraActivity extends Activity {
                 }
             }
         }
+        if (maxIsoChipRow != null) {
+            maxIsoChipRow.removeAllViews();
+            if (manualSensor) {
+                // Only caps the sensor can actually do: a 6400 chip
+                // on a sensor that tops out at 3200 would be a lie,
+                // and effectiveMaxIso would clamp it anyway.
+                for (int maxIso : CameraSettings.MAX_ISO_OPTIONS) {
+                    if (!inRangeInt(isoRange, maxIso)) continue;
+                    addChip(maxIsoChipRow, String.valueOf(maxIso), maxIso,
+                            v -> setMaxIso((Integer) v));
+                }
+            }
+        }
         chipCapsSignature = chipCapsSignature();
     }
 
@@ -4065,31 +4131,61 @@ public class CameraActivity extends Activity {
                     // Phase 6 lens diagnosis: the reference the target
                     // lookup measures ratios against.
                     lensDiagRefFocal = ref;
-                    // Four segments, Snapseed style: the widest focal
-                    // the device reports (ultrawide / ref -- Xiaomi 15:
-                    // 14.3 / 23.1 = 0.619), then fixed 1x / 2x / 3x
-                    // stops. The ratios are only ever sent to the HAL
-                    // as CONTROL_ZOOM_RATIO (API 30+) or a crop region
-                    // (below 30) -- no segment is routed to a physical
-                    // lens and no session is ever rebuilt for a switch,
-                    // so the HAL itself decides which physical lens
-                    // takes the shot. A 3x stop is the telephoto on a
-                    // device whose HAL switches there; on one whose HAL
-                    // does not, it is a main-camera digital zoom --
-                    // graceful, never forced. The 2.6x native-telephoto
-                    // segment is gone: the HAL would not engage the
-                    // telephoto at 2.57 by ratio, and forcing it by
-                    // routing errored the device (builds #111/#112).
-                    final java.util.ArrayList<Float> segments =
+                    // Four segments, Snapseed style, as target
+                    // equivalent focals: the widest lens, the main lens,
+                    // and 2x / 3x the main lens. The main lens is the
+                    // logical camera's own equivalent focal -- NOT the
+                    // reference focal. The old table assumed the two
+                    // were the same, which holds on most devices (the
+                    // reference is usually the main lens) but not on
+                    // vivo: the X200 Ultra's logical camera takes
+                    // ratio 1.0 as its 14 mm ultra-wide, so ref is
+                    // 14.0 while the main lens is 34.9 mm, and the old
+                    // fixed [widest, 1, 2, 3] multiples came out as
+                    // [14, 28, 42] mm -- no 35 mm stop at all, and no
+                    // stop the HAL would switch to the main lens for
+                    // (see lens-diag_0_f39b). The ratios are target /
+                    // ref, so on a Xiaomi 15 the table is unchanged
+                    // ([14, 23, 46, 69] mm at 0.619 / 1.0 / 2.0 /
+                    // 3.0) and on vivo it is [14, 35, 70, 105] mm at
+                    // 1.0 / 2.49 / 4.99 / 7.48. The ratios are only
+                    // ever sent to the HAL as CONTROL_ZOOM_RATIO
+                    // (API 30+) or a crop region (below 30) -- no
+                    // segment is routed to a physical lens and no
+                    // session is ever rebuilt for a switch, so the HAL
+                    // itself decides which physical lens takes the
+                    // shot. A 3x stop is the telephoto on a device
+                    // whose HAL switches there; on one whose HAL does
+                    // not, it is a main-camera digital zoom --
+                    // graceful, never forced. The 85 mm telephoto is
+                    // not in vivo's physicalIds at all, so whether
+                    // the 105 mm stop reaches a telephoto is entirely
+                    // the HAL's call at ratio ~7.5 -- the code never
+                    // assumes a telephoto id. The 2.6x native-
+                    // telephoto segment is gone: the HAL would not
+                    // engage the telephoto at 2.57 by ratio, and
+                    // forcing it by routing errored the device
+                    // (builds #111/#112).
+                    final Float mainFocal =
+                            firstEquivFocal(manager, mainId);
+                    // Unreadable logical focal: fall back to the
+                    // reference, which reproduces the old table
+                    // exactly ([widest, 1, 2, 3] against ref).
+                    final float mainEquiv = mainFocal != null
+                            ? mainFocal.floatValue() : ref;
+                    final java.util.ArrayList<Float> targets =
                             new java.util.ArrayList<>();
                     float widest = Float.MAX_VALUE;
                     for (float e : equivs) {
                         if (e < widest) widest = e;
                     }
-                    if (widest / ref < 0.95f) segments.add(widest / ref);
-                    segments.add(1f);
-                    segments.add(2f);
-                    segments.add(3f);
+                    if (widest / mainEquiv < 0.95f) targets.add(widest);
+                    targets.add(mainEquiv);
+                    targets.add(2f * mainEquiv);
+                    targets.add(3f * mainEquiv);
+                    final java.util.ArrayList<Float> segments =
+                            new java.util.ArrayList<>();
+                    for (float t : targets) segments.add(t / ref);
                     final int n = segments.size();
                     zoomRatios = new float[n];
                     zoomLabels = new String[n];
@@ -4118,7 +4214,12 @@ public class CameraActivity extends Activity {
                             // owns the ratio but is fixed-focus still
                             // reports 0 and still disables MF -- the
                             // fallback only fires when no lens matches.
-                            mf = minFocusForRatio(manager, ids, 1f, ref);
+                            // The main lens's ratio is mainEquiv / ref,
+                            // not 1.0: on vivo 1.0 is the ultra-wide, and
+                            // falling back to its focus limit would
+                            // cap manual focus at the wrong lens.
+                            mf = minFocusForRatio(manager, ids,
+                                    mainEquiv / ref, ref);
                         }
                         zoomMinFocus[i] = mf;
                     }
@@ -4891,6 +4992,14 @@ public class CameraActivity extends Activity {
      *  Used by the preview repeating request and by the still capture, so
      *  what the user sees is what the still gets. */
     private void applyCaptureSettings(CaptureRequest.Builder b, boolean forStill) {
+        applyCaptureSettings(b, forStill, false);
+    }
+
+    /** As above, with forMetering forcing the plain AE-on path (see
+     *  remeterExposure): a metering burst must let the HAL meter
+     *  freely, never the manual or the capped values. */
+    private void applyCaptureSettings(CaptureRequest.Builder b, boolean forStill,
+                                      boolean forMetering) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL
                 && currentMinFocus() > 0f) {
@@ -4943,13 +5052,17 @@ public class CameraActivity extends Activity {
         }
         final long shutterNs = CameraSettings.getShutterNs(this);
         final int iso = CameraSettings.getIso(this);
-        final boolean manual = manualSensor
+        final boolean manual = !forMetering && manualSensor
                 && (shutterNs != CameraSettings.SHUTTER_AUTO
                 || iso != CameraSettings.ISO_AUTO);
-        // Low-light: the still-only dark-scene override (auto exposure,
-        // flash off, HAL metering past ISO 800). The preview never takes
-        // it -- the viewfinder keeps running in auto.
-        final long[] darkOverride = !manual && forStill ? darkSceneOverride() : null;
+        // Capped auto exposure (see cappedAutoExposure): in the dark
+        // the preview and the still both take it, so the viewfinder
+        // shows the exposure the still will get -- same ISO, same
+        // shutter -- instead of the HAL's high-ISO preview next to a
+        // low-ISO still. A metering burst (forMetering) never takes
+        // it: the HAL has to meter freely there.
+        final long[] capped = !manual && !forMetering
+                ? cappedAutoExposure() : null;
         if (manual) {
             // Manual exposure: AE off, both halves sent explicitly. The
             // flash used to be an AE feature and stayed off here; now a
@@ -4974,17 +5087,19 @@ public class CameraActivity extends Activity {
                             CameraMetadata.FLASH_MODE_TORCH);
                 }
             }
-        } else if (darkOverride != null) {
-            // Dark scene, still only: the HAL would push ISO past 800, so
-            // take this still with the lowest ISO that keeps the shutter
-            // at or under 1/4 s, preserving the metered exposure value
-            // exactly (iso x time is constant). AE is off for this one
-            // request; the preview keeps metering in auto.
+        } else if (capped != null) {
+            // Dark scene, auto exposure: the HAL would push ISO past
+            // 800 to hold the shutter, so take this request with the
+            // capped ISO and the slowed shutter instead (see
+            // cappedAutoExposure). AE is off for this request; the
+            // preview keeps its metering fresh with a re-meter burst
+            // (see remeterExposure), the still just takes the same
+            // values the preview is showing.
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, darkOverride[1]);
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, (int) darkOverride[0]);
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, capped[1]);
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, (int) capped[0]);
             b.set(CaptureRequest.SENSOR_FRAME_DURATION,
-                    Math.max(darkOverride[1], minFrameDurationNs));
+                    Math.max(capped[1], minFrameDurationNs));
         } else {
             // Auto exposure: the AE mode carries the flash choice. A stored
             // flash choice on a flash-less device is ignored, not sent.
@@ -5024,22 +5139,57 @@ public class CameraActivity extends Activity {
     /** Only intervene when the HAL metered past this ISO. Below it the
      *  HAL's own choice is already clean enough to leave alone. */
     private static final int DARK_ISO_TRIGGER = 800;
-    /** Handheld ceiling for the low-ISO still: longer than this, shake
+    /** Handheld ceiling for the capped exposure: longer than this, shake
      *  costs more than the noise it saves. */
     private static final long DARK_MAX_SHUTTER_NS = 250_000_000L;
+    /** Re-meter interval while the preview runs the capped exposure:
+     *  the HAL only meters while AE is on, so a short AE-on burst is
+     *  issued every few seconds to refresh the metered values (see
+     *  remeterExposure). 4 s keeps the viewfinder's capped exposure
+     *  fresh across a pan without flashing constantly. */
+    private static final long REMETER_INTERVAL_MS = 4000L;
+    /** Frames in one re-meter burst: enough for the HAL's AE to settle
+     *  after being off (the last frame's metering is read). */
+    private static final int REMETER_BURST_FRAMES = 3;
 
-    /** The low-ISO override for a dark still, as {iso, shutterNs}, or
-     *  null when it does not apply. Auto exposure with the flash off
+    /** The max ISO the capped strategy may use: the user's setting,
+     *  never above what this sensor can do. A stored value above the
+     *  sensor's range (the default 6400 on a sensor that tops out
+     *  lower) is clamped here, so SENSOR_SENSITIVITY is never sent a
+     *  value the sensor rejects. */
+    private int effectiveMaxIso() {
+        final int user = CameraSettings.getMaxIso(this);
+        return isoRange != null ? Math.min(user, isoRange.getUpper()) : user;
+    }
+
+    /** The capped auto exposure for a dark scene, as {iso, shutterNs},
+     *  or null when it does not apply. Auto exposure with the flash off
      *  only: with a flash the AE flash metering owns the exposure, and
-     *  in manual mode the user's own ISO/shutter win. The preview's
-     *  metered ISO and exposure time come from the last preview frame;
-     *  before the first frame there is nothing to override from. The
-     *  math preserves the metered exposure value exactly (iso x time is
-     *  constant) while taking the lowest ISO that fits the shutter cap,
-     *  floored at the sensor minimum -- so the still is no darker than
-     *  the preview, just cleaner. Returns null when the override would
-     *  change nothing. */
-    private long[] darkSceneOverride() {
+     *  in manual mode the user's own ISO/shutter win. The strategy is
+     *  ISO-capped first, shutter second:
+     *  <ul>
+     *    <li>take the lowest ISO that keeps the shutter at or under
+     *        1/4 s, preserving the metered exposure value exactly
+     *        (iso x time is constant) -- so the frame is no darker
+     *        than what the HAL metered, just cleaner;</li>
+     *    <li>never raise the ISO past the max ISO to hold the shutter:
+     *        when the scene needs more than the cap at 1/4 s, the ISO
+     *        stops at the cap and the shutter stops at 1/4 s;</li>
+     *    <li>past that point the frame is deliberately underexposed
+     *        rather than noisier or shakier. That is the "accept a
+     *        dark frame" decision: never raise the ISO past the cap,
+     *        never slow the shutter past the 1/4 s handheld floor.</li>
+     *  </ul>
+     *  The same values drive the preview and the still (see
+     *  applyCaptureSettings), so the viewfinder shows the exposure
+     *  the still will get. The metered ISO and exposure time come
+     *  from the last AE-on preview frame (see previewCaptureCallback);
+     *  before the first frame there is nothing to cap from. The
+     *  metered exposure already carries the user's EV compensation
+     *  and metering regions (the HAL metered with them set), so the
+     *  capped values honour them without re-applying them here.
+     *  Returns null when the override would change nothing. */
+    private long[] cappedAutoExposure() {
         if (lastMeteredIso <= DARK_ISO_TRIGGER || lastMeteredExposureNs <= 0) {
             return null;
         }
@@ -5047,18 +5197,108 @@ public class CameraActivity extends Activity {
         if (flash != CameraSettings.FLASH_OFF) return null;
         final long minIso = isoRange != null
                 ? Math.max(1, isoRange.getLower()) : 50;
+        final int maxIso = effectiveMaxIso();
         final double needed = (double) lastMeteredIso * lastMeteredExposureNs
                 / DARK_MAX_SHUTTER_NS;
         long iso = (long) Math.ceil(needed);
-        if (iso < minIso) iso = minIso;
+        iso = Math.max(minIso, Math.min(iso, maxIso));
         if (iso >= lastMeteredIso) return null;
         long shutter = (long) (lastMeteredIso * (double) lastMeteredExposureNs / iso);
+        long shutterCap = DARK_MAX_SHUTTER_NS;
         if (exposureRange != null) {
-            shutter = Math.max(exposureRange.getLower(),
-                    Math.min(exposureRange.getUpper(), shutter));
+            shutterCap = Math.min(shutterCap, exposureRange.getUpper());
+            shutter = Math.max(exposureRange.getLower(), shutter);
         }
+        if (shutter > shutterCap) shutter = shutterCap;
         if (shutter <= 0) return null;
         return new long[]{iso, shutter};
+    }
+
+    /** Force the next preview frame to re-meter, instead of waiting
+     *  out the re-meter interval (see remeterExposure). Called when a
+     *  setting that changes the metered exposure changes -- EV, flash,
+     *  metering mode, max ISO, zoom -- and when tap-focus starts, so
+     *  the capped preview re-exposes within one frame of the change
+     *  rather than up to 4 s later. Safe from any thread (volatile
+     *  write; the preview callback reads it on the camera thread). */
+    private void invalidateMetering() {
+        lastRemeterAtMs = 0L;
+    }
+
+    /** Re-meter the scene while the preview runs the capped exposure.
+     *  The HAL only meters while AE is on, and the capped preview
+     *  runs with AE off -- so without this the metered values freeze
+     *  at whatever the scene was when the cap first engaged, and a
+     *  pan in the dark would keep the old exposure. This issues a
+     *  short burst of plain AE-on preview frames (never the capped
+     *  values: applyCaptureSettings with forMetering forces the AE-on
+     *  path), reads the HAL's fresh metering from each frame -- the
+     *  last one wins, it is the most settled -- and then re-issues
+     *  the repeating preview, which recomputes the capped values
+     *  from the fresh metering. The burst is ~3 frames (~100 ms) of
+     *  brighter, noisier preview every few seconds in the dark; in
+     *  bright scenes the preview already runs AE-on and this never
+     *  runs. Runs on the camera handler thread (called from
+     *  previewCaptureCallback). A session rebuild in flight makes the
+     *  burst stale (see sessionGeneration): its results are dropped
+     *  and the repeating preview is left alone. On abort or failure
+     *  the flag clears and the timestamp stamps anyway, so a bad
+     *  burst cannot spin a tight retry loop -- the next attempt waits
+     *  for the next interval. */
+    private void remeterExposure() {
+        final CameraCaptureSession session = captureSession;
+        final CameraDevice device = cameraDevice;
+        final Surface surface = previewSurface;
+        if (session == null || device == null || surface == null) return;
+        if (remeterInFlight) return;
+        remeterInFlight = true;
+        final int generation = sessionGeneration;
+        try {
+            final List<CaptureRequest> requests = new ArrayList<>(REMETER_BURST_FRAMES);
+            for (int i = 0; i < REMETER_BURST_FRAMES; i++) {
+                final CaptureRequest.Builder b = device.createCaptureRequest(
+                        CameraDevice.TEMPLATE_PREVIEW);
+                b.addTarget(surface);
+                applyCaptureSettings(b, false, true);
+                requests.add(b.build());
+            }
+            session.captureBurst(requests, new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureCompleted(CameraCaptureSession s,
+                                               CaptureRequest request,
+                                               TotalCaptureResult result) {
+                    if (generation != sessionGeneration) return;
+                    final Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                    final Long exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                    if (iso != null && iso.intValue() > 0) lastMeteredIso = iso.intValue();
+                    if (exp != null && exp.longValue() > 0) {
+                        lastMeteredExposureNs = exp.longValue();
+                    }
+                }
+
+                @Override
+                public void onCaptureSequenceCompleted(CameraCaptureSession s,
+                                                       int sequenceId, long frameNumber) {
+                    remeterInFlight = false;
+                    lastRemeterAtMs = System.currentTimeMillis();
+                    if (generation == sessionGeneration) refreshPreview();
+                }
+
+                @Override
+                public void onCaptureSequenceAborted(CameraCaptureSession s,
+                                                     int sequenceId) {
+                    remeterInFlight = false;
+                    lastRemeterAtMs = System.currentTimeMillis();
+                }
+            }, cameraHandler);
+        } catch (Throwable ignored) {
+            // A closed session (closeCamera raced this burst) throws
+            // IllegalStateException rather than CameraAccessException;
+            // either way the burst is dead -- clear the flag and stamp
+            // the time so the next attempt waits for the next interval.
+            remeterInFlight = false;
+            lastRemeterAtMs = System.currentTimeMillis();
+        }
     }
 
     /** The centre crop for a digital zoom factor, in active-array
@@ -5201,6 +5441,9 @@ public class CameraActivity extends Activity {
         final CameraCaptureSession session = captureSession;
         final CameraDevice device = cameraDevice;
         if (session == null || device == null || previewSurface == null) return;
+        // The tap moves the AE regions, so the capped exposure's
+        // metering is stale from here on: re-meter within one frame.
+        invalidateMetering();
         final int generation = ++focusTapGeneration;
         focusTapInFlight = true;
         focusTapRegions = regions;
@@ -5246,18 +5489,41 @@ public class CameraActivity extends Activity {
                 public void onCaptureCompleted(CameraCaptureSession session,
                                                CaptureRequest request,
                                                TotalCaptureResult result) {
-                    // Low-light: remember what the HAL metered for this
-                    // preview frame -- ISO and exposure time -- so the
-                    // still can take the low-ISO path in the dark (see
-                    // darkSceneOverride). Read on every frame, not only
-                    // during tap-focus: the metering is the point here.
-                    final Integer meteredIso =
-                            result.get(CaptureResult.SENSOR_SENSITIVITY);
-                    final Long meteredExposure =
-                            result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                    if (meteredIso != null) lastMeteredIso = meteredIso;
-                    if (meteredExposure != null) {
-                        lastMeteredExposureNs = meteredExposure;
+                    // Metering only from AE-on frames. A manual (capped)
+                    // preview frame just echoes the ISO/shutter the app
+                    // set; feeding those back as "metered" would freeze
+                    // the capped values at themselves and the exposure
+                    // would go stale after a pan in the dark. AE-on
+                    // frames are the HAL's own metering, so only they
+                    // refresh lastMeteredIso/lastMeteredExposureNs.
+                    // (CaptureRequest.get with the key the builder set
+                    // is the reliable read here: the result's
+                    // CONTROL_AE_MODE is absent on some HALs.) Read on
+                    // every frame, not only during tap-focus: the
+                    // metering is the point here.
+                    final Integer aeMode = request.get(
+                            CaptureRequest.CONTROL_AE_MODE);
+                    if (aeMode == null
+                            || aeMode.intValue() != CameraMetadata.CONTROL_AE_MODE_OFF) {
+                        final Integer meteredIso =
+                                result.get(CaptureResult.SENSOR_SENSITIVITY);
+                        final Long meteredExposure =
+                                result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                        if (meteredIso != null) lastMeteredIso = meteredIso;
+                        if (meteredExposure != null) {
+                            lastMeteredExposureNs = meteredExposure;
+                        }
+                    }
+                    // While the preview runs the capped exposure the HAL
+                    // stops metering, so the values above freeze; a
+                    // short AE-on burst every few seconds re-meters the
+                    // scene (see remeterExposure). A still in flight,
+                    // an in-flight burst, or tap-focus owns the session
+                    // meanwhile, so this never stacks on them.
+                    if (cappedPreviewActive && !remeterInFlight && !focusTapInFlight
+                            && System.currentTimeMillis() - lastRemeterAtMs
+                                    >= REMETER_INTERVAL_MS) {
+                        remeterExposure();
                     }
                     // Phase 6 lens diagnosis: one line per zoom change
                     // (the flag is set by setZoomRatio, and once at
@@ -6767,7 +7033,17 @@ public class CameraActivity extends Activity {
                 CameraDevice.TEMPLATE_PREVIEW);
         builder.addTarget(previewSurface);
         applyCaptureSettings(builder, false);
-        return builder.build();
+        final CaptureRequest request = builder.build();
+        // Remember whether this preview runs the capped exposure: the
+        // callback uses it to know the HAL has stopped metering and a
+        // re-meter burst is needed (see previewCaptureCallback). The
+        // capped path is the only AE-off path in auto mode -- manual
+        // mode sets its own exposure and never re-meters.
+        final Integer aeMode = request.get(CaptureRequest.CONTROL_AE_MODE);
+        cappedPreviewActive = aeMode != null
+                && aeMode.intValue() == CameraMetadata.CONTROL_AE_MODE_OFF
+                && !(manualSensor && CameraSettings.isManual(this));
+        return request;
     }
 
     private int continuousPictureAfMode() {
@@ -6822,6 +7098,16 @@ public class CameraActivity extends Activity {
         focusTapRegions = null;
         focusTapInFlight = false;
         if (overlayView != null) overlayView.hideFocusBox();
+        // The capped exposure and its metering belong to this session
+        // too: a stale re-meter burst must not fire into the next
+        // open (sessionGeneration already guards it, but the flags
+        // must not carry over), and the next open re-meters from
+        // scratch instead of trusting the old scene's values.
+        cappedPreviewActive = false;
+        remeterInFlight = false;
+        lastRemeterAtMs = 0L;
+        lastMeteredIso = -1;
+        lastMeteredExposureNs = -1L;
         if (captureSession != null) {
             try {
                 captureSession.close();
@@ -7007,7 +7293,7 @@ public class CameraActivity extends Activity {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, orientation);
                 // Low-light: a JPEG still gets the HAL's best denoise.
                 // (A DNG is unprocessed sensor data by definition -- there
-                // is nothing to denoise, and the dark-scene override in
+                // is nothing to denoise, and the capped auto exposure in
                 // applyCaptureSettings is what keeps its ISO down.)
                 if (noiseReductionModes != null && containsInt(noiseReductionModes,
                         CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
