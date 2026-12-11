@@ -543,20 +543,39 @@ public class NegativesActivity extends Activity {
     private void doDelete() {
         if (rollId == null || selected.isEmpty()) return;
         final Set<Integer> doomed = new HashSet<>(selected);
-        FilmRollStore.ClearResult result;
-        try {
-            result = FilmRollStore.clearFrameOriginals(this, rollId, doomed);
-        } catch (Throwable t) {
-            Toast.makeText(this, "清理失败：" + t.getMessage(),
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        selected.clear();
-        final String msg = "已清理 " + result.cleared + " 张底片，释放 "
-                + FilmRollStore.formatSize(result.freedBytes)
-                + (result.failed > 0 ? "（" + result.failed + " 张没删掉）" : "");
-        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-        refresh();
+        final String doomedRollId = rollId;
+        // S-24: clearing originals deletes files and rewrites the store
+        // (disk I/O) -- the old code did it on the UI thread, so deleting
+        // a multi-frame selection froze the page. Same shape as
+        // exportSelected above: work on a worker thread, toast and
+        // refresh back on the UI thread.
+        deleteButton.setEnabled(false);
+        new Thread(() -> {
+            FilmRollStore.ClearResult result = null;
+            String failure = null;
+            try {
+                result = FilmRollStore.clearFrameOriginals(
+                        NegativesActivity.this, doomedRollId, doomed);
+            } catch (Throwable t) {
+                failure = t.getMessage();
+            }
+            final FilmRollStore.ClearResult r = result;
+            final String err = failure;
+            runOnUiThread(() -> {
+                deleteButton.setEnabled(true);
+                if (r == null) {
+                    Toast.makeText(NegativesActivity.this, "清理失败：" + err,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                selected.removeAll(doomed);
+                final String msg = "已清理 " + r.cleared + " 张底片，释放 "
+                        + FilmRollStore.formatSize(r.freedBytes)
+                        + (r.failed > 0 ? "（" + r.failed + " 张没删掉）" : "");
+                Toast.makeText(NegativesActivity.this, msg, Toast.LENGTH_LONG).show();
+                refresh();
+            });
+        }, "negatives-delete").start();
     }
 
     // ------------------------------------------------------------------

@@ -881,7 +881,6 @@ public class SpektraLabEngine implements AutoCloseable {
     private static native String nativeStageSnapshot(long sessionHandle);
     private static native int[] nativeGetSessionDimensions(long sessionHandle);
     private static native double nativeRenderToBuffer(long sessionHandle, String tier, ByteBuffer outBuffer, int outWidth, int outHeight);
-    private static native int nativeGetLastRowStride();
     private static native int[] nativeGetLastRenderInfo();
     private static native int[] nativeRenderBegin(long sessionHandle, String tier, boolean reprint);
     private static native int[] nativeExportSource(long sessionHandle, String tier);

@@ -36,8 +36,6 @@ import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
-import android.hardware.camera2.params.OutputConfiguration;
-import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.ExifInterface;
 import android.media.Image;
@@ -214,6 +212,13 @@ public class CameraActivity extends Activity {
     /** The paper/base sheet, opened from the film sheet's paper row. */
     private M3SheetView paperSheet;
     private View rootView;
+    /** S-27: the no-permission panel. When the camera permission is
+     *  permanently denied (or the user dismissed the settings sheet),
+     *  the page used to sit empty with no way back in -- the only
+     *  retry was leaving and re-entering. This panel stays on the
+     *  page while the permission is missing, with both ways back:
+     *  the settings entry and a fresh request. */
+    private View permissionPanel;
     private LinearLayout deckView;
     private boolean resumed = false;
     /** Settings-sheet controls, kept so syncSettingsSheet can update
@@ -420,14 +425,9 @@ public class CameraActivity extends Activity {
      *  behind this segment". Never hardcoded ids or ratios. */
     private String[] zoomPhysicalIds;
     private String[] zoomDirectIds;
-    /** Phase 6 Scheme A: the physical id the current session routes
-     *  to (null = the logical camera itself, no routing), and that
-     *  lens's characteristics (null when not routing). */
-    private String routedPhysicalId;
-    private CameraCharacteristics routedLensChars;
     /** Phase 6 Scheme A: the characteristics of the lens behind the
-     *  current shot -- the routed or directly opened lens's, else the
-     *  logical camera's. readCaps' session-level caps (EV, ISO, AWB)
+     *  current shot -- the directly opened lens's, else the logical
+     *  camera's. readCaps' session-level caps (EV, ISO, AWB)
      *  stay the logical camera's; only the per-lens fields (active
      *  array, flash, RAW, AF modes, sensor orientation) follow this. */
     private CameraCharacteristics activeLensChars;
@@ -444,11 +444,6 @@ public class CameraActivity extends Activity {
      *  after the page went away). */
     private boolean directOpenInFlight = false;
     private String directOpenTarget = null;
-    /** Phase 6 Scheme A: a routed session already fell back to the
-     *  legacy logical session once (see newSessionStateCallback) --
-     *  the fallback runs at most once per routed session. Reset
-     *  whenever a new lens is routed. */
-    private boolean routedFallbackTried = false;
     /** Phase 6 orientation: the device's real orientation from an
      *  OrientationEventListener, in listener degrees -- 0 natural
      *  portrait, 90 left side at the top, 180 upside down, 270 right
@@ -547,37 +542,6 @@ public class CameraActivity extends Activity {
      *  preview start and on closeCamera, so a broken session is
      *  rebuilt at most once instead of looping. */
     private volatile boolean previewStartRetryUsed = false;
-    /** fix111: a lens rebuild is waiting for the old session's
-     *  onClosed. rebuildSessionForLens is now two-phase: phase 1
-     *  validates the target lens and closes the old session; phase 2
-     *  (runRebuildSecondHalf, always on the main thread) tears the
-     *  old readers/Surface down and builds the new session -- but
-     *  only after the HAL has actually closed the old session.
-     *  Closing the old session and immediately releasing its
-     *  Surfaces while its frames were still in flight made the
-     *  Xiaomi HAL error the device (build #111: every segment
-     *  switch exited the camera with "相机出错（N）。"). onClosed
-     *  is the HAL's signal that the old session is really gone. */
-    private boolean rebuildPending = false;
-    /** fix111: the physical lens the pending rebuild is moving to
-     *  (null = back to the logical camera). */
-    private String rebuildTargetPhysicalId = null;
-    /** fix111: the session the pending rebuild closed. onClosed
-     *  must belong to THIS session -- a late onClosed from an
-     *  earlier rebuild (its timeout already fired) must not
-     *  consume a newer rebuild's flag and run its second half
-     *  before that rebuild's own session has closed. */
-    private CameraCaptureSession rebuildClosingSession = null;
-    /** fix111: forces phase 2 when onClosed does not arrive in
-     *  time (see REBUILD_CLOSED_TIMEOUT_MS). */
-    private final Runnable rebuildTimeoutRunnable =
-            () -> runRebuildSecondHalf();
-    /** fix111: how long to wait for onClosed before forcing phase 2.
-     *  The old session was still producing frames 328 ms after the
-     *  rebuild started (lens-diag, build #111), and a session takes
-     *  ~500 ms to configure -- 800 ms leaves margin while keeping a
-     *  stuck rebuild from hanging the page. */
-    private static final long REBUILD_CLOSED_TIMEOUT_MS = 800;
     private ImageReader captureReader;
     /** A second still reader (JPEG) for zoomed shots: a zoomed RAW
      *  still is rejected by the HAL (build #51: "拍摄失败 (0)"), so
@@ -712,6 +676,7 @@ public class CameraActivity extends Activity {
                     "需要相机权限",
                     "没有相机权限就没法取景和拍摄。去设置里打开相机权限后，重新进入相机页即可拍摄。");
         }
+        syncPermissionPanel();
     }
 
     @Override
@@ -726,6 +691,7 @@ public class CameraActivity extends Activity {
                 == PackageManager.PERMISSION_GRANTED) {
             permissionGranted = true;
         }
+        syncPermissionPanel();
         // Phase 6: do not re-open while an open is already in flight --
         // the permission result and onResume can both fire for one
         // resume, and the second startCamera used to race the first
@@ -776,11 +742,15 @@ public class CameraActivity extends Activity {
         if (grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             permissionGranted = true;
+            syncPermissionPanel();
             startCameraWhenReady();
         } else {
-            Toast.makeText(getApplicationContext(), "没有相机权限，无法拍摄。",
-                    Toast.LENGTH_LONG).show();
-            finish();
+            // S-27: do not finish the page -- stay and show the
+            // in-page retry panel (settings + re-request), so a
+            // permanent denial is recoverable without leaving.
+            permissionGranted = false;
+            syncPermissionPanel();
+            syncAllControls();
         }
     }
 
@@ -1169,7 +1139,68 @@ public class CameraActivity extends Activity {
         root.requestApplyInsets();
         // App-wide typography: Newsreader for every Latin/digit label.
         AppFonts.applyTo(root);
+        buildPermissionPanel(root);
         setContentView(root);
+    }
+
+    /** Build the no-permission panel (S-27): a centred card over the
+     *  empty viewfinder, shown while the camera permission is missing.
+     *  The settings button is the primary way back on a permanent
+     *  denial; the retry button re-runs the request flow (which shows
+     *  the settings sheet again when permanently denied). */
+    private void buildPermissionPanel(android.widget.FrameLayout root) {
+        final LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(20), dp(20), dp(20), dp(20));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainerHigh);
+        bg.setCornerRadius(dp(16));
+        panel.setBackground(bg);
+        final TextView msg = new TextView(this);
+        msg.setText("没有相机权限，无法取景和拍摄。");
+        msg.setTextSize(15);
+        msg.setTextColor(theme.onSurface);
+        msg.setGravity(Gravity.CENTER);
+        final LinearLayout.LayoutParams msgLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        msgLp.bottomMargin = dp(16);
+        panel.addView(msg, msgLp);
+        final TextView settings = new TextView(this);
+        settings.setText("去设置开启相机权限");
+        settings.setTextSize(14);
+        settings.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        settings.setGravity(Gravity.CENTER);
+        settings.setTextColor(theme.onPrimary);
+        final GradientDrawable settingsBg = new GradientDrawable();
+        settingsBg.setColor(theme.primary);
+        settingsBg.setCornerRadius(dp(20));
+        settings.setBackground(settingsBg);
+        settings.setOnClickListener(v -> PermissionRationale.openAppSettings(this));
+        final LinearLayout.LayoutParams settingsLp =
+                new LinearLayout.LayoutParams(-1, dp(44));
+        settingsLp.bottomMargin = dp(10);
+        panel.addView(settings, settingsLp);
+        final TextView retry = tonalPill("重新申请权限");
+        retry.setOnClickListener(v -> PermissionRationale.requestPermission(this, null,
+                Manifest.permission.CAMERA, REQUEST_CAMERA_PERMISSION,
+                "需要相机权限",
+                "没有相机权限就没法取景和拍摄。去设置里打开相机权限后，重新进入相机页即可拍摄。"));
+        panel.addView(retry, new LinearLayout.LayoutParams(-1, dp(44)));
+        final android.widget.FrameLayout.LayoutParams lp =
+                new android.widget.FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
+        lp.leftMargin = dp(32);
+        lp.rightMargin = dp(32);
+        panel.setVisibility(View.GONE);
+        root.addView(panel, lp);
+        permissionPanel = panel;
+    }
+
+    /** Show the no-permission panel while the camera permission is
+     *  missing, hide it once granted. */
+    private void syncPermissionPanel() {
+        if (permissionPanel == null) return;
+        permissionPanel.setVisibility(permissionGranted ? View.GONE : View.VISIBLE);
     }
 
     /** A tonal pill button: panel fill, full capsule radius, onSurface
@@ -2287,20 +2318,11 @@ public class CameraActivity extends Activity {
      *  slider; the HAL itself decides which physical lens takes the
      *  shot. Routing a session to a physical lens on an already-open
      *  device errored the Xiaomi HAL on every switch (builds
-     *  #111/#112), so the routing machinery (rebuildSessionForLens
-     *  and friends) is no longer called from here; it is kept,
-     *  uncalled, for a later cleanup pass. Runs on the main thread. */
+     *  #111/#112), so the routing machinery was deleted. Runs on the
+     *  main thread. */
     private void switchLensForZoom() {
         // Intentionally empty: zoomFactor is already stored, and the
         // preview refresh applies it.
-    }
-
-    /** Phase 6 Scheme A: true when a physical-lens session can be
-     *  built. SessionConfiguration (and setPhysicalCameraId) need
-     *  API 28+; below that the HAL zoom below is the only switch. */
-    private boolean canRoute() {
-        return android.os.Build.VERSION.SDK_INT
-                >= android.os.Build.VERSION_CODES.P;
     }
 
     /** Phase 6: zoom throttle. A fast swipe across the segments fires
@@ -5536,7 +5558,6 @@ public class CameraActivity extends Activity {
                         lensDiag("switch zoom=" + lensDiagZoomLabel(zoomFactor)
                                 + " ratio=" + zoomFactor
                                 + " target=" + lensDiagTargetId(zoomFactor)
-                                + " route=" + lensDiagRoute()
                                 + " active=" + lensDiagActiveId(result));
                     }
                     if (!focusTapInFlight) return;
@@ -5958,13 +5979,12 @@ public class CameraActivity extends Activity {
     }
 
     // ------------------------------------------------------------------
-    // Phase 6 Scheme A: lens routing.
+    // Phase 6 Scheme A: per-lens characteristics.
     // ------------------------------------------------------------------
 
     /** The characteristics of one physical lens of the logical camera.
      *  Reading a physical id needs API 29+ (see resolveZoomLenses); on
-     *  API 28 the logical camera's characteristics stand in -- the
-     *  session still routes (SessionConfiguration is API 28+), only
+     *  API 28 the logical camera's characteristics stand in -- only
      *  the per-lens sizes and caps fall back to the logical camera's,
      *  and the still-size retry (B4) covers a HAL refusal. Never null
      *  while the camera is open (characteristics is set in
@@ -5985,15 +6005,16 @@ public class CameraActivity extends Activity {
         }
     }
 
-    /** Point the per-lens fields at one lens's characteristics (the
-     *  routed physical lens's, a directly opened camera's, or the
-     *  logical camera's -- never null while the camera is open). The
-     *  session-level caps (EV range, ISO range, AWB modes, ...) stay
+    /** Point the per-lens fields at one lens's characteristics (a
+     *  directly opened camera's, or the logical camera's -- never null
+     *  while the camera is open). The session-level caps (EV range, ISO range, AWB modes, ...) stay
      *  the logical camera's -- the HAL negotiates those on the logical
      *  camera; only the fields that differ per lens follow this one.
-     *  A lens without a flash also turns a stored ON/AUTO flash choice
-     *  off (and says so), so the next lens that does have a flash does
-     *  not inherit a stale ON. Runs on the main thread. */
+     *  A lens without a flash only updates `hasFlash` -- the stored
+     *  flash choice is left alone, so switching back to a lens that
+     *  does have a flash restores it (the per-lens fallback in
+     *  `readCaps` covers the case where no rear lens has one).
+     *  Runs on the main thread. */
     private void applyLensCaps(CameraCharacteristics lensChars) {
         activeLensChars = lensChars;
         final Rect array = lensChars.get(
@@ -6005,19 +6026,10 @@ public class CameraActivity extends Activity {
         final Boolean flash =
                 lensChars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
         hasFlash = flash != null && flash;
-        if (!hasFlash) {
-            final int stored = CameraSettings.getFlash(this);
-            if (stored != CameraSettings.FLASH_OFF) {
-                CameraSettings.setFlash(this, CameraSettings.FLASH_OFF);
-                Toast.makeText(getApplicationContext(),
-                        "这个镜头没有闪光灯，已关闭闪光灯",
-                        Toast.LENGTH_SHORT).show();
-            }
-        }
     }
 
-    /** The characteristics behind the current shot: the routed or
-     *  directly opened lens's, else the logical camera's. The DNG's
+    /** The characteristics behind the current shot: the directly
+     *  opened lens's, else the logical camera's. The DNG's
      *  static metadata (sensor size, colour filter) must describe the
      *  sensor that actually captured the pixels. */
     private CameraCharacteristics lensCharacteristics() {
@@ -6026,9 +6038,9 @@ public class CameraActivity extends Activity {
 
     /** The zoom ratio the capture request actually carries: the stored
      *  ratio relative to the active lens's native focal when a lens is
-     *  routed or directly opened (the lens itself is the zoom, so the
-     *  segment itself sends 1.0), the stored ratio itself on the
-     *  logical camera. */
+     *  directly opened (the lens itself is the zoom, so the segment
+     *  itself sends 1.0), the stored ratio itself on the logical
+     *  camera. */
     private float effectiveZoomRatio() {
         final float nativeRatio = activeSegmentNativeRatio();
         if (nativeRatio <= 0f) return zoomFactor;
@@ -6040,15 +6052,6 @@ public class CameraActivity extends Activity {
      *  behind the shot. Read from the segment -> lens map, not from
      *  the stored ratio -- a stale ratio must not misread the lens. */
     private float activeSegmentNativeRatio() {
-        if (routedPhysicalId != null && zoomPhysicalIds != null
-                && zoomRatios != null) {
-            for (int i = 0; i < zoomPhysicalIds.length
-                    && i < zoomRatios.length; i++) {
-                if (routedPhysicalId.equals(zoomPhysicalIds[i])) {
-                    return zoomRatios[i];
-                }
-            }
-        }
         if (directCameraId != null && zoomDirectIds != null
                 && zoomRatios != null) {
             for (int i = 0; i < zoomDirectIds.length
@@ -6140,154 +6143,6 @@ public class CameraActivity extends Activity {
      *  parallel preview is kept to hide it (see the docs). A fallback
      *  retry in flight for the old lens is dropped first: its
      *  preview-size reader belongs to that session, not this one. */
-    /** Phase 6 Scheme A: does this lens offer any still size at all
-     *  (RAW when it reports RAW, else JPEG)? A lens with no usable
-     *  still size must be rejected BEFORE its session is torn down,
-     *  or the page would be stranded on a preview-only session with
-     *  a dead shutter. In practice every camera2 lens offers JPEG,
-     *  so this is a guard, not a path anyone should hit. */
-    private static boolean hasUsableStill(CameraCharacteristics lensChars) {
-        if (lensChars == null) return false;
-        try {
-            final StreamConfigurationMap map = lensChars.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            if (map == null) return false;
-            final int format = supportsRaw(lensChars)
-                    ? ImageFormat.RAW_SENSOR : ImageFormat.JPEG;
-            return largestSize(map.getOutputSizes(format)) != null;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /** Four-segment design: NOT CALLED any more -- segment switching
-     *  is ratio-only (see switchLensForZoom) and the camera always
-     *  opens unrouted, so no rebuild is ever started. Kept, uncalled,
-     *  for a later cleanup pass; the D3 no-release line inside
-     *  runRebuildSecondHalf stays as a harmless fallback.
-     *
-     *  fix111: phase 1 of a lens rebuild. Validates the target
-     *  lens, drops the fallback reader, then stops and closes the
-     *  old session -- and STOPS there. The teardown of the old
-     *  session's Surfaces/readers and the new session build are
-     *  phase 2 (runRebuildSecondHalf), which runs only after the
-     *  old session's onClosed, or after the 800 ms timeout. The
-     *  old code did all of it synchronously: close, release,
-     *  rebuild in one call, while the old session's frames were
-     *  still in flight -- the HAL errored the device on every
-     *  segment switch (build #111). While a rebuild is pending,
-     *  sessionConfiguring stays true, so a segment tap queues
-     *  (pendingZoomRatio, see setZoomRatio) instead of starting a
-     *  second rebuild. */
-    private void rebuildSessionForLens(String physicalId) {
-        if (cameraDevice == null) return;
-        // Resolve and validate the new lens BEFORE tearing the old
-        // session down: an unusable lens leaves the old session (and
-        // the old lens) in place, with a toast, instead of stranding
-        // the page on a preview-only session with a dead shutter.
-        final CameraCharacteristics newLensChars = physicalId != null
-                ? lensCharacteristicsFor(physicalId) : characteristics;
-        if (!hasUsableStill(newLensChars)) {
-            Toast.makeText(getApplicationContext(),
-                    "这个镜头没有可用的成片尺寸", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (fallbackStillReader != null) {
-            try {
-                fallbackStillReader.close();
-            } catch (Throwable ignored) {
-            }
-            fallbackStillReader = null;
-            fallbackStillNoZoom = false;
-        }
-        sessionConfiguring = true;
-        rebuildPending = true;
-        rebuildTargetPhysicalId = physicalId;
-        final CameraCaptureSession oldSession = captureSession;
-        rebuildClosingSession = oldSession;
-        if (oldSession != null) {
-            try {
-                // fix111 (C): stop the repeating request first, so
-                // the HAL sees a clean stop before the session goes
-                // away, instead of a session torn down mid-frame.
-                oldSession.stopRepeating();
-            } catch (Throwable ignored) {
-            }
-            try {
-                oldSession.close();
-            } catch (Throwable ignored) {
-            }
-            captureSession = null;
-        }
-        if (oldSession == null) {
-            // No session to wait for: run phase 2 now instead of
-            // waiting for an onClosed that will never come.
-            runRebuildSecondHalf();
-            return;
-        }
-        // fix111: if onClosed does not arrive in time, force phase 2
-        // (the old session is most likely dead already; createSession
-        // then takes the onConfigureFailed / onError path).
-        mainHandler.postDelayed(rebuildTimeoutRunnable,
-                REBUILD_CLOSED_TIMEOUT_MS);
-    }
-
-    /** fix111: phase 2 of a lens rebuild -- runs on the main thread,
-     *  once, after the old session's onClosed (or the timeout).
-     *  Tears the old session's Surface/readers down and builds the
-     *  new session on the target lens. The rebuildPending flag is
-     *  the single authority: whoever runs first (onClosed or the
-     *  timeout) consumes it, the other becomes a no-op -- both
-     *  funnel through here on the main thread, so the check-and-
-     *  clear cannot race. */
-    private void runRebuildSecondHalf() {
-        mainHandler.removeCallbacks(rebuildTimeoutRunnable);
-        if (!rebuildPending) return;
-        rebuildPending = false;
-        final String physicalId = rebuildTargetPhysicalId;
-        rebuildTargetPhysicalId = null;
-        rebuildClosingSession = null;
-        if (cameraDevice == null || isFinishing() || isDestroyed()) {
-            // The page went away while the old session was closing
-            // (onPause / onError / onDisconnected): the pending
-            // rebuild is dropped, and the configuring lock is
-            // released so a later segment tap does not queue forever
-            // against a rebuild that will never settle.
-            sessionConfiguring = false;
-            return;
-        }
-        // Diagnostic build (D3): do NOT release the old preview
-        // Surface -- just drop the reference and let the GC take it,
-        // like Open Camera does when it rebuilds a session
-        // (CameraController2.createCaptureSession builds a new
-        // Surface(texture) and never releases the old one). The
-        // Xiaomi HAL may still hold the Surface's BufferQueue briefly
-        // after onClosed, and an explicit release in that window is
-        // suspected of tripping ERROR_CAMERA_DEVICE on the rebuild.
-        // Remove after the test if it makes no difference.
-        previewSurface = null;
-        routedPhysicalId = physicalId;
-        routedFallbackTried = false;
-        routedLensChars = physicalId != null
-                ? lensCharacteristicsFor(physicalId) : null;
-        applyLensCaps(routedLensChars != null
-                ? routedLensChars : characteristics);
-        buildStillReaders(routedLensChars != null
-                ? routedLensChars : characteristics);
-        lensDiag("lens switch route=" + lensDiagRoute()
-                + " preview=" + previewSize
-                + " still=" + (captureReader == null ? "?"
-                : captureReader.getWidth() + "x" + captureReader.getHeight()));
-        createSession();
-    }
-
-    /** The lens the current session is routed to (or directly opened
-     *  on), for the lens-diag lines: the id, or "logical" when the
-     *  logical camera itself is behind the shot. */
-    private String lensDiagRoute() {
-        if (directCameraId != null) return directCameraId;
-        return routedPhysicalId != null ? routedPhysicalId : "logical";
-    }
 
     /** Phase 6 Scheme A, direct-open fallback: one attempt to open a
      *  standalone rear camera id directly as the camera -- the only
@@ -6383,8 +6238,6 @@ public class CameraActivity extends Activity {
                         // logical camera's characteristics stay in the
                         // `characteristics` field; the lens's own are
                         // read here and carried by activeLensChars.
-                        routedPhysicalId = null;
-                        routedLensChars = null;
                         CameraCharacteristics directChars = null;
                         try {
                             final CameraManager manager =
@@ -6492,17 +6345,13 @@ public class CameraActivity extends Activity {
             // Four-segment design: the camera always opens as the
             // plain logical camera -- no physical routing, no direct
             // open. The focal segments are only zoom ratios; the HAL
-            // switches lenses itself. routedPhysicalId stays null for
-            // the whole visit.
+            // switches lenses itself.
             characteristics = manager.getCameraCharacteristics(cameraId);
             // The caps follow the camera being opened.
             readCaps(manager, cameraId);
             final Integer sensor =
                     characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = sensor == null ? 0 : sensor;
-            routedPhysicalId = null;
-            routedLensChars = null;
-            routedFallbackTried = false;
             applyLensCaps(characteristics);
             if (!buildStillReaders(characteristics)) {
                 showErrorAndFinish("这台设备没有可用的相机输出。");
@@ -6741,6 +6590,16 @@ public class CameraActivity extends Activity {
                 sessionConfiguring = false;
                 return;
             }
+            // S-11: a previous session is still live (the startPreview
+            // retry reaches here with the session whose preview failed
+            // to start). Close it before building the replacement --
+            // the old code left it running with a Surface nobody
+            // released. Rebuilds and restores already nulled the
+            // field, so this is a no-op for those.
+            if (captureSession != null) {
+                try { captureSession.close(); } catch (Throwable ignored) { }
+                captureSession = null;
+            }
             // fix108: this build's generation, and its own Surface.
             // onConfigured lands ~500 ms later; a second createSession
             // in that window must not let the first session's callback
@@ -6767,40 +6626,6 @@ public class CameraActivity extends Activity {
             // previewSurface field (a newer build may have replaced
             // it by the time onConfigured lands).
             final Surface sessionSurface = previewSurface;
-            // Phase 6 Scheme A: a routed session goes through
-            // SessionConfiguration + OutputConfiguration
-            // .setPhysicalCameraId (API 28+) -- every stream is routed
-            // to the same physical lens, one lens per segment, so the
-            // Stream Replacement Rule holds (one physical stream per
-            // logical stream, sizes from that lens's own map). The
-            // executor posts the callbacks to the camera handler, the
-            // thread the legacy path used.
-            if (routedPhysicalId != null
-                    && android.os.Build.VERSION.SDK_INT
-                    >= android.os.Build.VERSION_CODES.P
-                    && cameraHandler != null) {
-                final java.util.List<OutputConfiguration> outputs =
-                        new java.util.ArrayList<>();
-                outputs.add(routedOutput(previewSurface));
-                // Phase 6: closeCamera (onPause, or a disconnect)
-                // nulls the readers; a session built from a null
-                // reader's surface used to throw here instead of
-                // degrading to preview-only.
-                if (captureReader != null) {
-                    outputs.add(routedOutput(captureReader.getSurface()));
-                }
-                if (jpegReader != null) {
-                    outputs.add(routedOutput(jpegReader.getSurface()));
-                }
-                final SessionConfiguration config = new SessionConfiguration(
-                        SessionConfiguration.SESSION_REGULAR, outputs,
-                        command -> {
-                            cameraHandler.post(command);
-                        },
-                        newSessionStateCallback(generation, sessionSurface));
-                cameraDevice.createCaptureSession(config);
-                return;
-            }
             final List<Surface> targets = new ArrayList<>();
             targets.add(previewSurface);
             // Phase 6: closeCamera (onPause, or a disconnect) nulls the
@@ -6836,16 +6661,7 @@ public class CameraActivity extends Activity {
         }
     }
 
-    /** One OutputConfiguration for a routed stream: the surface with
-     *  the current physical lens set. */
-    private OutputConfiguration routedOutput(Surface surface) {
-        final OutputConfiguration out = new OutputConfiguration(surface);
-        out.setPhysicalCameraId(routedPhysicalId);
-        return out;
-    }
-
-    /** The session callback, shared by the routed and the legacy
-     *  session builds. fix108: the callback is bound to the
+    /** The session callback. fix108: the callback is bound to the
      *  generation and the Surface its createSession built -- a
      *  callback from an older build (a second createSession ran while
      *  this one was still configuring) is ignored outright, and the
@@ -6854,9 +6670,7 @@ public class CameraActivity extends Activity {
      *  starts and the controls re-sync on the main thread (the lens
      *  may have changed the flash/MF availability -- the initial open
      *  applies the stored lens's caps, and no sync follows it
-     *  otherwise). A routed session the HAL refuses falls back to the
-     *  legacy logical session once -- the lens stays selected, only
-     *  the routing goes -- and a second refusal reports, never loops. */
+     *  otherwise). */
     private CameraCaptureSession.StateCallback newSessionStateCallback(
             final int generation, final Surface sessionSurface) {
         return new CameraCaptureSession.StateCallback() {
@@ -6866,9 +6680,16 @@ public class CameraActivity extends Activity {
                 // ran), or the camera / page is gone -- this session
                 // is not ours any more; the newer build's own
                 // callback starts the preview.
-                if (generation != sessionGeneration) return;
+                if (generation != sessionGeneration) {
+                    // S-10: the HAL configured a session nobody owns.
+                    // Close it, or it stays live with a Surface
+                    // nobody releases.
+                    session.close();
+                    return;
+                }
                 if (cameraDevice == null || isFinishing() || isDestroyed()) {
                     sessionConfiguring = false;
+                    session.close();
                     return;
                 }
                 captureSession = session;
@@ -6904,22 +6725,10 @@ public class CameraActivity extends Activity {
 
             @Override
             public void onClosed(CameraCaptureSession session) {
-                // fix111: the old session is really gone now -- the
-                // HAL has finished tearing it down. If a lens rebuild
-                // is waiting for this, run its second half on the
-                // main thread (it touches the preview view and may
-                // toast). A close that was NOT a rebuild (closeCamera,
-                // the fallback restore) leaves rebuildPending false,
-                // so this is a no-op for those. No generation check
-                // here: closeCamera bumps the generation AND clears
-                // rebuildPending, so a stale onClosed can only arrive
-                // with the flag already false; and onClosed is never
-                // called for a session that was never closed. This
-                // must not call closeCamera (it would bump the
-                // generation under the rebuild's feet) -- it only
-                // advances the rebuild.
-                if (!rebuildPending || session != rebuildClosingSession) return;
-                mainHandler.post(() -> runRebuildSecondHalf());
+                // No-op: the lens-rebuild machinery that used to run
+                // its second half here was deleted (S-29 -- segment
+                // switching is ratio-only, no session is ever rebuilt
+                // for a lens). Sessions are closed, not rebuilt.
             }
 
             @Override
@@ -6932,34 +6741,6 @@ public class CameraActivity extends Activity {
                     return;
                 }
                 sessionConfiguring = false;
-                if (routedPhysicalId != null && !routedFallbackTried) {
-                    // The HAL refused the routed session (a size this
-                    // lens cannot take, or routing it will not do).
-                    // The fallback rebuilds the readers from the
-                    // logical camera and retries as a legacy session;
-                    // it runs on the main thread (applyLensCaps shows
-                    // a toast, createSession touches the preview view).
-                    routedFallbackTried = true;
-                    lensDiag("session route=" + routedPhysicalId
-                            + " configure FAILED, falling back to logical");
-                    mainHandler.post(() -> {
-                        // The post can run after closeCamera (a
-                        // configure failure racing onPause): building
-                        // readers for a closed camera would leak
-                        // ImageReaders nobody ever closes.
-                        if (cameraDevice == null || isFinishing()
-                                || isDestroyed()) return;
-                        routedPhysicalId = null;
-                        routedLensChars = null;
-                        applyLensCaps(characteristics);
-                        if (!buildStillReaders(characteristics)) {
-                            showErrorAndFinish("这台设备没有可用的相机输出。");
-                            return;
-                        }
-                        createSession();
-                    });
-                    return;
-                }
                 showErrorAndFinish("相机预览配置失败。");
             }
         };
@@ -7073,21 +6854,10 @@ public class CameraActivity extends Activity {
         deviceGeneration++;
         sessionConfiguring = false;
         previewStartRetryUsed = false;
-        // fix111: cancel a pending lens rebuild -- its onClosed
-        // will still arrive (the close was already issued), but
-        // with the flag false it becomes a no-op instead of
-        // building a session for a dead page. The timeout goes
-        // with it.
-        rebuildPending = false;
-        rebuildTargetPhysicalId = null;
-        rebuildClosingSession = null;
-        mainHandler.removeCallbacks(rebuildTimeoutRunnable);
-        // Phase 6 Scheme A: the routing and direct-open state belong
-        // to the open camera; a stale route (or a direct open in
-        // flight) must not survive into the next open. The next
-        // startCamera resolves the lens from the stored zoom again.
-        routedPhysicalId = null;
-        routedLensChars = null;
+        // Phase 6 Scheme A: the direct-open state belongs to the open
+        // camera; a direct open in flight must not survive into the
+        // next open. The next startCamera resolves the lens from the
+        // stored zoom again.
         directCameraId = null;
         directOpenInFlight = false;
         directOpenTarget = null;
@@ -7171,8 +6941,8 @@ public class CameraActivity extends Activity {
         // a zoomed RAW still is rejected by the HAL, and only a JPEG
         // still can switch to the ultra-wide/tele lens for the zoomed
         // field of view. Phase 6 Scheme A: the old "1x" test is the
-        // special case of this on the logical camera -- on a routed
-        // lens the question is whether THAT lens supports RAW (see
+        // special case of this on the logical camera -- on a directly
+        // opened lens the question is whether THAT lens supports RAW (see
         // captureRaw, set per lens in buildStillReaders) and whether
         // the shot is on its native ratio (see effectiveZoomRatio).
         // Phase 6: a fallback session only carries a JPEG reader, so a
@@ -7337,13 +7107,13 @@ public class CameraActivity extends Activity {
      * is renamed to .jpg when it was .dng (the darkroom picks RAW vs
      * JPEG by extension).
      *
-     * <p>Open end, flagged for the revised lens plan: the normal
-     * session is NOT restored after the still lands yet --
-     * restoreNormalSessionAfterFallback() exists but nothing calls it
-     * (B group paused 2026-12-10, pending the revised plan). Until the
-     * camera page is reopened, later shots in the same visit stay on
-     * the preview-size JPEG reader; takePicture forces them to JPEG,
-     * so no DNG/JPEG mismatch can happen, only a smaller file.
+     * <p>The normal session is restored after the still lands (the
+     * fallback reader's listener calls
+     * restoreNormalSessionAfterFallback), and after a capture failure
+     * on the fallback session (reportCaptureFailure does the same) --
+     * so later shots in the same visit get their RAW and full size
+     * back. takePicture forces JPEG while the fallback session is up,
+     * so no DNG/JPEG mismatch can happen in that window.
      */
     private void rebuildSessionForFallbackStill() {
         if (captureSession != null) {
@@ -7653,7 +7423,6 @@ public class CameraActivity extends Activity {
                     lensDiag("still zoom=" + lensDiagZoomLabel(zoomFactor)
                             + " ratio=" + zoomFactor
                             + " target=" + lensDiagTargetId(zoomFactor)
-                            + " route=" + lensDiagRoute()
                             + " active=" + lensDiagActiveId(result)
                             + " raw=" + captureStillRaw
                             + " size=" + (sr == null ? "?"
@@ -7722,7 +7491,7 @@ public class CameraActivity extends Activity {
         DngCreator creator = null;
         try {
             // Phase 6 Scheme A: the DNG's static metadata must describe
-            // the sensor that captured the pixels (the routed lens's,
+            // the sensor that captured the pixels (the active lens's,
             // not the logical camera's). Phase 6 orientation: the EXIF
             // orientation tag this file never had -- without it a
             // portrait DNG shows rotated -90° everywhere that displays

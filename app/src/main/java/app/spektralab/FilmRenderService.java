@@ -176,6 +176,47 @@ public final class FilmRenderService {
         }
     }
 
+    /** True when a render currently holds the gate (see
+     *  {@link #tryClaimRender}). The develop service polls this
+     *  before its scan so it waits for an editor export to finish
+     *  instead of failing its first frame (S-05). */
+    public static boolean isRendering() {
+        synchronized (RENDER_GATE) {
+            return rendering;
+        }
+    }
+
+    /** How many develop scans are currently running (S-13). The
+     *  shared engine must not be closed while a scan is in flight --
+     *  the scan renders through the bound engine. Guarded by
+     *  ENSURE_LOCK, the same lock that creates and unbinds the
+     *  engine, so a close racing a scan start cannot slip between
+     *  the check and the close. */
+    private static int scanCount = 0;
+
+    /** Mark a develop scan as running. Called by DevelopService
+     *  before its scan loop; balanced by {@link #releaseScan} on
+     *  every exit. */
+    public static void acquireScan() {
+        synchronized (ENSURE_LOCK) {
+            scanCount++;
+        }
+    }
+
+    /** Mark a develop scan as finished. */
+    public static void releaseScan() {
+        synchronized (ENSURE_LOCK) {
+            if (scanCount > 0) scanCount--;
+        }
+    }
+
+    /** True when a develop scan is currently running. */
+    public static boolean isScanActive() {
+        synchronized (ENSURE_LOCK) {
+            return scanCount > 0;
+        }
+    }
+
     // ------------------------------------------------------------------ self-healing bind
 
     /** The one engine-creation lock in this process. Every path that

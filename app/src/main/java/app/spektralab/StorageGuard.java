@@ -62,11 +62,15 @@ public final class StorageGuard {
 
     /** Estimated bytes one roll of this size costs: the average measured
      *  original size of the frames already shot, else the 80 MB fallback,
-     *  times the roll's nominal frame count. */
+     *  times the frames still to develop. A resume or re-develop only
+     *  renders the unfinished frames (finishedUri == null), so the
+     *  whole roll's nominal count overstates the cost (S-26). */
     public static long estimateRollBytes(FilmRollStore.FilmRoll roll) {
         long sum = 0;
         int measured = 0;
+        int remaining = 0;
         for (FilmRollStore.ShotFrame frame : roll.frames) {
+            if (frame.finishedUri == null) remaining++;
             if (frame.originalCleared || frame.originalPath == null
                     || frame.originalPath.isEmpty()) {
                 continue;
@@ -78,7 +82,7 @@ public final class StorageGuard {
         }
         final long perFrame = measured > 0
                 ? sum / measured : BYTES_PER_FRAME_FALLBACK;
-        return perFrame * Math.max(1, roll.size);
+        return perFrame * remaining;
     }
 
     /** True when the data partition can hold one more roll of this size.

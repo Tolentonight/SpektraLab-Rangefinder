@@ -158,22 +158,12 @@ public class DarkroomActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // Phase 4 (weather-develop): leaving mid-countdown aborts the
-        // develop and rolls the roll back to "待冲洗" (the countdown has
-        // produced nothing yet, so nothing is lost). Leaving mid-scan
-        // does not abort: frames are already rendering, and the service
-        // finishes them in the background.
-        // Multi-roll: only the roll this page is showing can be
-        // cancelled by leaving; another roll's develop keeps running.
-        final FilmRollStore.FilmRoll viewed = viewedRoll();
-        if (viewed != null
-                && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)
-                && viewed.rollId.equals(DevelopService.currentRollId)
-                && "developing".equals(DevelopService.phase)) {
-            cancelDevelop();
-            finish();
-            return;
-        }
+        // S-22: leaving no longer cancels the develop. The system back
+        // used to abort a countdown (and roll the roll back to 待冲洗)
+        // while the "← 返回" pill just left -- two exits, two meanings.
+        // Now both just leave: the service keeps the countdown/scan
+        // running in the background, and cancelling is the dedicated
+        // "取消" pill's job.
         super.onBackPressed();
     }
 
@@ -211,7 +201,14 @@ public class DarkroomActivity extends Activity {
                 && (!viewed.rollId.equals(DevelopService.currentRollId)
                 || (!"developing".equals(DevelopService.phase)
                 && !"scanning".equals(DevelopService.phase)))) {
-            DevelopService.start(this, viewed.rollId);
+            // S-26: do not auto-resume a develop the disk cannot hold.
+            // runDevelop would fail fast, but the user is on this page --
+            // say so here instead of starting a service that only fails.
+            if (!StorageGuard.hasRoomForRoll(this, viewed)) {
+                showStorageBlockSheet(viewed);
+            } else {
+                DevelopService.start(this, viewed.rollId);
+            }
         }
     }
 
@@ -802,6 +799,10 @@ public class DarkroomActivity extends Activity {
         confirm.setOnClickListener(v -> {
             v.performHapticFeedback(
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            // S-23: disable synchronously -- a double-tap used to call
+            // startDevelop twice (the service dedups it, but the sheet
+            // and the second start still ran).
+            confirm.setEnabled(false);
             sheet.hide();
             startDevelop();
         });

@@ -211,6 +211,11 @@ public final class FilmRollStore {
         public final String originalPath;
         /** Album Uri of the finished photo, null until this frame is scanned. */
         public String finishedUri;
+        /** Why this frame's last scan failed, null when it never failed
+         *  (S-17: a failed frame no longer stalls the whole roll -- the
+         *  scan records the reason and moves on, and a re-develop
+         *  retries every frame whose finishedUri is still null). */
+        public String failedReason;
         public final String seed;
         /** True once this frame's latent original has been deleted by the
          *  negatives manager. The finished photo in the album is untouched,
@@ -235,6 +240,7 @@ public final class FilmRollStore {
             j.put("frameIndex", frameIndex);
             j.put("originalPath", originalPath);
             j.put("finishedUri", finishedUri == null ? JSONObject.NULL : finishedUri);
+            j.put("failedReason", failedReason == null ? JSONObject.NULL : failedReason);
             j.put("seed", seed);
             j.put("originalCleared", originalCleared);
             return j;
@@ -249,6 +255,7 @@ public final class FilmRollStore {
                     j.isNull("finishedUri") ? null : j.optString("finishedUri", null),
                     j.optString("seed", ""));
             f.originalCleared = j.optBoolean("originalCleared", false);
+            f.failedReason = j.isNull("failedReason") ? null : j.optString("failedReason", null);
             return f;
         }
     }
@@ -772,9 +779,31 @@ public final class FilmRollStore {
         synchronized (LOCK) {
             final FilmRoll roll = getRollLocked(rollId);
             if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            // S-21: the roll is a state machine -- a blind assignment let
+            // a caller jump SHOOTING straight to DEVELOPED (or revive a
+            // DEVELOPED roll into DEVELOPING) with no error. The direct
+            // assignments in cutRoll / cancelDevelop / redevelop keep
+            // their own guards; this is the shared gate for the
+            // service path.
+            if (!roll.status.equals(status) && !isLegalRollTransition(roll.status, status)) {
+                throw new IllegalStateException("胶卷状态不能从 " + roll.status + " 变为 " + status + "。");
+            }
             roll.status = status;
             saveLocked(ctx);
         }
+    }
+
+    /** Legal roll transitions: shooting finishes to ready, ready
+     *  develops, developing finishes or cancels back to ready,
+     *  developed re-develops via ready. */
+    private static boolean isLegalRollTransition(String from, String to) {
+        if (STATUS_SHOOTING.equals(from)) return STATUS_READY_TO_DEVELOP.equals(to);
+        if (STATUS_READY_TO_DEVELOP.equals(from)) return STATUS_DEVELOPING.equals(to);
+        if (STATUS_DEVELOPING.equals(from)) {
+            return STATUS_DEVELOPED.equals(to) || STATUS_READY_TO_DEVELOP.equals(to);
+        }
+        if (STATUS_DEVELOPED.equals(from)) return STATUS_READY_TO_DEVELOP.equals(to);
+        return false;
     }
 
     public static void setDevelopEndsAt(Context ctx, String rollId, long endsAt) throws IOException {
@@ -1006,6 +1035,28 @@ public final class FilmRollStore {
             for (ShotFrame f : roll.frames) {
                 if (f.frameIndex == frameIndex) {
                     f.finishedUri = finishedUri;
+                    f.failedReason = null;
+                    saveLocked(ctx);
+                    return;
+                }
+            }
+            throw new IllegalStateException("第 " + frameIndex + " 张底片不存在。");
+        }
+    }
+
+    /** Record one frame's scan failure (S-17). The frame keeps its
+     *  finishedUri null, so a re-develop retries it; the reason is
+     *  kept so the darkroom can say why it failed instead of
+     *  leaving the roll stuck in DEVELOPING. */
+    public static void setFrameFailed(Context ctx, String rollId, int frameIndex, String reason)
+            throws IOException {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            final FilmRoll roll = getRollLocked(rollId);
+            if (roll == null) throw new IllegalStateException("胶卷不存在。");
+            for (ShotFrame f : roll.frames) {
+                if (f.frameIndex == frameIndex) {
+                    f.failedReason = reason;
                     saveLocked(ctx);
                     return;
                 }

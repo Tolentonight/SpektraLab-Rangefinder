@@ -491,11 +491,18 @@ public final class FilmDefects {
         try {
             final Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0,
                     bitmap.getWidth(), bitmap.getHeight(), m, true);
-            if (rotated == null) return null;
+            if (rotated == null) {
+                // The caller reassigns its local to the return value, so
+                // a null here would strand the input: recycle it here,
+                // like the success path below does.
+                bitmap.recycle();
+                return null;
+            }
             if (rotated != bitmap) bitmap.recycle();
             return rotated;
         } catch (Throwable t) {
             Log.w(TAG, "orientation normalize failed: " + t.getMessage());
+            bitmap.recycle();
             return null;
         }
     }

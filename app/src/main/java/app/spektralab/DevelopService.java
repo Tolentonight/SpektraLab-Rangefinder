@@ -428,6 +428,19 @@ public class DevelopService extends Service {
                 fail("本卷没有底片。");
                 return;
             }
+            // S-26: the auto-resume paths (null-intent restart, darkroom
+            // onResume) reach here without any storage check -- a roll
+            // that filled the disk mid-scan used to die frame by frame.
+            // Fail fast with a clear message instead.
+            if (!StorageGuard.hasRoomForRoll(this, roll)) {
+                final long free = StorageGuard.availableBytes(this);
+                final long need = StorageGuard.estimateRollBytes(roll);
+                final String shortfall = free >= 0
+                        ? FilmRollStore.formatSize(Math.max(0, need - free))
+                        : FilmRollStore.formatSize(need);
+                fail("存储空间不够冲洗本卷（还差约 " + shortfall + "）。清出空间后再开始。");
+                return;
+            }
             // Background retention: a cancel may have landed between the
             // worker starting and this read (restart race). If it did,
             // exit without flipping the roll back to DEVELOPING -- the
@@ -505,9 +518,41 @@ public class DevelopService extends Service {
             // countdown resumes by the clock). The finally releases on
             // every exit: normal finish, cancel, render failure, or
             // an exception escaping to the outer catch.
+            // S-05: the editor may be holding the render gate (an
+            // export in flight). The old code ran straight into the
+            // scan and the first frame threw "已有渲染在进行", failing
+            // the whole run. Wait for the gate instead, up to ~30 s,
+            // then fail with a clear message if it is still held.
+            if (FilmRenderService.isRendering()) {
+                updateNotification("等待编辑器导出完成…");
+                final long waitUntil = System.currentTimeMillis() + 30_000L;
+                while (FilmRenderService.isRendering()
+                        && System.currentTimeMillis() < waitUntil
+                        && !stopRequested) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+                if (stopRequested) {
+                    phase = "";
+                    requeueInterruptedRollAndDrain();
+                    return;
+                }
+                if (FilmRenderService.isRendering()) {
+                    fail("编辑器正在导出，请等它完成再开始冲洗。");
+                    return;
+                }
+            }
             acquireScanWakeLock();
+            // S-13: the scan renders through the shared bound engine.
+            // Hold the scan count so MainActivity.onDestroy does not
+            // close the engine under it; released in the finally below.
+            FilmRenderService.acquireScan();
             try {
                 final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
+                int failedCount = 0;
                 for (FilmRollStore.ShotFrame frame : frames) {
                     if (stopRequested) {
                         phase = "";
@@ -526,9 +571,19 @@ public class DevelopService extends Service {
                                 frame.seed, frame.frameIndex, roll.frames.size(),
                                 defectSettings);
                     } catch (Throwable t) {
-                        fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
-                                + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");
-                        return;
+                        // S-17: one frame's failure used to fail the whole
+                        // run and leave the roll stuck in DEVELOPING (a
+                        // deterministically bad frame -- a corrupt or
+                        // missing original -- could never be skipped).
+                        // Record the reason, count it, and move on: the
+                        // roll still finishes, and a re-develop retries
+                        // every frame whose finishedUri is still null.
+                        final String reason = "第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage() + "）";
+                        try {
+                            FilmRollStore.setFrameFailed(this, rollId, frame.frameIndex, reason);
+                        } catch (Throwable ignored) { }
+                        failedCount++;
+                        continue;
                     }
                     FilmRollStore.setFrameFinished(this, rollId, frame.frameIndex, out.toString());
                     scannedCount++;
@@ -542,8 +597,14 @@ public class DevelopService extends Service {
                 }
                 FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPED);
                 phase = "done";
-                updateNotificationFinal("本卷已出片，共 " + totalCount + " 张，去相册查看。");
+                if (failedCount > 0) {
+                    updateNotificationFinal("本卷已出片，共 " + scannedCount + " 张，"
+                            + failedCount + " 张失败（可在暗房重冲失败的底片）。");
+                } else {
+                    updateNotificationFinal("本卷已出片，共 " + totalCount + " 张，去相册查看。");
+                }
             } finally {
+                FilmRenderService.releaseScan();
                 releaseScanWakeLock();
             }
         } catch (Throwable t) {

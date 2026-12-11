@@ -6481,7 +6481,13 @@ public class MainActivity extends Activity {
             new java.util.LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(
                         java.util.Map.Entry<String, Bitmap> e) {
-                    return size() > 360;
+                    final boolean evict = size() > 360;
+                    // S-14: same as albumPrints -- recycle the dropped thumb.
+                    if (evict && size() > 1 && e.getValue() != null
+                            && !e.getValue().isRecycled()) {
+                        e.getValue().recycle();
+                    }
+                    return evict;
                 }
             };
     /** 一条后台线程的活：{key, edge, sharp}。清晰版插队，小图排队。 */
@@ -6733,7 +6739,11 @@ public class MainActivity extends Activity {
                     // a landscape ladder is 0.4 MB and a square one 0.9, so the
                     // old "72 of them" was up to 65 MB of bitmaps that only
                     // matter while the wall is zoomed in far enough to use them.
-                    return size() > 72 || softPrintBytes() > SOFT_BYTES;
+                    final boolean evict = size() > 72 || softPrintBytes() > SOFT_BYTES;
+                    // S-14: same as albumPrints -- the dropped ladder must
+                    // be recycled here, or every eviction leaks it.
+                    if (evict && size() > 1) recycleLadder(e.getValue());
+                    return evict;
                 }
             };
 
@@ -7098,6 +7108,21 @@ public class MainActivity extends Activity {
         return t;
     }
 
+    /** Recycle every bitmap in a soft ladder (S-14). Null-safe; skips
+     *  bitmaps that are already recycled. */
+    private static void recycleLadder(Bitmap[] a) {
+        if (a == null) return;
+        for (Bitmap b : a) if (b != null && !b.isRecycled()) b.recycle();
+    }
+
+    /** Recycle every value of a Bitmap map, then clear it (S-14: the
+     *  map's own clear() drops references without freeing pixels). */
+    private static void recycleAndClearBitmaps(java.util.Map<String, Bitmap> m) {
+        if (m == null) return;
+        for (Bitmap b : m.values()) if (b != null && !b.isRecycled()) b.recycle();
+        m.clear();
+    }
+
     private long albumPrintBytes() {
         long t = 0L;
         for (Bitmap b : albumPrints.values()) t += bitmapBytes(b);
@@ -7114,7 +7139,19 @@ public class MainActivity extends Activity {
             new java.util.LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(
                         java.util.Map.Entry<String, Bitmap> e) {
-                    return size() > ALBUM_HOLD || albumPrintBytes() > ALBUM_BYTES;
+                    final boolean evict = size() > ALBUM_HOLD
+                            || albumPrintBytes() > ALBUM_BYTES;
+                    if (evict && size() > 1 && e.getValue() != null
+                            && !e.getValue().isRecycled()) {
+                        // S-14: the map drops the eldest with no hook --
+                        // recycle it here, or every LRU eviction leaks a
+                        // full print. size() > 1 guarantees the eldest is
+                        // an older entry, not the one just put (a single
+                        // print is ~2.4 MB, far below ALBUM_BYTES, and
+                        // 1 > ALBUM_HOLD is false).
+                        e.getValue().recycle();
+                    }
+                    return evict;
                 }
             };
 
@@ -9662,7 +9699,9 @@ public class MainActivity extends Activity {
          * at 全览.
          */
         private void releaseSoft() {
-            if (!softPrints.isEmpty()) softPrints.clear();
+            // S-14: clear() drops the ladders without freeing them.
+            for (Bitmap[] a : softPrints.values()) recycleLadder(a);
+            softPrints.clear();
             if (!softAsked.isEmpty()) softAsked.clear();
             if (!softTries.isEmpty()) softTries.clear();
             synchronized (softQueue) { softQueue.clear(); }
@@ -12684,8 +12723,10 @@ public class MainActivity extends Activity {
             showErrorDialog("删不掉", "这个文件正被系统相册占着：\n" + describe(t));
             return;
         }
-        albumPrints.remove(e.key());
-        softPrints.remove(e.key());
+        // S-14: remove() drops the bitmaps without freeing them.
+        final Bitmap removedPrint = albumPrints.remove(e.key());
+        if (removedPrint != null && !removedPrint.isRecycled()) removedPrint.recycle();
+        recycleLadder(softPrints.remove(e.key()));
         for (int i = album.size() - 1; i >= 0; --i)
             if (album.get(i).key().equals(e.key())) album.remove(i);
         applyAlbum();
@@ -13543,16 +13584,24 @@ public class MainActivity extends Activity {
                 if (fails >= 2) runOnUiThread(() -> {
                     for (int i = album.size() - 1; i >= 0; --i)
                         if (album.get(i).key().equals(key)) album.remove(i);
-                    albumPrints.remove(key);
-                    softPrints.remove(key);
+                    // S-14: remove() drops the bitmaps without freeing them.
+                    final Bitmap removedPrint = albumPrints.remove(key);
+                    if (removedPrint != null && !removedPrint.isRecycled()) removedPrint.recycle();
+                    recycleLadder(softPrints.remove(key));
                     applyAlbum();
                 });
                 return;
             }
             synchronized (albumFails) { albumFails.remove(key); }
             runOnUiThread(() -> {
-                albumPrints.put(key, b);
-                if (sm != null) softPrints.put(key, sm);
+                // S-14: a re-decode for a key that already has a print
+                // replaces it -- recycle the old one (hdrPrints pattern).
+                final Bitmap oldPrint = albumPrints.put(key, b);
+                if (oldPrint != null && oldPrint != b && !oldPrint.isRecycled()) oldPrint.recycle();
+                if (sm != null) {
+                    final Bitmap[] oldSoft = softPrints.put(key, sm);
+                    if (oldSoft != null && oldSoft != sm) recycleLadder(oldSoft);
+                }
                 arrived.put(key, System.nanoTime());
                 if (lightDesk != null) lightDesk.invalidate();
                 // The wall repaints itself; a strip that is the only thing on
@@ -13625,8 +13674,14 @@ public class MainActivity extends Activity {
                         if (!b.isRecycled()) b.recycle();
                         return;
                     }
-                    albumPrints.put(e.key(), b);
-                    if (sm != null) softPrints.put(e.key(), sm);
+                    // S-14: a re-decode for a key that already has a
+                    // print replaces it -- recycle the old one.
+                    final Bitmap oldPrint = albumPrints.put(e.key(), b);
+                    if (oldPrint != null && oldPrint != b && !oldPrint.isRecycled()) oldPrint.recycle();
+                    if (sm != null) {
+                        final Bitmap[] oldSoft = softPrints.put(e.key(), sm);
+                        if (oldSoft != null && oldSoft != sm) recycleLadder(oldSoft);
+                    }
                     arrived.put(e.key(), System.nanoTime());
                     if (lightDesk != null) lightDesk.invalidate();
                     if (negMode) refreshNegThumb(e.key());
@@ -13969,7 +14024,8 @@ public class MainActivity extends Activity {
             // t=0 would blank the wall while it is still fading out. The desk is
             // gone at 820 ms, and the frame the editor is about to develop needs
             // these hundred-odd megabytes far more than the wall does.
-            if (albumPrints != null) albumPrints.clear();
+            // S-14: clear() drops the bitmaps without freeing them.
+            recycleAndClearBitmaps(albumPrints);
             if (lightDesk != null) lightDesk.releaseSoft();
             if (lightDesk != null) {
                 lightDesk.setScaleX(1f);
@@ -13978,7 +14034,8 @@ public class MainActivity extends Activity {
             }
             // 观片台那边的：台面上的清晰版、照片栏的小图（回来时按 ui/neg_layout 再摆）
             if (negDesk != null) negDesk.clearSpots();
-            negThumbs.clear();
+            // S-14: clear() drops the thumbs without freeing them.
+            recycleAndClearBitmaps(negThumbs);
             synchronized (negWork) { negWork.clear(); }
             crossing = false;
             // 背景装回 EdgeBackdrop（转场里它被换成了纯色），系统栏还给编辑器
@@ -14073,14 +14130,15 @@ public class MainActivity extends Activity {
         // it is about to develop. Dropping them here costs one re-decode when
         // the table comes back, which is a second, and is invisible next to the
         // process being killed for them.
-        if (albumPrints != null) albumPrints.clear();
+        // S-14: clear() drops the bitmaps without freeing them.
+        recycleAndClearBitmaps(albumPrints);
         if (lightDesk != null) {
             lightDesk.releaseSoft();
             // The half-float copies go with them: the editor wants the bytes.
             lightDesk.releaseHdr();
         }
         if (negDesk != null) negDesk.clearSpots();
-        negThumbs.clear();
+        recycleAndClearBitmaps(negThumbs);
         synchronized (negWork) { negWork.clear(); }
         syncRoomBars();
     }
@@ -15388,12 +15446,14 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             CrashTrail.markNow(this, "camera:open-thread");
             // Phase 6: light guard before opening the camera. Trimming
-            // the pool gives the camera's readers headroom, and it does
-            // not wait for an in-flight render to land -- the shutter
-            // path is separate, and blocking here would stall the tap.
+            // the pool gives the camera's readers headroom. It takes the
+            // render lock (S-06): a bare trim racing a render frees
+            // memory the render is using. The open runs on a background
+            // thread, so waiting out a render delays the camera, never
+            // the tap.
             final SpektraLabEngine existing = engine;
             if (existing != null) {
-                try { existing.trimPool(); } catch (Throwable ignored) { }
+                trimPoolLocked(existing);
             }
             final SpektraLabEngine engine;
             try {
@@ -15464,6 +15524,14 @@ public class MainActivity extends Activity {
                 }
                 FilmRenderService.bind(engine, maxImportPixels(), IMPORT_LONG_EDGE);
                 if (FilmRollStore.STATUS_DEVELOPING.equals(roll.status)) {
+                    // S-26: do not auto-resume a develop the disk cannot
+                    // hold -- runDevelop would fail fast, but the user is
+                    // not on the darkroom page to see it. Say so here.
+                    if (!StorageGuard.hasRoomForRoll(this, roll)) {
+                        runOnUiThread(() -> showInAppToast(
+                                "存储空间不够，冲洗已暂停；清出空间后去暗房继续。"));
+                        return;
+                    }
                     DevelopService.start(this, roll.rollId);
                 }
             } catch (Throwable ignored) {
@@ -30397,7 +30465,7 @@ public class MainActivity extends Activity {
                 if (++sinceTrim >= 6) {
                     sinceTrim = 0;
                     if (prefetchEngine != null) {
-                        try { prefetchEngine.trimPool(); } catch (Throwable ignored) { }
+                        trimPoolLocked(prefetchEngine);
                     }
                 }
                 if (thumb == null) {
@@ -35220,7 +35288,7 @@ public class MainActivity extends Activity {
                     // success, but a kill between export and album write
                     // still leaves one behind per frame.
                     if ((n.startsWith("fotu-") || n.startsWith("phase1-")
-                            || n.startsWith("defects-"))
+                            || n.startsWith("defects-") || n.startsWith("export_"))
                             && (n.endsWith(".jpg") || n.endsWith(".tif")))
                         f.delete();
                 }
@@ -35930,7 +35998,7 @@ public class MainActivity extends Activity {
             // and it surfaces as `cannot allocate Vulkan result pixels` ->
             // E-1003 even though the frame alone would have fit. The export
             // path already trims for exactly this reason.
-            try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+            trimPoolLocked(engine);
             recycleDroppedAfter(lastRenderedBitmap, null);
             lastRenderedBitmap = null;
             refreshPanelLocks();
@@ -36232,6 +36300,16 @@ public class MainActivity extends Activity {
             uiHandler.postDelayed(this::ensureShelfQueue, 600);
         } catch (Throwable t) {
             hideBusy();
+            // S-15: the staging buffer was allocated above; if
+            // openSession (or anything after the alloc) threw, the
+            // success path's free never ran and the buffer leaked.
+            // The engine already has its own copy once the session
+            // opened, so freeing here is safe on every failure.
+            if (sourcePixels != 0) {
+                SpektraLabEngine.freePixels(sourcePixels);
+                sourcePixels = 0;
+                sourcePixelsW = sourcePixelsH = 0;
+            }
             lastImportError = describeImportFailure(t);
             showErrorDialog("导入失败", lastImportError);
             try { DebugSink.text("import-failed", lastImportError); } catch (Throwable ignored) { }
@@ -36459,6 +36537,10 @@ public class MainActivity extends Activity {
      *         be rebuilt, in which case the caller shows the frame it has.
      */
     private boolean rebuildEngineAndReload(String why) {
+        // S-13: a develop scan renders through the shared engine; do
+        // not rebuild (close) it under the scan. The caller shows the
+        // frame it has.
+        if (FilmRenderService.isScanActive()) return false;
         final int idx = currentFrame;
         try {
             synchronized (renderMutex) {
@@ -36810,7 +36892,7 @@ public class MainActivity extends Activity {
                     // ~76 B/px of planes (3.8 GB); the previous session's pool
                     // is freed here rather than left for the allocator to run
                     // out against.
-                    try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+                    trimPoolLocked(engine);
                     Probe.log("import", "trimmed pool=" + Probe.pool(engine));
                     
                     // `film_stock` names a profile file: "" and "null" both make
@@ -37697,7 +37779,12 @@ public class MainActivity extends Activity {
         final int orientation = readOrientation(uri);
         try { DebugSink.text("exif", "orientation=" + orientation + " bitmap="
                 + bitmap.getWidth() + "x" + bitmap.getHeight()); } catch (Throwable ignored) { }
-        return rotateForOrientation(bitmap, orientation);
+        // The caller reassigns its variable to the return value, so a
+        // rotated copy would strand the input: recycle it here when
+        // the rotation built a new bitmap (S-19).
+        final Bitmap turned = rotateForOrientation(bitmap, orientation);
+        if (turned != bitmap) bitmap.recycle();
+        return turned;
     }
 
     /** The orientation tag as a matrix. 0 or negative means "unreadable". */
@@ -38847,6 +38934,22 @@ public class MainActivity extends Activity {
      * answers by killing the launcher. Trimming costs one re-allocation on the
      * next render, which is far cheaper than that.
      */
+    /** Trim one engine's pool under the render lock (S-06). Trimming
+     *  destroys device buffers; a bare trimPool() racing a render
+     *  frees memory the render is using. trimPoolIfBloated already
+     *  took the lock; the other call sites did not. The lock is
+     *  re-entrant, so calling this from inside a render's own
+     *  synchronized block is safe. Returns the freed bytes, 0 when
+     *  the engine is gone. */
+    private long trimPoolLocked(SpektraLabEngine e) {
+        synchronized (renderMutex) {
+            try {
+                if (e != null) return e.trimPool();
+            } catch (Throwable ignored) { }
+            return 0;
+        }
+    }
+
     private void trimPoolIfBloated() {
         if (engine == null) return;
         try {
@@ -44255,7 +44358,7 @@ public class MainActivity extends Activity {
                         if (session != null) { session.close(); session = null; }
                     }
                 }, 5000);
-                try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+                trimPoolLocked(engine);
                 // **The next frame starts from zero.** The decoded raw cache
                 // holds one frame's unpacked plane, and the heap still carries
                 // the last frame's bitmaps; six frames of that is what made the
@@ -44824,9 +44927,10 @@ public class MainActivity extends Activity {
                         // meter and every film render had it upright. The writer
                         // stamps orientation 1, so nothing downstream can undo it.
                         if (bmp != null) {
-                            final Bitmap turned = applyExifRotation(
+                            // applyExifRotation recycles the input when
+                            // it builds a rotated copy (S-19).
+                            bmp = applyExifRotation(
                                     android.net.Uri.fromFile(new java.io.File(path)), bmp);
-                            if (turned != bmp) { bmp.recycle(); bmp = turned; }
                         }
                     } else if (beforeBitmap != null) {
                         // A raw's 原图 *is* the engine's source frame, and that
@@ -44873,6 +44977,10 @@ public class MainActivity extends Activity {
                 final Uri outUri = writeExportFile(tmp,
                         "SpektraLab_ORIG_" + System.currentTimeMillis() + ".jpg", ".jpg", "image/jpeg");
                 final long bytes = tmp.length();
+                // Success: the bytes are in the album now; the staging
+                // file is debris (S-16 -- the failure path deletes it,
+                // the success path never did).
+                tmp.delete();
                 final long secs = Math.max(1, (nowMs() - t0) / 1000);
                 final String sizeLabel = String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0);
                 final String rawNote = rawSource ? " · RAW 工作尺寸" : "";
@@ -46341,8 +46449,11 @@ public class MainActivity extends Activity {
         try { CrashTrail.mark(this, "trim " + level); } catch (Throwable ignored) { }
         // **The pool first, every time.** `spk_trim_pool` returns the idle
         // device blocks; the session's own planes are not touched, so the
-        // canvas survives this.
-        try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+        // canvas survives this. S-06: under the render lock -- but never
+        // block the UI thread waiting out a render to trim it. A render
+        // in flight means the pool is its working set; skip the trim
+        // and let the next trim catch it.
+        if (!rendering) trimPoolLocked(engine);
         final int moderate = android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE;
         final int critical = android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL;
         if (level < moderate && level != critical) return;
@@ -46359,7 +46470,9 @@ public class MainActivity extends Activity {
         try { CrashTrail.mark(this, "trim low-memory"); } catch (Throwable ignored) { }
         try { stopPrefetch(); } catch (Throwable ignored) { }
         try { clearShelfCache(); } catch (Throwable ignored) { }
-        try { if (engine != null) engine.trimPool(); } catch (Throwable ignored) { }
+        // S-06: same as onTrimMemory -- under the lock, skipped while a
+        // render is in flight so the UI thread never waits it out.
+        if (!rendering) trimPoolLocked(engine);
     }
 
     @Override
@@ -46474,14 +46587,25 @@ public class MainActivity extends Activity {
         synchronized (renderMutex) {
             if (session != null) { session.close(); session = null; }
             if (engine != null) {
-                // Phase 6: the binding must go down with the engine.
-                // close() does not zero the handle, so a stale
-                // FilmRenderService binding would be adopted again by
-                // the next MainActivity as a live engine.
-                final SpektraLabEngine dead = engine;
-                engine.close();
-                engine = null;
-                FilmRenderService.unbindIf(dead);
+                // S-13: a develop scan in DevelopService renders through
+                // this same bound engine. Closing it here would pull the
+                // device out from under the scan mid-frame. Skip the
+                // close (and the unbind) while a scan is active -- the
+                // engine stays bound for the scan, and the next
+                // MainActivity adopts it via ensureEngine. Only our own
+                // reference is dropped.
+                if (!FilmRenderService.isScanActive()) {
+                    // Phase 6: the binding must go down with the engine.
+                    // close() does not zero the handle, so a stale
+                    // FilmRenderService binding would be adopted again by
+                    // the next MainActivity as a live engine.
+                    final SpektraLabEngine dead = engine;
+                    engine.close();
+                    engine = null;
+                    FilmRenderService.unbindIf(dead);
+                } else {
+                    engine = null;
+                }
             }
             // The source block is the app's largest allocation and has no
             // cleaner behind it; the engine took its own copy at `spk_open`.
