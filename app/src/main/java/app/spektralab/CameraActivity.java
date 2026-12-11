@@ -238,11 +238,12 @@ public class CameraActivity extends Activity {
     private float minFocusDistance = -1f;
     /** The minimum focus distance per zoom ratio, aligned with
      *  zoomRatios: the smallest LENS_INFO_MINIMUM_FOCUS_DISTANCE among
-     *  the physical lenses that can produce that ratio (a merged ratio
-     *  takes the minimum, so a fixed-focus lens in the merge disables
-     *  MF for that ratio rather than promising what it cannot do).
-     *  Null until resolveZoomLenses fills it; the logical camera's
-     *  value is the fallback. */
+     *  the lenses that can produce that ratio (a fixed-focus lens
+     *  reports 0 and disables MF for that ratio rather than promising
+     *  what it cannot do). A ratio no lens owns (2x/3x are HAL-zoom
+     *  stops) falls back to the main lens's value in
+     *  resolveZoomLenses. Null until resolveZoomLenses fills it; the
+     *  logical camera's value is the fallback. */
     private float[] zoomMinFocus;
     /** The tap-focus lock: the AF/AE metering rectangles of the last
      *  successful tap, in active-array coordinates, or null when no
@@ -273,16 +274,22 @@ public class CameraActivity extends Activity {
     private float tapDownX;
     private float tapDownY;
     private long tapDownMs;
-    /** Material You: zoom ratios on the one logical rear camera (Google
-     *  Camera style). mainId is the CDD primary rear camera (lowest
-     *  numeric rear id); zoomRatios are the physical lenses behind it
-     *  as ratios to the main lens (e.g. {0.6, 1, 5}), with matching
-     *  zoomLabels ("0.6×", "1×", "5×"). No camera switching any more:
-     *  the zoom is CONTROL_ZOOM_RATIO when the device offers it,
-     *  otherwise a SCALER_CROP_REGION on the logical camera. The
-     *  ratios come from every rear physical lens, not just the logical
-     *  camera's focal list -- several OEMs report a single focal for
-     *  the logical camera, which left build #37 with a lone "1×".
+    /** Four focal segments, Snapseed style, on the one logical rear
+     *  camera. mainId is the CDD primary rear camera (lowest numeric
+     *  rear id). zoomRatios are [widest, 1, 2, 3], where widest is the
+     *  widest equivalent focal the device reports divided by the
+     *  reference focal (Xiaomi 15: 14.3 / 23.1 = 0.619); a device with
+     *  no ultrawide has [1, 2, 3]. zoomLabels are the 35 mm equivalent
+     *  focals in millimetres ("14mm", "23mm", "46mm", "69mm" on a
+     *  Xiaomi 15), computed at runtime from ratio x refFocal -- never
+     *  hardcoded, so another device's refFocal moves every label with
+     *  it. No camera switching any more: the zoom is
+     *  CONTROL_ZOOM_RATIO when the device offers it, otherwise a
+     *  SCALER_CROP_REGION on the logical camera, and the HAL itself
+     *  decides which physical lens takes the shot. The ratios come
+     *  from every rear physical lens, not just the logical camera's
+     *  focal list -- several OEMs report a single focal for the
+     *  logical camera, which left build #37 with a lone "1×".
      *  zoomFactor is the ratio actually applied. */
     private String mainId;
     private float[] zoomRatios = {1f};
@@ -332,16 +339,12 @@ public class CameraActivity extends Activity {
     /** Phase 6: serialises lens-diag file writes (main thread for the
      *  header, camera thread for the switch/still lines). */
     private static final Object LENS_DIAG_LOCK = new Object();
-    /** Phase 6 Scheme A: the lens behind each zoom segment, aligned
-     *  with zoomRatios. zoomPhysicalIds[i] is the physical camera id
-     *  of mainId that segment routes to (null when the segment has no
-     *  physical lens -- the logical camera itself, or a lens only
-     *  reachable another way). zoomDirectIds[i] is a standalone rear
-     *  camera id whose focal matches the segment (only when there is
-     *  no physical id); that lens is reached by opening the camera
-     *  directly, never through the logical camera. Both are built in
-     *  resolveZoomLenses from the equivalent focals -- never hardcoded
-     *  ids or ratios. */
+    /** Four-segment design: the segment -> lens map is gone -- every
+     *  segment is the logical camera with HAL zoom, so both arrays are
+     *  always all null. They stay allocated (and stay in the five
+     *  parallel arrays) so the clip / reachability / clamp machinery
+     *  keeps working unchanged: a null entry simply means "no lens
+     *  behind this segment". Never hardcoded ids or ratios. */
     private String[] zoomPhysicalIds;
     private String[] zoomDirectIds;
     /** Phase 6 Scheme A: the physical id the current session routes
@@ -1930,14 +1933,13 @@ public class CameraActivity extends Activity {
     }
 
     /** Phase 6: grey out the segments the device cannot use. A
-     *  segment with no lens behind it and no HAL zoom to reach it
-     *  (sub-1x with no zoom-ratio range, or outside the range) stays
-     *  visible (never hidden) so the layout does not shift, and a tap
-     *  explains instead of selecting. The 1x anchor is never greyed:
-     *  it is the camera itself, and the clip keeps it even when the
-     *  HAL range starts above it. Phase 6 Scheme A: a routed segment
-     *  is never greyed (routing bypasses the HAL range -- a 0.6x
-     *  ultra-wide on a device with no zoom-ratio range now works). */
+     *  segment with no HAL zoom to reach it (sub-1x with no zoom-ratio
+     *  range, or outside the range) stays visible (never hidden) so the
+     *  layout does not shift, and a tap explains instead of selecting.
+     *  The 1x anchor is never greyed: it is the camera itself, and the
+     *  clip keeps it even when the HAL range starts above it.
+     *  Four-segment design: no segment routes, so reachability is
+     *  purely the HAL range (see segmentReachable). */
     private void syncZoomDisabledSegments() {
         if (zoomSwitch == null) return;
         final boolean[] disabled = new boolean[zoomRatios.length];
@@ -2119,13 +2121,14 @@ public class CameraActivity extends Activity {
         syncSettingsSheet();
     }
 
-    /** Switch the zoom ratio (Google Camera style). Phase 6 Scheme A:
-     *  the ratio goes to the lens behind the segment -- the session
-     *  is routed to that physical lens (see switchLensForZoom), or
-     *  the lens is opened directly, or the HAL zoom below is the only
-     *  switch this device offers. A tap mid-capture is refused: the
-     *  lens switch rebuilds the session, and rebuilding under a
-     *  capture in flight would lose the shot. */
+    /** Switch the zoom ratio (Google Camera style). Four-segment
+     *  design: a segment switch only changes the ratio -- the session
+     *  is never rebuilt and no physical lens is ever specified; the
+     *  scheduled preview refresh below re-issues the request with the
+     *  new ratio on the same logical session, and the HAL itself
+     *  decides which physical lens takes the shot. A tap mid-capture
+     *  is refused: the shot in flight must keep the ratio it started
+     *  with. */
     private void setZoomRatio(float ratio) {
         if (rendering) {
             Toast.makeText(getApplicationContext(), "拍摄中，稍后再切镜头",
@@ -2177,57 +2180,20 @@ public class CameraActivity extends Activity {
         scheduleZoomRefresh();
     }
 
-    /** Phase 6 Scheme A: move the session to the lens behind the
-     *  current zoomFactor. Three ways to reach a lens, in order:
-     *  route the open session to a physical lens of the logical
-     *  camera (SessionConfiguration + setPhysicalCameraId); open a
-     *  standalone rear camera directly (one attempt, see
-     *  tryDirectOpenLens); or stay on the logical camera with HAL
-     *  zoom. A switch to the lens already behind the shot is a
-     *  no-op -- only the preview refresh below re-issues the
-     *  request. Runs on the main thread. */
+    /** Four-segment design: a segment switch only changes the zoom
+     *  ratio -- nothing to do here. The ratio was already stored by
+     *  setZoomRatio, and the scheduled preview refresh re-issues the
+     *  request with the new CONTROL_ZOOM_RATIO (or crop region below
+     *  API 30) on the same logical session, like Open Camera's zoom
+     *  slider; the HAL itself decides which physical lens takes the
+     *  shot. Routing a session to a physical lens on an already-open
+     *  device errored the Xiaomi HAL on every switch (builds
+     *  #111/#112), so the routing machinery (rebuildSessionForLens
+     *  and friends) is no longer called from here; it is kept,
+     *  uncalled, for a later cleanup pass. Runs on the main thread. */
     private void switchLensForZoom() {
-        final int idx = segmentIndexForRatio(zoomFactor);
-        final String physical = idx >= 0 && zoomPhysicalIds != null
-                && idx < zoomPhysicalIds.length ? zoomPhysicalIds[idx] : null;
-        final String direct = idx >= 0 && zoomDirectIds != null
-                && idx < zoomDirectIds.length ? zoomDirectIds[idx] : null;
-        if (physical != null && physical.equals(routedPhysicalId)
-                && directCameraId == null) return;
-        if (direct != null && direct.equals(directCameraId)) return;
-        if (physical == null && direct == null
-                && routedPhysicalId == null && directCameraId == null) return;
-        if (directCameraId != null || direct != null) {
-            // A direct camera is open for another segment, or the
-            // target is a direct camera: reopen from scratch.
-            // startCamera tries the direct open for the target
-            // segment first, else the logical camera.
-            closeCamera();
-            startCamera();
-            return;
-        }
-        if (physical != null && canRoute()) {
-            rebuildSessionForLens(physical);
-            return;
-        }
-        // Diagnostic build (threshold test): the target is a test
-        // ratio (2.7x / 3.0x / 5.0x) with no lens behind it. Do NOT
-        // rebuild the session -- just change the ratio and let the
-        // scheduled preview refresh re-issue the request on the
-        // current session, like Open Camera's zoom slider. The
-        // session stays on whatever lens it had, so a threshold
-        // reading is only valid when the switch starts from the
-        // logical camera (1x); the lens-diag route field shows which
-        // lens was behind the shot. Remove after the test.
-        if (idx >= 0 && isThresholdTestRatio(zoomRatios[idx])) {
-            return;
-        }
-        // No routable lens (or routing unavailable on this API level):
-        // the logical session with HAL zoom. Unroute if a route is
-        // active, so the next request does not carry a stale lens.
-        if (routedPhysicalId != null) {
-            rebuildSessionForLens(null);
-        }
+        // Intentionally empty: zoomFactor is already stored, and the
+        // preview refresh applies it.
     }
 
     /** Phase 6 Scheme A: true when a physical-lens session can be
@@ -2268,14 +2234,13 @@ public class CameraActivity extends Activity {
      *  range there is no sub-1x: the HAL cannot switch lenses, and a
      *  crop can only zoom in.
      *
-     * <p>Phase 6 Scheme A: the snap is against the raw ratio, not the
-     *  HAL-clamped one -- a routed 0.6x behind a 1..10 HAL range would
+     * <p>Four-segment design: the snap is against the raw ratio, not
+     *  the HAL-clamped one -- a 0.6x behind a 1..10 HAL range would
      *  otherwise clamp to 1.0 first and snap to the wrong segment.
-     *  A routed segment is a snap candidate whatever the HAL range
-     *  says (routing bypasses it); an unrouted one must be in range
-     *  (same 0.05 window as the clip). For unrouted segments the
-     *  result is unchanged: the nearest in-range entry to an
-     *  out-of-range ratio is the same as to its clamped value. */
+     *  No segment routes any more, so every candidate must be in
+     *  range (same 0.05 window as the clip); the nearest in-range
+     *  entry to an out-of-range ratio is the same as to its clamped
+     *  value. */
     private float clampZoom(float ratio) {
         float lo = 1f;
         float hi = maxZoom > 1f ? maxZoom : 1f;
@@ -2289,10 +2254,10 @@ public class CameraActivity extends Activity {
             float bestDiff = Float.MAX_VALUE;
             for (int i = 0; i < zoomRatios.length; i++) {
                 final float r = zoomRatios[i];
-                final boolean routable = zoomPhysicalIds != null
-                        && i < zoomPhysicalIds.length
-                        && zoomPhysicalIds[i] != null;
-                if (!routable && (r < lo - 0.05f || r > hi + 0.05f)) continue;
+                // Four-segment design: no segment routes, so every
+                // candidate must be inside the HAL range (same 0.05
+                // window as the clip).
+                if (r < lo - 0.05f || r > hi + 0.05f) continue;
                 final float d = Math.abs(r - ratio);
                 if (d < bestDiff) {
                     bestDiff = d;
@@ -3049,16 +3014,12 @@ public class CameraActivity extends Activity {
                 final java.util.HashSet<String> seen =
                         new java.util.HashSet<>();
                 collectEquivFocals(manager, mainId, equivs, seen);
-                // Phase 6 Scheme A: the segment -> lens map, built
-                // from the same focals. physicalEquiv is mainId's own
-                // physical lenses (routable through the logical
-                // camera); standaloneEquiv is any other rear camera
-                // (reachable only by opening it directly). mainId
-                // itself is in neither -- it IS the logical camera.
-                final java.util.LinkedHashMap<String, Float> physicalEquiv =
-                        new java.util.LinkedHashMap<>();
-                final java.util.LinkedHashMap<String, Float> standaloneEquiv =
-                        new java.util.LinkedHashMap<>();
+                // Four-segment design: the equivalent focals are still
+                // collected from every rear lens (logical camera, its
+                // physical lenses, standalone rear cameras) -- the
+                // reference focal and the widest focal both come from
+                // this list -- but no segment -> lens map is built any
+                // more: no segment is routed to a physical lens.
                 // Physical-camera characteristics need API 29+:
                 // getCameraCharacteristics on a physical id is not
                 // legal on 28 (the call throws), so the guard is Q,
@@ -3075,8 +3036,6 @@ public class CameraActivity extends Activity {
                         if (physical != null) {
                             for (String pid : physical) {
                                 collectEquivFocals(manager, pid, equivs, seen);
-                                final Float e = firstEquivFocal(manager, pid);
-                                if (e != null) physicalEquiv.put(pid, e);
                             }
                         }
                     } catch (Throwable ignored) {
@@ -3093,11 +3052,6 @@ public class CameraActivity extends Activity {
                             continue;
                         }
                         collectEquivFocals(manager, id, equivs, seen);
-                        if (!id.equals(mainId)
-                                && !physicalEquiv.containsKey(id)) {
-                            final Float e = firstEquivFocal(manager, id);
-                            if (e != null) standaloneEquiv.put(id, e);
-                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -3115,105 +3069,62 @@ public class CameraActivity extends Activity {
                     // Phase 6 lens diagnosis: the reference the target
                     // lookup measures ratios against.
                     lensDiagRefFocal = ref;
-                    final java.util.TreeSet<Float> ratios =
-                            new java.util.TreeSet<>();
+                    // Four segments, Snapseed style: the widest focal
+                    // the device reports (ultrawide / ref -- Xiaomi 15:
+                    // 14.3 / 23.1 = 0.619), then fixed 1x / 2x / 3x
+                    // stops. The ratios are only ever sent to the HAL
+                    // as CONTROL_ZOOM_RATIO (API 30+) or a crop region
+                    // (below 30) -- no segment is routed to a physical
+                    // lens and no session is ever rebuilt for a switch,
+                    // so the HAL itself decides which physical lens
+                    // takes the shot. A 3x stop is the telephoto on a
+                    // device whose HAL switches there; on one whose HAL
+                    // does not, it is a main-camera digital zoom --
+                    // graceful, never forced. The 2.6x native-telephoto
+                    // segment is gone: the HAL would not engage the
+                    // telephoto at 2.57 by ratio, and forcing it by
+                    // routing errored the device (builds #111/#112).
+                    final java.util.ArrayList<Float> segments =
+                            new java.util.ArrayList<>();
+                    float widest = Float.MAX_VALUE;
                     for (float e : equivs) {
-                        final float r = e / ref;
-                        if (r > 0.05f) ratios.add(r);
+                        if (e < widest) widest = e;
                     }
-                    if (!ratios.isEmpty()) {
-                        // Merge ratios within 5% (the same lens reported twice).
-                        final java.util.ArrayList<Float> merged =
-                                new java.util.ArrayList<>();
-                        for (float r : ratios) {
-                            if (!merged.isEmpty()
-                                    && Math.abs(r - merged.get(merged.size() - 1))
-                                    / merged.get(merged.size() - 1) < 0.05f) continue;
-                            merged.add(r);
+                    if (widest / ref < 0.95f) segments.add(widest / ref);
+                    segments.add(1f);
+                    segments.add(2f);
+                    segments.add(3f);
+                    final int n = segments.size();
+                    zoomRatios = new float[n];
+                    zoomLabels = new String[n];
+                    // No routing anywhere: every segment is the
+                    // logical camera with HAL zoom. The arrays stay
+                    // allocated (all null) so the clip / reachability
+                    // / clamp machinery keeps working unchanged -- a
+                    // null entry simply means "no lens behind this
+                    // segment".
+                    zoomPhysicalIds = new String[n];
+                    zoomDirectIds = new String[n];
+                    zoomMinFocus = new float[n];
+                    for (int i = 0; i < n; i++) {
+                        final float r = segments.get(i);
+                        zoomRatios[i] = r;
+                        zoomLabels[i] = focalLabel(r, ref);
+                        float mf = minFocusForRatio(manager, ids, r, ref);
+                        if (mf <= 0f && !anyLensForRatio(equivs, r, ref)) {
+                            // No lens owns this ratio (2x/3x are HAL-zoom
+                            // stops, not lenses): manual focus still
+                            // needs a limit, so fall back to the main
+                            // lens's -- the shot is usually on the main
+                            // camera, and the HAL clamps a distance the
+                            // active lens cannot reach. Without this,
+                            // MF would be dead on 2x/3x. A lens that
+                            // owns the ratio but is fixed-focus still
+                            // reports 0 and still disables MF -- the
+                            // fallback only fires when no lens matches.
+                            mf = minFocusForRatio(manager, ids, 1f, ref);
                         }
-                        zoomRatios = new float[merged.size()];
-                        zoomLabels = new String[merged.size()];
-                        // Phase 6 Scheme A: each segment remembers the
-                        // lens behind it -- a physical id of mainId
-                        // first (routable), a standalone rear camera
-                        // second (direct-open only), neither when the
-                        // segment is the logical camera itself or a
-                        // ratio no lens owns (HAL zoom only).
-                        zoomPhysicalIds = new String[merged.size()];
-                        zoomDirectIds = new String[merged.size()];
-                        for (int i = 0; i < merged.size(); i++) {
-                            final float r = merged.get(i);
-                            zoomRatios[i] = r;
-                            zoomLabels[i] = CameraSettings.zoomLabel(r);
-                            zoomPhysicalIds[i] =
-                                    findIdForRatio(physicalEquiv, r, ref);
-                            if (zoomPhysicalIds[i] == null) {
-                                zoomDirectIds[i] =
-                                        findIdForRatio(standaloneEquiv, r, ref);
-                            }
-                        }
-                        // Per-ratio MF support: the smallest minimum-focus
-                        // distance among the rear cameras that can produce
-                        // each ratio (see minFocusForRatio). A fixed-focus
-                        // lens in a merged ratio reports 0 and disables MF
-                        // for that ratio.
-                        zoomMinFocus = new float[merged.size()];
-                        for (int i = 0; i < merged.size(); i++) {
-                            zoomMinFocus[i] = minFocusForRatio(
-                                    manager, ids, merged.get(i), ref);
-                        }
-                        // Diagnostic build (threshold test): append
-                        // unrouted test ratios 2.7x / 3.0x / 5.0x. They
-                        // have no physical or direct lens (null/null),
-                        // so switching to one never rebuilds the
-                        // session -- it only sends CONTROL_ZOOM_RATIO
-                        // on the logical camera (see switchLensForZoom).
-                        // The still's active physical id then reveals
-                        // the HAL's telephoto-switch threshold. A test
-                        // ratio already in the table (a real 5x lens)
-                        // is skipped, so no segment is duplicated.
-                        // Remove after the test.
-                        final java.util.ArrayList<Float> testToAdd =
-                                new java.util.ArrayList<>();
-                        for (float r : new float[]{2.7f, 3.0f, 5.0f}) {
-                            boolean dup = false;
-                            for (float m : merged) {
-                                if (Math.abs(m - r) < 0.05f) {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if (!dup) testToAdd.add(r);
-                        }
-                        if (!testToAdd.isEmpty()) {
-                            final int base = merged.size();
-                            final int n = base + testToAdd.size();
-                            final float[] ratios2 = new float[n];
-                            final String[] labels2 = new String[n];
-                            final float[] focus2 = new float[n];
-                            final String[] physical2 = new String[n];
-                            final String[] direct2 = new String[n];
-                            System.arraycopy(zoomRatios, 0, ratios2, 0, base);
-                            System.arraycopy(zoomLabels, 0, labels2, 0, base);
-                            System.arraycopy(zoomMinFocus, 0, focus2, 0, base);
-                            System.arraycopy(zoomPhysicalIds, 0, physical2, 0, base);
-                            System.arraycopy(zoomDirectIds, 0, direct2, 0, base);
-                            for (int j = 0; j < testToAdd.size(); j++) {
-                                final float r = testToAdd.get(j);
-                                ratios2[base + j] = r;
-                                labels2[base + j] =
-                                        CameraSettings.zoomLabel(r);
-                                focus2[base + j] = minFocusForRatio(
-                                        manager, ids, r, ref);
-                                physical2[base + j] = null;
-                                direct2[base + j] = null;
-                            }
-                            zoomRatios = ratios2;
-                            zoomLabels = labels2;
-                            zoomMinFocus = focus2;
-                            zoomPhysicalIds = physical2;
-                            zoomDirectIds = direct2;
-                        }
+                        zoomMinFocus[i] = mf;
                     }
                 }
             }
@@ -3278,12 +3189,11 @@ public class CameraActivity extends Activity {
      * never empty and syncAllControls' 0.05-tolerance search always
      * finds the stored value (clampZoom snaps to the table; see there).
      *
-     * <p>Phase 6 Scheme A: a segment that routes to a physical lens
-     * is never clipped by the HAL range -- routing bypasses the HAL
-     * zoom entirely, so a 0.6x ultra-wide behind a 1..10 range is
-     * still a real lens. Only unroutable segments are clipped to the
-     * range (see segmentReachable). All five parallel arrays move
-     * together, so the segment -> lens map survives the clip.
+     * <p>Four-segment design: every segment is HAL zoom on the
+     *  logical camera (no routing), so a segment outside the HAL range
+     *  is clipped (see segmentReachable). All five parallel arrays move
+     *  together, so the labels, focus limits and (null) lens ids stay
+     *  aligned with the ratios.
      */
     private void clipZoomRatiosToRange() {
         if (zoomRatioRange == null || zoomRatios == null
@@ -3322,19 +3232,12 @@ public class CameraActivity extends Activity {
         zoomDirectIds = direct;
     }
 
-    /** Phase 6 Scheme A: true when a zoom segment can actually be
-     *  used. A segment that routes to a physical lens is reachable
-     *  whatever the HAL zoom range says (routing bypasses it); a
-     *  segment with a standalone camera id is reachable through the
-     *  direct-open fallback (or HAL zoom if that fails); otherwise
-     *  the HAL zoom range decides (with the same 0.05 tolerance as
-     *  the clip), and with no range only 1x and above are reachable
-     *  -- the crop path can only zoom in, never out. */
+    /** Four-segment design: true when a zoom segment can actually be
+     *  used. Every segment is HAL zoom on the logical camera now (no
+     *  routing), so the HAL zoom range decides (with the same 0.05
+     *  tolerance as the clip), and with no range only 1x and above
+     *  are reachable -- the crop path can only zoom in, never out. */
     private boolean segmentReachable(int i) {
-        if (zoomPhysicalIds != null && i < zoomPhysicalIds.length
-                && zoomPhysicalIds[i] != null) return true;
-        if (zoomDirectIds != null && i < zoomDirectIds.length
-                && zoomDirectIds[i] != null) return true;
         final float r = zoomRatios[i];
         if (zoomRatioRange != null) {
             return r >= zoomRatioRange.getLower() - 0.05f
@@ -3366,13 +3269,29 @@ public class CameraActivity extends Activity {
         return -1;
     }
 
-    /** Diagnostic build: true for the temporary threshold-test
-     *  ratios (2.7x / 3.0x / 5.0x), which have no lens behind them.
-     *  Remove after the test. */
-    private boolean isThresholdTestRatio(float ratio) {
-        return Math.abs(ratio - 2.7f) < 0.05f
-                || Math.abs(ratio - 3.0f) < 0.05f
-                || Math.abs(ratio - 5.0f) < 0.05f;
+    /** Focal-length segment label, Snapseed style: the 35 mm equivalent
+     *  focal of the segment, computed at runtime from its ratio and the
+     *  reference focal -- "14mm", "23mm", "46mm", "69mm" on a Xiaomi 15
+     *  (ref 23.1 mm). Never hardcoded: another device's refFocal moves
+     *  every label with it. Falls back to the ratio label when the
+     *  inputs are unusable (cannot happen from resolveZoomLenses). */
+    private static String focalLabel(float ratio, float refFocal) {
+        if (ratio <= 0f || refFocal <= 0f) {
+            return CameraSettings.zoomLabel(ratio);
+        }
+        return Math.round(ratio * refFocal) + "mm";
+    }
+
+    /** True when some reported equivalent focal gives {@code ratio}
+     *  (same 5% window as the old lens merge) -- i.e. a real lens owns
+     *  the segment, as opposed to a fixed HAL-zoom stop like 2x/3x. */
+    private static boolean anyLensForRatio(
+            java.util.ArrayList<Float> equivs, float ratio, float ref) {
+        if (equivs == null || ref <= 0f) return false;
+        for (float e : equivs) {
+            if (Math.abs(e / ref - ratio) / ratio < 0.05f) return true;
+        }
+        return false;
     }
 
     /**
@@ -3947,10 +3866,10 @@ public class CameraActivity extends Activity {
      *  active array otherwise. Below 1x the HAL is on the ultra-wide
      *  lens, whose field is wider than the main sensor -- the full
      *  array is the honest approximation there. The tap-focus
-     *  rectangle is computed inside this rect. Phase 6 Scheme A: the
-     *  crop is relative to the active lens (see effectiveZoomRatio)
-     *  and inside that lens's active array (repointed by
-     *  applyLensCaps), so the tap lands on the right sensor. */
+     *  rectangle is computed inside this rect. Four-segment design:
+     *  the crop is relative to the stored ratio (see
+     *  effectiveZoomRatio) inside the logical camera's active array,
+     *  so the tap lands on the right sensor. */
     private Rect currentCropRect() {
         if (activeArray == null) return null;
         final float z = effectiveZoomRatio();
@@ -4013,12 +3932,11 @@ public class CameraActivity extends Activity {
             // API 30+: let the HAL do the zoom, including below 1x --
             // it switches to the ultra-wide physical lens itself. A crop
             // region can only zoom in, never out, so it is not set here.
-            // Phase 6 Scheme A: when the session is routed to a
-            // physical lens, the lens IS the zoom -- only the ratio
-            // relative to that lens's native focal goes to the HAL
-            // (1.0 on the segment itself); the absolute ratio would
-            // zoom twice. On the logical camera the effective ratio
-            // is the stored ratio, so this branch is unchanged there.
+            // Four-segment design: no session is ever routed, so the
+            // effective ratio is always the stored ratio (see
+            // effectiveZoomRatio); the HAL decides which physical lens
+            // takes the shot, and a 3x the HAL will not switch for is
+            // simply a main-camera digital zoom.
             final float z = effectiveZoomRatio();
             final float clamped = Math.max(zoomRatioRange.getLower(),
                     Math.min(zoomRatioRange.getUpper(), z));
@@ -4980,7 +4898,13 @@ public class CameraActivity extends Activity {
         }
     }
 
-    /** fix111: phase 1 of a lens rebuild. Validates the target
+    /** Four-segment design: NOT CALLED any more -- segment switching
+     *  is ratio-only (see switchLensForZoom) and the camera always
+     *  opens unrouted, so no rebuild is ever started. Kept, uncalled,
+     *  for a later cleanup pass; the D3 no-release line inside
+     *  runRebuildSecondHalf stays as a harmless fallback.
+     *
+     *  fix111: phase 1 of a lens rebuild. Validates the target
      *  lens, drops the fallback reader, then stops and closes the
      *  old session -- and STOPS there. The teardown of the old
      *  session's Surfaces/readers and the new session build are
@@ -5303,44 +5227,22 @@ public class CameraActivity extends Activity {
             // range clipped to 4x, a 0.6x with no range), so the next
             // launch, the editor and the shot disagreed about the lens.
             CameraSettings.setZoomRatio(this, zoomFactor);
-            // Phase 6 Scheme A: the lens behind the stored zoom. A
-            // standalone camera is tried directly first; a failure (or
-            // an already-failed id) falls through to the logical
-            // camera below.
-            final int lensIdx = segmentIndexForRatio(zoomFactor);
-            final String targetPhysical = lensIdx >= 0
-                    && zoomPhysicalIds != null
-                    && lensIdx < zoomPhysicalIds.length
-                    ? zoomPhysicalIds[lensIdx] : null;
-            final String targetDirect = targetPhysical == null
-                    && lensIdx >= 0 && zoomDirectIds != null
-                    && lensIdx < zoomDirectIds.length
-                    ? zoomDirectIds[lensIdx] : null;
-            if (targetDirect != null && tryDirectOpenLens(targetDirect)) return;
+            // Four-segment design: the camera always opens as the
+            // plain logical camera -- no physical routing, no direct
+            // open. The focal segments are only zoom ratios; the HAL
+            // switches lenses itself. routedPhysicalId stays null for
+            // the whole visit.
             characteristics = manager.getCameraCharacteristics(cameraId);
-            // The caps follow the camera being opened: a return from a
-            // directly opened camera must not leave that camera's caps
-            // behind (see the direct-open callback, which reads its own).
+            // The caps follow the camera being opened.
             readCaps(manager, cameraId);
             final Integer sensor =
                     characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = sensor == null ? 0 : sensor;
-            // Phase 6 Scheme A: route the session to the lens behind
-            // the stored zoom (if routable on this API level); the
-            // readers and the per-lens caps follow that lens, so a
-            // physical stream never asks the HAL for a size its lens
-            // cannot take.
             routedPhysicalId = null;
             routedLensChars = null;
             routedFallbackTried = false;
-            if (targetPhysical != null && canRoute()) {
-                routedPhysicalId = targetPhysical;
-                routedLensChars = lensCharacteristicsFor(targetPhysical);
-            }
-            final CameraCharacteristics lensChars =
-                    routedLensChars != null ? routedLensChars : characteristics;
-            applyLensCaps(lensChars);
-            if (!buildStillReaders(lensChars)) {
+            applyLensCaps(characteristics);
+            if (!buildStillReaders(characteristics)) {
                 showErrorAndFinish("这台设备没有可用的相机输出。");
                 return;
             }
