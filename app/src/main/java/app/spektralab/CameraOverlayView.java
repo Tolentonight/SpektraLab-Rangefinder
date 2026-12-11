@@ -12,10 +12,10 @@ import android.view.View;
 /**
  * The viewfinder overlay -- guides and the level indicator.
  *
- * <p>Material You restyle: flat, no glow, no amber. The grid is white
- * with a dark halo, so it reads on any scene (a flat onSurface line
- * vanished at night); the level line and centre dot are the
- * theme primary; the angle badge is an inverseSurface pill with
+ * <p>Material You restyle: flat, no glow, no amber. The grid is the
+ * skin's frameLine with a dark halo, so it reads on any scene (a flat
+ * onSurface line vanished at night); the level line and centre dot are
+ * the skin's levelLine; the angle badge is an inverseSurface pill with
  * inverseOnSurface text.
  *
  * <p>Phase 4: a rangefinder-style edge gradient shadow (vignette)
@@ -315,13 +315,17 @@ public class CameraOverlayView extends View {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1));
 
-        // --- grid: white with a dark halo, so it reads on any scene.
-        // The old flat onSurface line vanished against a dark night
-        // scene (build #51 feedback). White alone would vanish against
-        // a bright sky, so each line is drawn twice: a 3dp dark halo
-        // underneath and a 1dp white core on top. No scene sampling
-        // needed, no lag, contrast in every light. ---
+        // --- grid: frame-line colour with a dark halo, so it reads on
+        // any scene. The old flat onSurface line vanished against a
+        // dark night scene (build #51 feedback). White alone would
+        // vanish against a bright sky, so each line is drawn twice: a
+        // 3dp dark halo underneath and a 1dp frame-line core on top.
+        // No scene sampling needed, no lag, contrast in every light.
+        // The core colour is the skin's frameLine (white by default;
+        // the custom palette and workshop skins can set it). ---
         if (gridMode != GRID_OFF) {
+            final int frameLine = theme instanceof TactileTheme
+                    ? ((TactileTheme) theme).frameLine : 0xCCFFFFFF;
             final float[] cuts = gridMode == GRID_GOLDEN
                     ? new float[]{0.382f, 0.618f}
                     : new float[]{1f / 3f, 2f / 3f};
@@ -330,21 +334,31 @@ public class CameraOverlayView extends View {
                 paint.setStrokeWidth(dp(3));
                 canvas.drawLine(w * c, 0, w * c, h, paint);
                 canvas.drawLine(0, h * c, w, h * c, paint);
-                paint.setColor(0xCCFFFFFF);
+                paint.setColor(frameLine);
                 paint.setStrokeWidth(dp(1));
                 canvas.drawLine(w * c, 0, w * c, h, paint);
                 canvas.drawLine(0, h * c, w, h * c, paint);
             }
         }
 
-        // --- level line (flat primary, centre dot, angle badge) ---
+        // --- level line (flat levelLine colour, centre dot, angle badge) ---
         // Phase 6: green while the roll is level (see LEVEL_OK_COLOR);
         // the line and the dot share this colour, so one change covers
         // both. The switch is instant -- no animation, so the green
-        // reads as a state, not a transition.
+        // reads as a state, not a transition. The level colour is the
+        // skin's levelLine (its own field, so changing it never touches
+        // the film card border, which reads accent).
         if (levelEnabled) {
-            final int level = levelOk ? LEVEL_OK_COLOR
-                    : theme != null ? theme.primary : 0xFFFFFFFF;
+            final int level;
+            if (levelOk) {
+                level = LEVEL_OK_COLOR;
+            } else if (theme instanceof TactileTheme) {
+                level = ((TactileTheme) theme).levelLine;
+            } else if (theme != null) {
+                level = theme.primary;
+            } else {
+                level = 0xFFFFFFFF;
+            }
             final float cx = w / 2f;
             final float cy = h / 2f;
             final float half = w * 0.3f;

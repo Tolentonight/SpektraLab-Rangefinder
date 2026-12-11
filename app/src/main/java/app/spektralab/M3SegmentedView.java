@@ -228,6 +228,26 @@ public class M3SegmentedView extends View {
                     h - stroke), radii, Path.Direction.CW);
             fillPaint.setColor(t.primaryContainer);
             canvas.drawPath(p, fillPaint);
+
+            // Pop celebration: a thick black border on the selected
+            // segment plus two small star sparkles and a dot at its
+            // top-right corner. Only when the skin sets panelPattern
+            // (Pop); every other skin keeps the plain M3 fill.
+            if (t instanceof TactileTheme
+                    && ((TactileTheme) t).panelPattern) {
+                strokePaint.setColor(0xFF111111);
+                strokePaint.setStrokeWidth(dp(2.5f));
+                canvas.drawPath(p, strokePaint);
+                strokePaint.setStrokeWidth(dp(STROKE_DP));
+                fillPaint.setColor(0xFF111111);
+                final float sx = right - dp(14f);
+                final float sy = dp(11f);
+                canvas.drawPath(starPath(sx, sy, dp(5f)), fillPaint);
+                canvas.drawPath(starPath(sx - dp(11f), sy + dp(7f),
+                        dp(3f)), fillPaint);
+                canvas.drawCircle(sx - dp(4f), sy + dp(12f), dp(1.5f),
+                        fillPaint);
+            }
         }
 
         // Dividers: 1dp outlineVariant between segments, skipped next to
@@ -319,6 +339,23 @@ public class M3SegmentedView extends View {
             default:
                 return super.onTouchEvent(event);
         }
+    }
+
+    /** A 4-point star (sparkle) path centred at (cx, cy) with outer
+     *  radius r -- the Pop selected-segment flourish. */
+    private static Path starPath(float cx, float cy, float r) {
+        final float inner = r * 0.32f;
+        final Path p = new Path();
+        for (int i = 0; i < 8; i++) {
+            final double a = Math.PI / 4 * i - Math.PI / 2;
+            final float rr = (i % 2 == 0) ? r : inner;
+            final float x = cx + (float) (Math.cos(a) * rr);
+            final float y = cy + (float) (Math.sin(a) * rr);
+            if (i == 0) p.moveTo(x, y);
+            else p.lineTo(x, y);
+        }
+        p.close();
+        return p;
     }
 
     private float dp(float v) {

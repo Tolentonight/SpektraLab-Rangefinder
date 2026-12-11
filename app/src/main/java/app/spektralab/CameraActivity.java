@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Outline;
 import android.view.ViewOutlineProvider;
@@ -16,7 +17,9 @@ import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -57,14 +60,19 @@ import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup.LayoutParams;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import app.spektralab.engine.FotuFilm;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -93,6 +101,26 @@ import java.util.List;
 public class CameraActivity extends Activity {
 
     private static final int REQUEST_CAMERA_PERMISSION = 1;
+    /** The file picker result for a workshop skin import
+     *  (ACTION_OPEN_DOCUMENT, application/json). */
+    private static final int REQUEST_IMPORT_SKIN = 9001;
+
+    /** The skin list container in the settings sheet: a vertical list
+     *  of rows (built-ins first, then installed workshop skins),
+     *  rebuilt whenever the sheet opens or the list changes. */
+    private LinearLayout skinListContainer;
+    /** The custom-palette rows container in the settings sheet (the
+     *  four adjustable colours), rebuilt with the skin list. */
+    private LinearLayout customPaletteContainer;
+    /** The colour picker sheet (custom palette): HSV board + hex
+     *  input, opened from a custom-palette row. */
+    private M3SheetView colorPickerSheet;
+    private HsvColorPickerView colorPickerView;
+    /** The picker preview swatch background (setColor to update). */
+    private GradientDrawable colorPickerPreviewBg;
+    private EditText colorPickerHex;
+    /** Which custom colour the picker is editing (0..3), or -1. */
+    private int colorPickerIndex = -1;
 
     /** Phase 2 linkage: the result extra carrying the finished photo's album
      *  Uri back to MainActivity, which opens it in the editor. Realistic
@@ -531,8 +559,6 @@ public class CameraActivity extends Activity {
      *  prototype's speeds (AUTO, 1/2000, 1/500, 1/125, 1/30, 1/8) on
      *  tap. */
     private TextView shutterSpeedButton;
-    /** The skin segmented control in the settings sheet. */
-    private M3SegmentedView skinSegmented;
     /** The shutter-sound timbre segmented control in the settings
      *  sheet. */
     private M3SegmentedView timbreSegmented;
@@ -2321,6 +2347,25 @@ public class CameraActivity extends Activity {
     /** Re-tint the page from the current skin. The sheets are hidden
      *  and rebuilt on next open, so they never hold stale colours. */
     private void applyTheme() {
+        retintPage();
+        if (settingsSheet != null && settingsSheet.isShowing()) {
+            settingsSheet.hide();
+            settingsBuilt = false;
+        }
+        if (colorPickerSheet != null && colorPickerSheet.isShowing()) {
+            colorPickerSheet.hide();
+        }
+        if (filmSheet != null && filmSheet.isShowing()) filmSheet.hide();
+        syncAllControls();
+        refreshRollUi();
+    }
+
+    /** Re-tints the camera page from the current skin without closing
+     *  any sheet. applyTheme() calls this for a full re-theme; the
+     *  custom colour picker also calls it, so a saved custom colour
+     *  shows on the page at once while the settings sheet stays open
+     *  for the next colour. */
+    private void retintPage() {
         theme = TactileTheme.load(this);
         if (rootView != null) rootView.setBackgroundColor(theme.surface);
         applySystemBars();
@@ -2331,7 +2376,18 @@ public class CameraActivity extends Activity {
             final GradientDrawable housingBg = new GradientDrawable();
             housingBg.setColor(theme.surfaceContainer);
             housingBg.setCornerRadius(dp(22));
-            finderHousing.setBackground(housingBg);
+            if (theme.panelPattern) {
+                // Pop: halftone dots over the panel. The dots are a
+                // print texture, so they sit above the solid panel
+                // colour in a LayerDrawable; every other skin keeps
+                // the plain GradientDrawable.
+                finderHousing.setBackground(new LayerDrawable(
+                        new Drawable[]{housingBg,
+                                new HalftoneDotsDrawable(this, 0x1A000000,
+                                        16f, 1.3f)}));
+            } else {
+                finderHousing.setBackground(housingBg);
+            }
         }
         if (evDial != null) evDial.setTheme(theme);
         if (evReadout != null) evReadout.setTextColor(theme.onSurfaceVariant);
@@ -2351,13 +2407,6 @@ public class CameraActivity extends Activity {
         if (previewWindow != null) previewWindow.setTheme(theme);
         if (shutterView != null) shutterView.setTheme(theme);
         if (filmWindow != null) filmWindow.setTheme(theme);
-        if (settingsSheet != null && settingsSheet.isShowing()) {
-            settingsSheet.hide();
-            settingsBuilt = false;
-        }
-        if (filmSheet != null && filmSheet.isShowing()) filmSheet.hide();
-        syncAllControls();
-        refreshRollUi();
     }
 
     /** Tint the system bars to the theme surface and set the icon
@@ -2531,22 +2580,46 @@ public class CameraActivity extends Activity {
         intensityLp.bottomMargin = dp(8);
         content.addView(intensityRow, intensityLp);
 
-        // Skins: Haze / Forest / Leica (the prototype's three). Picking
-        // one re-themes the camera page at once (applyTheme closes this
-        // sheet; the page behind is already in the new skin).
+        // Skins: a vertical list -- the five built-ins (Haze / Forest /
+        // Leica / Pop / 自定义) first, then any installed workshop
+        // skins. Picking one re-themes the camera page at once
+        // (applyTheme closes this sheet; the page behind is already in
+        // the new skin). A list, not a segmented control: the list is
+        // dynamic (workshop installs add rows) and a row can carry a
+        // delete button, which a segmented control cannot.
         content.addView(sectionTitle("机身皮肤"));
-        skinSegmented = new M3SegmentedView(this);
-        skinSegmented.setTheme(theme);
-        skinSegmented.setLabels(TactileTheme.SKIN_LABELS);
-        skinSegmented.setOnSelectedListener(i -> {
-            TactileTheme.setSkin(this, TactileTheme.SKINS[i]);
-            buzz(15);
-            applyTheme();
-        });
-        final LinearLayout.LayoutParams skinLp =
-                new LinearLayout.LayoutParams(-1, dp(40));
-        skinLp.bottomMargin = dp(4);
-        content.addView(skinSegmented, skinLp);
+        skinListContainer = new LinearLayout(this);
+        skinListContainer.setOrientation(LinearLayout.VERTICAL);
+        buildSkinList(skinListContainer);
+        content.addView(skinListContainer);
+
+        // Custom palette: the four adjustable colours of the 自定义
+        // skin (switch / chassis / viewfinder frame lines / level
+        // line). Each row opens the HSV picker; the rows show the
+        // stored colours and stay live even when another skin is
+        // active, so the user can tune before switching.
+        content.addView(sectionTitle("自定义调色"));
+        customPaletteContainer = new LinearLayout(this);
+        customPaletteContainer.setOrientation(LinearLayout.VERTICAL);
+        buildCustomPaletteRows(customPaletteContainer);
+        content.addView(customPaletteContainer);
+
+        // Creative workshop: import a skin file. The picker hands back
+        // a JSON file; it is validated and installed by
+        // onActivityResult, never by this row.
+        content.addView(sectionTitle("创意工坊"));
+        content.addView(settingRow("从文件导入外观",
+                "提交 .spektra-skin.json，自动安装为新皮肤", importPill()));
+        final TextView workshopNote = new TextView(this);
+        workshopNote.setText("外观文件只保存在本机，不联网。已安装的外观"
+                + "在皮肤列表里可以删除；删掉正在用的外观会回到 Haze。");
+        workshopNote.setTextSize(12);
+        workshopNote.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams noteLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        noteLp.topMargin = dp(2);
+        noteLp.bottomMargin = dp(8);
+        content.addView(workshopNote, noteLp);
 
         // Mechanical shutter sound: on/off + timbre. The three sounds
         // are CC0 (see docs/SHUTTER_SOUNDS.md); picking a timbre plays
@@ -2702,9 +2775,11 @@ public class CameraActivity extends Activity {
             soundSwitch.setChecked(
                     CameraSettings.getShutterSound(this), false);
         }
-        if (skinSegmented != null) {
-            skinSegmented.setSelected(TactileTheme.skinIndex(
-                    TactileTheme.getSkin(this)));
+        if (skinListContainer != null) {
+            buildSkinList(skinListContainer);
+        }
+        if (customPaletteContainer != null) {
+            buildCustomPaletteRows(customPaletteContainer);
         }
         final boolean soundOn = CameraSettings.getShutterSound(this);
         if (timbreSegmented != null) {
@@ -2727,6 +2802,434 @@ public class CameraActivity extends Activity {
     private void syncDefectIntensityLabel(int intensity) {
         if (defectIntensityLabel != null) {
             defectIntensityLabel.setText("瑕疵强度 · " + intensity + "%");
+        }
+    }
+
+    // ---- Skins: list, custom palette, workshop import ----
+
+    /** Rebuilds the skin list rows: the five built-ins, then the
+     *  installed workshop skins (name order). The selected row is
+     *  highlighted; workshop rows carry a delete button. */
+    private void buildSkinList(LinearLayout parent) {
+        parent.removeAllViews();
+        final String current = TactileTheme.getSkin(this);
+        final String[] ids = TactileTheme.allSkinIds(this);
+        final String[] labels = TactileTheme.allSkinLabels(this);
+        for (int i = 0; i < ids.length; i++) {
+            final String id = ids[i];
+            parent.addView(skinRow(id, labels[i], id.equals(current),
+                    !TactileTheme.isBuiltin(id)));
+        }
+    }
+
+    private LinearLayout skinRow(final String id, final String label,
+            boolean selected, boolean workshop) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? theme.primaryContainer
+                : theme.surfaceContainer);
+        bg.setCornerRadius(dp(16));
+        row.setBackground(bg);
+        final TactileTheme skinTheme = TactileTheme.forSkin(this, id);
+        row.addView(skinSwatch(new int[]{skinTheme.surface,
+                skinTheme.panelActive, skinTheme.accent}));
+        final TextView labelView = new TextView(this);
+        labelView.setText(label);
+        labelView.setTextSize(14);
+        if (selected) {
+            labelView.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+        }
+        labelView.setTextColor(selected ? theme.onPrimaryContainer
+                : theme.onSurface);
+        final LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        labelView.setLayoutParams(labelLp);
+        row.addView(labelView);
+        if (selected) {
+            final TextView check = new TextView(this);
+            check.setText("✓");
+            check.setTextSize(16);
+            check.setTextColor(theme.onPrimaryContainer);
+            check.setPadding(dp(4), 0, dp(4), 0);
+            row.addView(check);
+        }
+        if (workshop) {
+            final TextView del = new TextView(this);
+            del.setText("删除");
+            del.setTextSize(12);
+            del.setTextColor(theme.error);
+            del.setPadding(dp(8), dp(4), dp(8), dp(4));
+            del.setOnClickListener(v -> confirmDeleteSkin(id, label));
+            row.addView(del);
+        }
+        row.setOnClickListener(v -> {
+            TactileTheme.setSkin(this, id);
+            buzz(15);
+            applyTheme();
+        });
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /** Three small colour dots (chassis / switch / accent) as a skin's
+     *  swatch. */
+    private LinearLayout skinSwatch(int[] colors) {
+        final LinearLayout sw = new LinearLayout(this);
+        sw.setOrientation(LinearLayout.HORIZONTAL);
+        for (int c : colors) {
+            final View dot = new View(this);
+            final GradientDrawable bg = new GradientDrawable();
+            bg.setColor(c);
+            bg.setShape(GradientDrawable.OVAL);
+            dot.setBackground(bg);
+            final LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(dp(10), dp(10));
+            lp.rightMargin = dp(4);
+            dot.setLayoutParams(lp);
+            sw.addView(dot);
+        }
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-2, -2);
+        lp.rightMargin = dp(10);
+        sw.setLayoutParams(lp);
+        return sw;
+    }
+
+    /** Deletes an installed workshop skin (confirm first). If the skin
+     *  in use is deleted, the camera falls back to Haze. */
+    private void confirmDeleteSkin(final String id, final String label) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除外观")
+                .setMessage("删除「" + label + "」吗？已安装的文件会被移除。")
+                .setPositiveButton("删除", (d, w) -> {
+                    final boolean wasCurrent =
+                            id.equals(TactileTheme.getSkin(this));
+                    WorkshopSkinStore.delete(this, id);
+                    if (wasCurrent) {
+                        TactileTheme.setSkin(this, TactileTheme.SKIN_HAZE);
+                        applyTheme();
+                    } else if (skinListContainer != null) {
+                        buildSkinList(skinListContainer);
+                    }
+                    Toast.makeText(getApplicationContext(),
+                            "已删除「" + label + "」", Toast.LENGTH_SHORT)
+                            .show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** Rebuilds the four custom-palette rows (one per adjustable
+     *  colour): title, current-colour swatch, hex value. Tapping a row
+     *  opens the colour picker. */
+    private void buildCustomPaletteRows(LinearLayout parent) {
+        parent.removeAllViews();
+        for (int i = 0; i < TactileTheme.CUSTOM_TITLES.length; i++) {
+            parent.addView(customColorRow(i));
+        }
+    }
+
+    private LinearLayout customColorRow(final int index) {
+        final LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.surfaceContainer);
+        bg.setCornerRadius(dp(16));
+        row.setBackground(bg);
+        final TextView labelView = new TextView(this);
+        labelView.setText(TactileTheme.CUSTOM_TITLES[index]);
+        labelView.setTextSize(14);
+        labelView.setTextColor(theme.onSurface);
+        final LinearLayout.LayoutParams labelLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        labelView.setLayoutParams(labelLp);
+        row.addView(labelView);
+        final View swatch = new View(this);
+        final GradientDrawable swBg = new GradientDrawable();
+        swBg.setColor(TactileTheme.getCustomColor(this, index));
+        swBg.setCornerRadius(dp(6));
+        swatch.setBackground(swBg);
+        final LinearLayout.LayoutParams swLp =
+                new LinearLayout.LayoutParams(dp(28), dp(28));
+        swLp.rightMargin = dp(10);
+        swatch.setLayoutParams(swLp);
+        row.addView(swatch);
+        final TextView hexView = new TextView(this);
+        hexView.setText(toHex(TactileTheme.getCustomColor(this, index)));
+        hexView.setTextSize(13);
+        hexView.setTextColor(theme.onSurfaceVariant);
+        row.addView(hexView);
+        row.setOnClickListener(v -> showColorPicker(index));
+        final LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    /** Opens the colour picker sheet for one custom colour: an HSV
+     *  board (hue bar + saturation/value square) and a hex input. The
+     *  picker live-updates the preview; "完成" saves the colour. */
+    private void showColorPicker(final int index) {
+        colorPickerIndex = index;
+        final int current = TactileTheme.getCustomColor(this, index);
+        if (colorPickerSheet == null) {
+            colorPickerSheet = new M3SheetView(this);
+        }
+        colorPickerSheet.setTheme(theme);
+        final ScrollView scroll = new ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(this);
+        title.setText(TactileTheme.CUSTOM_TITLES[index]);
+        title.setTextSize(16);
+        title.setTextColor(theme.onSurface);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        final LinearLayout.LayoutParams titleLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        title.setLayoutParams(titleLp);
+        header.addView(title);
+        final TextView done = tonalPill("完成");
+        done.setOnClickListener(v -> {
+            final int color = colorPickerView.getColor();
+            TactileTheme.setCustomColor(this, colorPickerIndex, color);
+            colorPickerSheet.hide();
+            if (customPaletteContainer != null) {
+                buildCustomPaletteRows(customPaletteContainer);
+            }
+            // If the custom skin is in use, the new colour shows on
+            // the camera page at once (retint only -- the settings
+            // sheet stays open for the next colour).
+            if (TactileTheme.SKIN_CUSTOM.equals(
+                    TactileTheme.getSkin(this))) {
+                retintPage();
+                syncAllControls();
+            }
+        });
+        header.addView(done);
+        content.addView(header);
+
+        // Preview swatch + hex readout (live while dragging).
+        final LinearLayout previewRow = new LinearLayout(this);
+        previewRow.setOrientation(LinearLayout.HORIZONTAL);
+        previewRow.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout.LayoutParams previewLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        previewLp.topMargin = dp(14);
+        previewLp.bottomMargin = dp(10);
+        previewRow.setLayoutParams(previewLp);
+        final View preview = new View(this);
+        colorPickerPreviewBg = new GradientDrawable();
+        colorPickerPreviewBg.setColor(current);
+        colorPickerPreviewBg.setCornerRadius(dp(8));
+        preview.setBackground(colorPickerPreviewBg);
+        final LinearLayout.LayoutParams pvLp =
+                new LinearLayout.LayoutParams(dp(40), dp(40));
+        pvLp.rightMargin = dp(12);
+        preview.setLayoutParams(pvLp);
+        previewRow.addView(preview);
+        final TextView hexReadout = new TextView(this);
+        hexReadout.setText(toHex(current));
+        hexReadout.setTextSize(15);
+        hexReadout.setTextColor(theme.onSurface);
+        previewRow.addView(hexReadout);
+        content.addView(previewRow);
+
+        colorPickerView = new HsvColorPickerView(this);
+        colorPickerView.setColor(current);
+        colorPickerView.setOnColorChangedListener(color -> {
+            colorPickerPreviewBg.setColor(color);
+            hexReadout.setText(toHex(color));
+            if (colorPickerHex != null) {
+                colorPickerHex.setText(toHex(color));
+            }
+        });
+        content.addView(colorPickerView,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        // Hex input: type #RRGGBB (or #AARRGGBB) and tap 应用.
+        final LinearLayout hexRow = new LinearLayout(this);
+        hexRow.setOrientation(LinearLayout.HORIZONTAL);
+        hexRow.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout.LayoutParams hexRowLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        hexRowLp.topMargin = dp(14);
+        hexRow.setLayoutParams(hexRowLp);
+        colorPickerHex = new EditText(this);
+        colorPickerHex.setHint("#RRGGBB");
+        colorPickerHex.setText(toHex(current));
+        colorPickerHex.setTextSize(14);
+        colorPickerHex.setTextColor(theme.onSurface);
+        colorPickerHex.setHintTextColor(theme.onSurfaceVariant);
+        colorPickerHex.setSingleLine(true);
+        colorPickerHex.setInputType(
+                android.text.InputType.TYPE_CLASS_TEXT);
+        final LinearLayout.LayoutParams hexLp =
+                new LinearLayout.LayoutParams(0,
+                        LayoutParams.WRAP_CONTENT, 1f);
+        hexLp.rightMargin = dp(10);
+        colorPickerHex.setLayoutParams(hexLp);
+        hexRow.addView(colorPickerHex);
+        final TextView apply = tonalPill("应用");
+        apply.setOnClickListener(v -> {
+            final String text = colorPickerHex.getText() == null ? ""
+                    : colorPickerHex.getText().toString().trim();
+            final Integer parsed = parseHexColor(text);
+            if (parsed == null) {
+                Toast.makeText(getApplicationContext(),
+                        "颜色格式不对，用 #RRGGBB（例如 #E30613）",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            colorPickerView.setColor(parsed);
+            colorPickerPreviewBg.setColor(parsed);
+            hexReadout.setText(toHex(parsed));
+        });
+        hexRow.addView(apply);
+        content.addView(hexRow);
+
+        final TextView note = new TextView(this);
+        note.setText("拖动色板取色，或直接输入十六进制颜色。点“完成”保存。");
+        note.setTextSize(12);
+        note.setTextColor(theme.onSurfaceVariant);
+        final LinearLayout.LayoutParams noteLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        noteLp.topMargin = dp(12);
+        content.addView(note, noteLp);
+
+        scroll.addView(content);
+        colorPickerSheet.setContent(scroll);
+        colorPickerSheet.show((android.view.ViewGroup) rootView);
+    }
+
+    /** The workshop import pill ("选择文件") in the settings sheet. */
+    private TextView importPill() {
+        final TextView pill = tonalPill("选择文件");
+        pill.setOnClickListener(v -> launchSkinImport());
+        return pill;
+    }
+
+    /** Opens the system file picker for a workshop skin file
+     *  (ACTION_OPEN_DOCUMENT, application/json). No new permission:
+     *  the picker grants one-off read access to the chosen file. */
+    private void launchSkinImport() {
+        final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/json");
+        try {
+            startActivityForResult(intent, REQUEST_IMPORT_SKIN);
+        } catch (Throwable t) {
+            Toast.makeText(getApplicationContext(),
+                    "本机没有可用的文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode,
+            Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_IMPORT_SKIN) return;
+        if (resultCode != RESULT_OK || data == null
+                || data.getData() == null) {
+            return;
+        }
+        final Uri uri = data.getData();
+        final String text;
+        try {
+            final ByteArrayOutputStream out =
+                    new ByteArrayOutputStream();
+            try (InputStream in =
+                    getContentResolver().openInputStream(uri)) {
+                if (in == null) {
+                    Toast.makeText(getApplicationContext(), "读不到这个文件",
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                final byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > 1024 * 1024) {
+                        Toast.makeText(getApplicationContext(),
+                                "文件过大（超过 1MB）", Toast.LENGTH_SHORT)
+                                .show();
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            text = out.toString("UTF-8");
+        } catch (Throwable t) {
+            Toast.makeText(getApplicationContext(),
+                    "读文件失败：" + t.getMessage(), Toast.LENGTH_SHORT)
+                    .show();
+            return;
+        }
+        final String error = WorkshopSkinStore.install(this, text);
+        if (error != null) {
+            // The store's message already says which field or colour
+            // value is wrong -- show it as-is, not a bare "文件无效".
+            Toast.makeText(getApplicationContext(), "导入失败：" + error,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String name = "";
+        String label = "";
+        try {
+            final JSONObject json = new JSONObject(text);
+            name = json.optString("name", "");
+            label = json.optString("label", name);
+        } catch (Throwable ignored) {
+            // install() already validated the JSON; this cannot fail.
+        }
+        TactileTheme.setSkin(this, name);
+        buzz(15);
+        applyTheme();
+        Toast.makeText(getApplicationContext(),
+                "已安装「" + label + "」，正在使用", Toast.LENGTH_SHORT).show();
+    }
+
+    /** "#RRGGBB" (opaque) or "#AARRGGBB", upper-case hex. */
+    private static String toHex(int color) {
+        if ((color >>> 24) == 0xFF) {
+            return String.format(java.util.Locale.US, "#%06X",
+                    color & 0xFFFFFF);
+        }
+        return String.format(java.util.Locale.US, "#%08X", color);
+    }
+
+    private static final java.util.regex.Pattern HEX_COLOR_PATTERN =
+            java.util.regex.Pattern.compile(
+                    "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$");
+
+    /** Parses "#RRGGBB" / "#AARRGGBB"; null when the text is not a
+     *  legal hex colour. */
+    private static Integer parseHexColor(String text) {
+        if (text == null || !HEX_COLOR_PATTERN.matcher(text).matches()) {
+            return null;
+        }
+        try {
+            return Color.parseColor(text);
+        } catch (Throwable t) {
+            return null;
         }
     }
 
