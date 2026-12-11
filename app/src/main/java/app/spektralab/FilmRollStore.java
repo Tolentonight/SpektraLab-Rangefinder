@@ -390,16 +390,17 @@ public final class FilmRollStore {
         rolls.clear();
         final File f = indexFile(ctx);
         if (!f.exists()) return;
-        final String text = readFile(f);
         try {
-            loadIndexText(text);
+            loadIndexText(readFile(f));
             return;
-        } catch (JSONException e) {
+        } catch (JSONException | IOException e) {
             // Phase 6: fall back to rolls.json.bak, written by saveLocked
-            // before every rename. Only when the backup is corrupt too
-            // does the load throw. A truncated read (IOException) still
-            // throws directly -- the fallback is for bad JSON, not for a
-            // missing file.
+            // after every successful save. Only when the backup is corrupt
+            // too does the load throw. (v1 audit M-28: a truncated main
+            // read used to throw directly without trying the backup;
+            // the backup is the last good index, so it is tried the
+            // same way -- and a failed fallback still throws the
+            // original error below, so no corrupt state is adopted.)
             final File bak = new File(f.getParentFile(), INDEX + ".bak");
             if (bak.exists()) {
                 rolls.clear();
@@ -460,20 +461,30 @@ public final class FilmRollStore {
                 }
             }
         }
-        // Phase 6: before the rename, copy the previous index to
-        // rolls.json.bak, so a corrupt rolls.json can fall back to the
-        // last good one instead of losing all five rolls at once (see
-        // loadLocked). A failed backup never fails the save itself. The
-        // .bak is a runtime file and is never committed.
-        if (dst.exists()) {
-            try {
-                copyFile(dst, new File(dir, INDEX + ".bak"));
-            } catch (Throwable t) {
-                Log.w(TAG, "rolls.json backup failed, saving anyway: " + t);
-            }
-        }
         if (!tmp.renameTo(dst)) {
             throw new IOException("胶卷记录保存失败（rename）");
+        }
+        // Phase 6 (v1 audit S-07): the backup is updated only after
+        // the main save succeeds, and only from the new, known-good
+        // content. The old code copied the previous rolls.json into
+        // .bak BEFORE the rename -- so the self-heal in loadLocked
+        // (which calls saveLocked to rewrite a corrupt rolls.json)
+        // first overwrote the good backup with the corrupt file it
+        // was healing from, and a crash before the rename then left
+        // both files corrupt. A failed backup never fails the save
+        // itself. The .bak is a runtime file and is never committed.
+        // (M-28) The backup is written through its own tmp file +
+        // fsync + rename, not a direct copyFile overwrite: a kill
+        // mid-copy used to leave a torn .bak behind.
+        try {
+            final File bakTmp = new File(dir, INDEX + ".bak.tmp");
+            copyFile(dst, bakTmp);
+            if (!bakTmp.renameTo(new File(dir, INDEX + ".bak"))) {
+                bakTmp.delete();
+                throw new IOException("rolls.json backup rename failed");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "rolls.json backup failed, saving anyway: " + t);
         }
     }
 

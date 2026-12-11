@@ -39,6 +39,11 @@
          which is exempt from the Android 13 POST_NOTIFICATIONS request. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <!-- Phase 6 (v1 audit S-18): the develop scan holds a
+         PARTIAL_WAKE_LOCK while it renders, so a 36-frame roll does
+         not stall when the screen goes off. Normal permission: no
+         runtime request, no user prompt. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- **What the pickers are.** targetSdk is 36, so package visibility is in
          force: without these declarations `resolveActivity("…GET_CONTENT")`
          answers null even when the system picker exists, and every storage

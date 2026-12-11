@@ -449,6 +449,17 @@ public class CameraActivity extends Activity {
      *  in closeCamera too, so a stale callback can never outlive the
      *  open it belonged to. */
     private volatile int sessionGeneration = 0;
+    /** Phase 6 (v1 audit S-03): the device-open generation, one per
+     *  startCamera open -- the session generation above cannot serve
+     *  here, because createSession bumps it for every session build
+     *  and would invalidate a still-current device's callbacks.
+     *  Bumped in startCamera (when the open is issued) and in
+     *  closeCamera (when the device is dropped); the device callback
+     *  is built per open by newDeviceCallback and only honours its
+     *  own generation, the same pattern as the direct-open callback
+     *  (newDirectDeviceCallback) and the session callback
+     *  (newSessionStateCallback). */
+    private volatile int deviceGeneration = 0;
     /** fix108: true from createSession until that session's
      *  onConfigured / onConfigureFailed settles. A segment tap in
      *  this window queues its target (pendingZoomRatio) instead of
@@ -5247,7 +5258,8 @@ public class CameraActivity extends Activity {
                 return;
             }
             cameraOpening = true;
-            manager.openCamera(cameraId, deviceCallback, cameraHandler);
+            manager.openCamera(cameraId, newDeviceCallback(++deviceGeneration),
+                    cameraHandler);
         } catch (CameraAccessException e) {
             cameraOpening = false;
             showErrorAndFinish("相机打不开：" + e.getMessage());
@@ -5387,10 +5399,39 @@ public class CameraActivity extends Activity {
         previewView.setTransform(matrix);
     }
 
-    private final CameraDevice.StateCallback deviceCallback =
-            new CameraDevice.StateCallback() {
+    /** Phase 6 (v1 audit S-03): the device callback, one per open,
+     *  capturing its own generation. A shared field callback could
+     *  not tell its own open from a newer one: an onOpened landing
+     *  after closeCamera (and a newer startCamera) used to adopt the
+     *  stale device and build a session for it, and a late
+     *  onDisconnected / onError from a dropped device used to close
+     *  the current camera and finish the page -- the #111/#112 exit
+     *  class, where a device error from the old open killed the new
+     *  visit. A stale callback closes its own camera and walks away
+     *  WITHOUT touching cameraOpening / cameraDevice or finishing
+     *  the page -- those belong to the newer open. (Same pattern as
+     *  newDirectDeviceCallback and newSessionStateCallback.)
+     *
+     *  <p>The generation alone identifies the open; onDisconnected /
+     *  onError also check the device object, so a callback from a
+     *  device this page never owned (or no longer owns) is dropped
+     *  even if the generation somehow matches. */
+    private CameraDevice.StateCallback newDeviceCallback(
+            final int generation) {
+        return new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
+                    // Stale open (closeCamera ran, or a newer open
+                    // started, while the HAL was still opening this
+                    // one): close it and walk away. cameraOpening
+                    // belongs to the newer open; cameraDevice is
+                    // either null or the newer device -- never this
+                    // one. A second guard: a device is already owned.
+                    if (generation != deviceGeneration
+                            || cameraDevice != null) {
+                        try { camera.close(); } catch (Throwable ignored) { }
+                        return;
+                    }
                     // Phase 6: the open callback can land after the
                     // activity is already finishing (a fast back-press
                     // while the HAL was still opening). Building a
@@ -5409,6 +5450,13 @@ public class CameraActivity extends Activity {
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
+                    // Stale device: not this open, or not the device
+                    // this page owns any more -- drop it. Closing the
+                    // current camera and finishing the page for
+                    // another device's disconnect would be the #111
+                    // exit all over again.
+                    if (generation != deviceGeneration
+                            || camera != cameraDevice) return;
                     cameraOpening = false;
                     closeCamera();
                     showErrorAndFinish("相机已断开。");
@@ -5416,11 +5464,17 @@ public class CameraActivity extends Activity {
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
+                    // Same guard as onDisconnected: only the current
+                    // device's error may close the camera and finish
+                    // the page.
+                    if (generation != deviceGeneration
+                            || camera != cameraDevice) return;
                     cameraOpening = false;
                     closeCamera();
                     showErrorAndFinish("相机出错（" + error + "）。");
                 }
             };
+    }
 
     private void createSession() {
         try {
@@ -5510,6 +5564,22 @@ public class CameraActivity extends Activity {
             // fix108: no session was built, so release the
             // configuring lock -- otherwise a later segment tap would
             // queue forever against a session that never settles.
+            sessionConfiguring = false;
+            showErrorAndFinish("相机打不开：" + e.getMessage());
+        } catch (RuntimeException e) {
+            // Phase 6 (v1 audit S-12): createCaptureSession can also
+            // throw unchecked -- an IllegalArgumentException for a
+            // Surface the session never saw, an IllegalStateException
+            // for a device that closed under us. Without this the
+            // exception escapes uncaught (the #108 class: an
+            // unconfigured Surface killing the process) and the
+            // configuring lock stays held, so later segment taps
+            // queue forever. Same handling as the CameraAccessException
+            // branch, as a separate catch -- not a combined
+            // multi-catch: the #109 lesson is that a subclass cannot
+            // share a multi-catch with its superclass, and a combined
+            // catch here would invite exactly that mistake in a
+            // later edit.
             sessionConfiguring = false;
             showErrorAndFinish("相机打不开：" + e.getMessage());
         }
@@ -5736,6 +5806,10 @@ public class CameraActivity extends Activity {
         // configure callback landing after this close is stale and
         // must not touch captureSession or start a preview.
         sessionGeneration++;
+        // Phase 6 (v1 audit S-03): retire every in-flight device
+        // open too -- a device callback landing after this close is
+        // stale and must not adopt its device or finish the page.
+        deviceGeneration++;
         sessionConfiguring = false;
         previewStartRetryUsed = false;
         // fix111: cancel a pending lens rebuild -- its onClosed
@@ -6033,11 +6107,26 @@ public class CameraActivity extends Activity {
         final Surface fallbackPreviewSurface = previewSurface;
         if (fallbackPreviewSurface != null) targets.add(fallbackPreviewSurface);
         targets.add(fallbackStillReader.getSurface());
+        // Phase 6 (v1 audit S-02): the generation this build belongs
+        // to, for the onConfigured guard below -- the same guard as
+        // the normal session (see newSessionStateCallback).
+        final int fallbackGeneration = sessionGeneration;
         try {
             cameraDevice.createCaptureSession(targets,
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession session) {
+                            // Phase 6 (v1 audit S-02): a newer
+                            // createSession already owns the camera,
+                            // so this stale fallback session must not
+                            // start a preview or take the still on it.
+                            // Close it first -- an orphan session holds
+                            // its Surfaces -- then return.
+                            if (fallbackGeneration != sessionGeneration) {
+                                try { session.close(); }
+                                catch (Throwable ignored) { }
+                                return;
+                            }
                             captureSession = session;
                             if (fallbackPreviewSurface != null) {
                                 startPreview(fallbackPreviewSurface);
@@ -6047,6 +6136,12 @@ public class CameraActivity extends Activity {
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
+                            // Phase 6 (v1 audit S-02): same guard as
+                            // the normal path's onConfigureFailed -- a
+                            // stale build's failure must not report a
+                            // failure for a session nobody owns any
+                            // more.
+                            if (fallbackGeneration != sessionGeneration) return;
                             reportCaptureFailure("拍摄失败：预览尺寸重试也未通过。");
                         }
                     }, cameraHandler);

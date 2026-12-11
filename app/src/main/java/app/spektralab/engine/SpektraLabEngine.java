@@ -544,9 +544,15 @@ public class SpektraLabEngine implements AutoCloseable {
             return nativeSolve(handle, target);
         }
 
-        /** Full-resolution render + JPEG write, all native. Returns {w, h, renderMs, totalMs}. */
+        /** Full-resolution render + JPEG write, all native. Returns {w, h, renderMs, totalMs}.
+         *
+         * <p>Under `RENDER_LOCK` like the other exporters: the call
+         * renders into the process-wide native result buffer, so it
+         * must not run while another session is mid
+         * renderBegin/copy. (v1 audit S-04: this and
+         * {@link #exportUltraHdr} used to bypass the lock.) */
         public int[] exportJpeg(String path, int quality, int stripRows, String tier) {
-            return nativeExportJpeg(handle, path, quality, stripRows, tier);
+            synchronized (RENDER_LOCK) { return nativeExportJpeg(handle, path, quality, stripRows, tier); }
         }
 
         /**
@@ -563,9 +569,10 @@ public class SpektraLabEngine implements AutoCloseable {
          * @return {width, height, renderMs, totalMs, mean16, peMilli, gainMilli,
          *         stripePermille, mapWritten}, where the last is 0 when the
          *         medium had no shoulder and a plain JPEG was written instead.
+         *         Under `RENDER_LOCK` like {@link #exportJpeg} (v1 audit S-04).
          */
         public int[] exportUltraHdr(String path, int quality, int stripRows, String tier) {
-            return nativeExportUltraHdr(handle, path, quality, stripRows, tier);
+            synchronized (RENDER_LOCK) { return nativeExportUltraHdr(handle, path, quality, stripRows, tier); }
         }
 
         /**

@@ -158,17 +158,21 @@ public final class FilmDefects {
         Bitmap bitmap = null;
         File reencoded = null;
         try {
-            // Phase 6: size guard before the decode. The defect bitmap is
-            // one more whole frame in ARGB_8888, and a 50 MP finished
-            // JPEG decoded at full size is what the OOM killer is
-            // waiting for. The budget is DeviceProbe's own math --
-            // (available memory - 1.5 GiB reserve) / 100 B per pixel --
-            // read from /proc/meminfo so this method needs no Context.
-            // Over budget: draw at half size (inSampleSize 2, a quarter
-            // of the pixels). Still over: skip the overlay and ship the
-            // clean file -- losing a picture over a cosmetic layer would
-            // be worse than shipping it clean, and an OOM here would
-            // lose the whole develop run, not just the defects.
+            // Phase 6 (v1 audit S-09): size guard before the decode.
+            // The defect bitmap is one more whole frame in ARGB_8888,
+            // and a 50 MP finished JPEG decoded at full size is what
+            // the OOM killer is waiting for. The budget is read from
+            // /proc/meminfo so this method needs no Context (see
+            // pixelBudget). Over budget: skip the overlay and ship
+            // the clean file -- losing a picture over a cosmetic
+            // layer would be worse than shipping it clean, and an
+            // OOM here would lose the whole develop run, not just
+            // the defects. There used to be a half-size tier here
+            // (inSampleSize 2): it silently replaced the finished
+            // file with a quarter-resolution copy and dropped all
+            // EXIF, so the same roll could mix full-size and
+            // half-size frames depending on instantaneous memory.
+            // Deleted, never half-size again.
             final BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeFile(jpeg.getAbsolutePath(), bounds);
@@ -178,23 +182,15 @@ public final class FilmDefects {
             }
             final long area = (long) bounds.outWidth * bounds.outHeight;
             final long budget = pixelBudget();
-            int sample = 1;
-            if (budget > 0 && area > budget) {
-                if (area / 4 > budget) {
-                    Log.w(TAG, "defect overlay: frame " + bounds.outWidth + "x"
-                            + bounds.outHeight + " over pixel budget " + budget
-                            + ", shipping clean");
-                    return false;
-                }
-                sample = 2;
+            if (budget >= 0 && area > budget) {
                 Log.w(TAG, "defect overlay: frame " + bounds.outWidth + "x"
                         + bounds.outHeight + " over pixel budget " + budget
-                        + ", drawing at half size");
+                        + ", shipping clean");
+                return false;
             }
             final BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             opts.inMutable = true;
-            opts.inSampleSize = sample;
             bitmap = BitmapFactory.decodeFile(jpeg.getAbsolutePath(), opts);
             if (bitmap == null) {
                 Log.w(TAG, "defect overlay: decode failed, shipping clean");
@@ -216,6 +212,12 @@ public final class FilmDefects {
                     return false;
                 }
             }
+            // Phase 6 (v1 audit S-09): Bitmap.compress writes no EXIF
+            // at all, so without this the defected file loses the
+            // body, shutter, ISO and focal length the engine wrote.
+            // Copy failure is non-fatal (see copyExif): the pixels
+            // are fine, only the metadata is missing.
+            copyExif(jpeg, reencoded);
             if (!reencoded.renameTo(jpeg)) {
                 Log.w(TAG, "defect overlay: replace failed, shipping clean");
                 return false;
@@ -234,9 +236,22 @@ public final class FilmDefects {
     }
 
     /** The pixel budget for the defect bitmap (see applyToFile), from
-     *  /proc/meminfo's MemAvailable. 0 when it cannot be read: the
-     *  caller then decodes as before (the guard is best-effort, and a
-     *  missing meminfo file must not block a render). */
+     *  /proc/meminfo's MemAvailable. -1 when it cannot be read: the
+     *  caller then decodes with no limit (the guard is best-effort,
+     *  and a missing meminfo file must not block a render). 0 when
+     *  MemAvailable is at or below the reserve: the device is nearly
+     *  out of memory, so no frame is affordable and the caller ships
+     *  clean -- the guard must not disable itself exactly when it is
+     *  needed most (v1 audit S-09: the old code returned 0 for both
+     *  cases and the caller treated 0 as "no limit").
+     *
+     *  <p>The divisor is 8 B/px, not DeviceProbe's 100 B/px: this
+     *  bitmap is ARGB_8888 (4 B/px) plus margin for the decode and
+     *  the re-encode, and nothing else -- no GPU planes, no float
+     *  buffers. The old 100 B/px denominator (the GPU pool's peak)
+     *  made the budget ~25x stricter than the defect bitmap needs,
+     *  so a 50 MP frame almost always fell into the deleted
+     *  half-size tier on an 8 GB phone. */
     private static long pixelBudget() {
         try (java.io.BufferedReader r = new java.io.BufferedReader(
                 new java.io.FileReader("/proc/meminfo"))) {
@@ -245,16 +260,159 @@ public final class FilmDefects {
                 if (line.startsWith("MemAvailable:")) {
                     final String[] parts = line.split("\\s+");
                     if (parts.length >= 2) {
-                        final long kb = Long.parseLong(parts[1]);
-                        return DeviceProbe.maxPixelsByMemory(kb * 1024L);
+                        final long available =
+                                Long.parseLong(parts[1]) * 1024L;
+                        final long reserve = 1536L << 20; // 1.5 GiB
+                        return Math.max(0, available - reserve) / 8L;
                     }
-                    return 0;
+                    return -1;
                 }
             }
         } catch (Throwable ignored) {
             Log.w(TAG, "defect overlay: /proc/meminfo unreadable, size guard skipped");
         }
-        return 0;
+        return -1;
+    }
+
+    /** EXIF tags copied from the finished JPEG to the re-encoded one
+     *  (see copyExif). Deliberately no orientation: the pixels are
+     *  already upright (see normalizeOrientation), so orientation is
+     *  written as NORMAL separately. Also no image dimensions:
+     *  normalizeOrientation can swap width and height, so the
+     *  source's stored dimensions may no longer match the pixels;
+     *  the file's own JPEG header is authoritative there. No
+     *  thumbnail tags either: ExifInterface has no thumbnail copy
+     *  API, and viewers regenerate the thumbnail. */
+    private static final String[] EXIF_TAGS_TO_COPY = {
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_OFFSET_TIME,
+        ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+        ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME,
+        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+        ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_APERTURE_VALUE,
+        ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+        ExifInterface.TAG_BRIGHTNESS_VALUE,
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+        ExifInterface.TAG_MAX_APERTURE_VALUE,
+        ExifInterface.TAG_ISO_SPEED_RATINGS,
+        ExifInterface.TAG_ISO,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_FLASH_ENERGY,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_METERING_MODE,
+        ExifInterface.TAG_EXPOSURE_PROGRAM,
+        ExifInterface.TAG_EXPOSURE_MODE,
+        ExifInterface.TAG_COLOR_SPACE,
+        ExifInterface.TAG_LIGHT_SOURCE,
+        ExifInterface.TAG_SENSING_METHOD,
+        ExifInterface.TAG_SCENE_TYPE,
+        ExifInterface.TAG_CUSTOM_RENDERED,
+        ExifInterface.TAG_CONTRAST,
+        ExifInterface.TAG_SATURATION,
+        ExifInterface.TAG_SHARPNESS,
+        ExifInterface.TAG_GAIN_CONTROL,
+        ExifInterface.TAG_SCENE_CAPTURE_TYPE,
+        ExifInterface.TAG_DIGITAL_ZOOM_RATIO,
+        ExifInterface.TAG_EXPOSURE_INDEX,
+        ExifInterface.TAG_SPECTRAL_SENSITIVITY,
+        ExifInterface.TAG_FILE_SOURCE,
+        ExifInterface.TAG_COMPONENTS_CONFIGURATION,
+        ExifInterface.TAG_COMPRESSED_BITS_PER_PIXEL,
+        ExifInterface.TAG_Y_CB_CR_COEFFICIENTS,
+        ExifInterface.TAG_Y_CB_CR_SUB_SAMPLING,
+        ExifInterface.TAG_Y_CB_CR_POSITIONING,
+        ExifInterface.TAG_SUBJECT_DISTANCE,
+        ExifInterface.TAG_SUBJECT_DISTANCE_RANGE,
+        ExifInterface.TAG_SUBJECT_AREA,
+        ExifInterface.TAG_SUBJECT_LOCATION,
+        ExifInterface.TAG_FOCAL_PLANE_X_RESOLUTION,
+        ExifInterface.TAG_FOCAL_PLANE_Y_RESOLUTION,
+        ExifInterface.TAG_FOCAL_PLANE_RESOLUTION_UNIT,
+        ExifInterface.TAG_OECF,
+        ExifInterface.TAG_SPATIAL_FREQUENCY_RESPONSE,
+        ExifInterface.TAG_DEVICE_SETTING_DESCRIPTION,
+        ExifInterface.TAG_IMAGE_DESCRIPTION,
+        ExifInterface.TAG_USER_COMMENT,
+        ExifInterface.TAG_ARTIST,
+        ExifInterface.TAG_COPYRIGHT,
+        ExifInterface.TAG_MAKER_NOTE,
+        ExifInterface.TAG_SOFTWARE,
+        ExifInterface.TAG_X_RESOLUTION,
+        ExifInterface.TAG_Y_RESOLUTION,
+        ExifInterface.TAG_RESOLUTION_UNIT,
+        ExifInterface.TAG_REFERENCE_BLACK_WHITE,
+        ExifInterface.TAG_RELATED_SOUND_FILE,
+        ExifInterface.TAG_INTEROPERABILITY_INDEX,
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP,
+        ExifInterface.TAG_GPS_PROCESSING_METHOD,
+        ExifInterface.TAG_GPS_SATELLITES,
+        ExifInterface.TAG_GPS_MEASURE_MODE,
+        ExifInterface.TAG_GPS_SPEED,
+        ExifInterface.TAG_GPS_SPEED_REF,
+        ExifInterface.TAG_GPS_TRACK,
+        ExifInterface.TAG_GPS_TRACK_REF,
+        ExifInterface.TAG_GPS_IMG_DIRECTION,
+        ExifInterface.TAG_GPS_IMG_DIRECTION_REF,
+        ExifInterface.TAG_GPS_DEST_LATITUDE,
+        ExifInterface.TAG_GPS_DEST_LATITUDE_REF,
+        ExifInterface.TAG_GPS_DEST_LONGITUDE,
+        ExifInterface.TAG_GPS_DEST_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_DEST_BEARING,
+        ExifInterface.TAG_GPS_DEST_BEARING_REF,
+        ExifInterface.TAG_GPS_DEST_DISTANCE,
+        ExifInterface.TAG_GPS_DEST_DISTANCE_REF,
+        ExifInterface.TAG_GPS_DOP,
+        ExifInterface.TAG_GPS_VERSION_ID,
+        ExifInterface.TAG_GPS_MAP_DATUM,
+        ExifInterface.TAG_GPS_AREA_INFORMATION,
+        ExifInterface.TAG_GPS_DIFFERENTIAL,
+        ExifInterface.TAG_GPS_STATUS,
+    };
+
+    /** Copy the capture EXIF from the finished JPEG to the re-encoded
+     *  one. Bitmap.compress writes no EXIF at all, so without this
+     *  the defected file loses the body, shutter, ISO and focal
+     *  length the engine wrote (v1 audit S-09). Orientation is
+     *  written as NORMAL on purpose: normalizeOrientation already
+     *  rotated the pixels to display orientation, so carrying the
+     *  source's 6 or 8 across would rotate the print a second time
+     *  (same reason as JpegExif's "orientation is written as 1").
+     *  A copy failure is non-fatal: the pixels are fine, only the
+     *  metadata is missing, so it logs and the file still ships. */
+    private static void copyExif(File source, File dest) {
+        try {
+            final ExifInterface src =
+                    new ExifInterface(source.getAbsolutePath());
+            final ExifInterface dst =
+                    new ExifInterface(dest.getAbsolutePath());
+            for (String tag : EXIF_TAGS_TO_COPY) {
+                final String value = src.getAttribute(tag);
+                if (value != null) dst.setAttribute(tag, value);
+            }
+            dst.setAttribute(ExifInterface.TAG_ORIENTATION,
+                    String.valueOf(ExifInterface.ORIENTATION_NORMAL));
+            dst.saveAttributes();
+        } catch (Throwable t) {
+            Log.w(TAG, "defect overlay: EXIF copy failed, pixels unaffected: "
+                    + t.getMessage());
+        }
     }
 
     /** The roll part of a frame seed ("rollId_frameIndex" -> "rollId").

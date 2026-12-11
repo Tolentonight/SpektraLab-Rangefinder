@@ -178,9 +178,17 @@ public final class FilmRenderService {
 
     // ------------------------------------------------------------------ self-healing bind
 
-    /** Guards engine creation: at most one thread in this process ever
-     *  builds the engine. */
-    private static final Object ENSURE_LOCK = new Object();
+    /** The one engine-creation lock in this process. Every path that
+     *  builds (or adopts) the shared Vulkan device synchronizes on
+     *  this lock: {@link #ensureBound}, {@link #unbindIf}, and
+     *  MainActivity.ensureEngine(). Two creation paths used to take
+     *  two different locks (and the RAW import path took none), so a
+     *  cold start could build a second device next to the first --
+     *  two full working sets on an 8 GB phone, and the second one
+     *  running on the engine's default env. Package-visible on
+     *  purpose: MainActivity is in this package and must take the
+     *  same lock. */
+    static final Object ENSURE_LOCK = new Object();
 
     /**
      * Make sure the render engine exists and is bound, creating it when
@@ -206,9 +214,12 @@ public final class FilmRenderService {
      * <p>One engine per process, by construction: MainActivity's
      * ensureEngine() binds the engine it creates to this service, so
      * once any engine exists in this process this method sees it and
-     * returns without creating a second Vulkan device. Call only from
-     * a worker thread: creating the engine builds the Vulkan device
-     * and uploads every LUT, which takes 1-2 s and does disk I/O.
+     * returns without creating a second Vulkan device. The guarantee
+     * is the shared ENSURE_LOCK: ensureEngine() creates and adopts
+     * under the same lock, so the two paths can never build in
+     * parallel. Call only from a worker thread: creating the engine
+     * builds the Vulkan device and uploads every LUT, which takes
+     * 1-2 s and does disk I/O.
      *
      * @throws Exception when the engine cannot be created (the driver
      *                   refused the Vulkan device, or the resources

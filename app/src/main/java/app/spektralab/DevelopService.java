@@ -341,6 +341,55 @@ public class DevelopService extends Service {
         super.onDestroy();
     }
 
+    /** Phase 6 (v1 audit S-18): the scan's wake lock. Held only while
+     *  the serial scan runs -- never during the countdown, never
+     *  between runs. A field (not a runDevelop local) so the release
+     *  helper can find it; only the single worker thread touches it,
+     *  so no lock is needed around it. */
+    private android.os.PowerManager.WakeLock scanWakeLock;
+
+    /** Phase 6 (v1 audit S-18): hold a PARTIAL_WAKE_LOCK for the
+     *  scan, so a 36-frame roll does not stall when the screen goes
+     *  off mid-roll. Acquired with a 1-hour timeout as a backstop:
+     *  the try/finally in runDevelop is the real release, and the
+     *  timeout only bounds a leak if the worker thread dies without
+     *  unwinding (a process death releases the lock with the
+     *  process anyway). A failed acquire is non-fatal: the scan
+     *  still runs, just without the wake guarantee, and the
+     *  foreground notification still keeps the service alive. */
+    private void acquireScanWakeLock() {
+        try {
+            if (scanWakeLock == null) {
+                final android.os.PowerManager pm =
+                        (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                if (pm == null) return;
+                scanWakeLock = pm.newWakeLock(
+                        android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                        "SpektraLab:develop-scan");
+            }
+            if (!scanWakeLock.isHeld()) {
+                scanWakeLock.acquire(60L * 60L * 1000L);
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("DevelopService",
+                    "scan wake lock acquire failed: " + t.getMessage());
+        }
+    }
+
+    /** Phase 6 (v1 audit S-18): release the scan's wake lock. The
+     *  isHeld check matters: release() on a lock that is not held
+     *  throws, and this runs in a finally on every scan exit. */
+    private void releaseScanWakeLock() {
+        try {
+            if (scanWakeLock != null && scanWakeLock.isHeld()) {
+                scanWakeLock.release();
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("DevelopService",
+                    "scan wake lock release failed: " + t.getMessage());
+        }
+    }
+
     private void runDevelop(String rollId) {
         currentRollId = rollId;
         error = null;
@@ -449,42 +498,54 @@ public class DevelopService extends Service {
             // same switches and intensity.
             final FilmDefects.Settings defectSettings = FilmDefects.Settings.read(this);
             phase = "scanning";
-            final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
-            for (FilmRollStore.ShotFrame frame : frames) {
+            // Phase 6 (v1 audit S-18): hold the wake lock only for the
+            // scan -- a 36-frame roll must not stall when the screen
+            // goes off mid-roll. The countdown above does not hold it
+            // (it is wall-clocked via developEndsAt; a kill during the
+            // countdown resumes by the clock). The finally releases on
+            // every exit: normal finish, cancel, render failure, or
+            // an exception escaping to the outer catch.
+            acquireScanWakeLock();
+            try {
+                final List<FilmRollStore.ShotFrame> frames = new ArrayList<>(roll.frames);
+                for (FilmRollStore.ShotFrame frame : frames) {
+                    if (stopRequested) {
+                        phase = "";
+                        requeueInterruptedRollAndDrain();
+                        return;
+                    }
+                    if (frame.finishedUri != null) {
+                        scannedCount++;
+                        continue; // already scanned by an earlier run
+                    }
+                    updateNotification("扫描第 " + (frame.frameIndex + 1) + "/" + totalCount + " 张");
+                    final Uri out;
+                    try {
+                        out = FilmRenderService.render(this, frame.originalPath,
+                                roll.filmStock, roll.printStock, tempProfile,
+                                frame.seed, frame.frameIndex, roll.frames.size(),
+                                defectSettings);
+                    } catch (Throwable t) {
+                        fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
+                                + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");
+                        return;
+                    }
+                    FilmRollStore.setFrameFinished(this, rollId, frame.frameIndex, out.toString());
+                    scannedCount++;
+                    // render() already closed the session and trimmed the pool in
+                    // its finally block; nothing full-size is held between frames.
+                }
                 if (stopRequested) {
                     phase = "";
                     requeueInterruptedRollAndDrain();
                     return;
                 }
-                if (frame.finishedUri != null) {
-                    scannedCount++;
-                    continue; // already scanned by an earlier run
-                }
-                updateNotification("扫描第 " + (frame.frameIndex + 1) + "/" + totalCount + " 张");
-                final Uri out;
-                try {
-                    out = FilmRenderService.render(this, frame.originalPath,
-                            roll.filmStock, roll.printStock, tempProfile,
-                            frame.seed, frame.frameIndex, roll.frames.size(),
-                            defectSettings);
-                } catch (Throwable t) {
-                    fail("第 " + (frame.frameIndex + 1) + " 张出片失败（" + t.getMessage()
-                            + "）。已扫的 " + scannedCount + " 张已保留，点“开始冲洗扫描”可继续。");
-                    return;
-                }
-                FilmRollStore.setFrameFinished(this, rollId, frame.frameIndex, out.toString());
-                scannedCount++;
-                // render() already closed the session and trimmed the pool in
-                // its finally block; nothing full-size is held between frames.
+                FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPED);
+                phase = "done";
+                updateNotificationFinal("本卷已出片，共 " + totalCount + " 张，去相册查看。");
+            } finally {
+                releaseScanWakeLock();
             }
-            if (stopRequested) {
-                phase = "";
-                requeueInterruptedRollAndDrain();
-                return;
-            }
-            FilmRollStore.setRollStatus(this, rollId, FilmRollStore.STATUS_DEVELOPED);
-            phase = "done";
-            updateNotificationFinal("本卷已出片，共 " + totalCount + " 张，去相册查看。");
         } catch (Throwable t) {
             fail("冲洗中断（" + t.getMessage() + "）。已扫的已保留，可重新开始。");
             return;

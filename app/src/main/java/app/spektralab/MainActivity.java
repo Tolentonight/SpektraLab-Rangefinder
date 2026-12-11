@@ -44,10 +44,6 @@ import java.nio.ByteOrder;
 
 public class MainActivity extends Activity {
     private volatile SpektraLabEngine engine;
-    /** Guards engine creation (see ensureEngine): at most one thread in
-     *  this process ever builds the engine, and a bound engine adopted
-     *  from FilmRenderService is published under this lock. */
-    private final Object engineLock = new Object();
     /** This GPU's limits, read once per engine. Drives the import cap and the export tiers. */
     private DeviceProbe probe = DeviceProbe.parse("{}");
     /** The canary runs once per process, on its own thread. */
@@ -89,13 +85,17 @@ public class MainActivity extends Activity {
      * process, and the per-call Session.RENDER_LOCK does not make a
      * whole renderBegin/copy sequence atomic. Every claim site is on
      * the UI thread and every release site runs next to a
-     * `rendering = false`, so this flag is only ever touched on the UI
-     * thread. It makes the release idempotent: one render can hit two
+     * `rendering = false`. The flag is volatile because an export
+     * thread clears it synchronously in its own finally (v1 audit
+     * S-04): the export's heal retry is posted from that same
+     * finally, and a release posted to the UI thread could run after
+     * the retry and clear the retry's own claim. It makes the
+     * release idempotent: one render can hit two
      * `rendering = false` sites on a single path (the flat-frame retry
      * releases and then falls through to the success path), and the
      * second release must not clear a newer claim taken in between.
      */
-    private boolean processRenderClaimed = false;
+    private volatile boolean processRenderClaimed = false;
 
     /**
      * Phase 6: claim the process-wide render gate for an editor render.
@@ -30432,6 +30432,16 @@ public class MainActivity extends Activity {
         if (target == null) return null;
         final String fid = FotuFilm.idOf(target);
         final String medium = fotuMediumFor(fid);
+        // Phase 6 (v1 audit S-04): same gate as the first engine's
+        // cards (see renderStockThumbnail): a fotufilm card is a
+        // render too, and the two engines must not enter the kernel
+        // together. A failed claim means a render is in flight: skip
+        // this card, the next pass retries it. Released in the
+        // finally below.
+        if (!FilmRenderService.tryClaimRender()) {
+            lastThumbFailure = "render busy";
+            return null;
+        }
         java.io.File file = null;
         try {
             // 横屏的卡片是竖屏的 1.75 倍宽，缩略图跟着要更大的源。
@@ -30453,6 +30463,9 @@ public class MainActivity extends Activity {
             // The chain hands back a JPEG in cacheDir; one per card per pass is
             // a hundred megabytes nobody reads twice.
             if (file != null) file.delete();
+            // Phase 6 (v1 audit S-04): release the gate claimed above,
+            // on every exit path.
+            FilmRenderService.releaseRender();
         }
     }
 
@@ -30608,6 +30621,18 @@ public class MainActivity extends Activity {
         // user was tapping a chip, not the card, so the report has to name the
         // card by id or it blames the wrong thing.
         CrashTrail.mark(this, "prefetch:card " + stock);
+        // Phase 6 (v1 audit S-04): a card is a render through the
+        // shared native result buffer, so it must hold the
+        // process-wide gate -- a scan frame (or a camera still)
+        // starting mid-card would otherwise interleave on the same
+        // buffer. A failed claim means a render is in flight: skip
+        // this card, the next pass retries it (see
+        // prefetchFinished). Released in the finally below, next to
+        // renderEnd().
+        if (!FilmRenderService.tryClaimRender()) {
+            lastThumbFailure = "render busy";
+            return null;
+        }
         synchronized (renderMutex) {
             try {
                 if (s != session) { lastThumbFailure = "session moved"; markFile("thumb: session moved " + stock); return null; }
@@ -30692,6 +30717,9 @@ public class MainActivity extends Activity {
                 // session; the next render or export states the user's film in
                 // its own delta, so there is nothing here to keep in step.
                 try { s.renderEnd(); } catch (Throwable ignored) { }
+                // Phase 6 (v1 audit S-04): release the gate claimed
+                // above, on every exit path.
+                FilmRenderService.releaseRender();
             }
         }
     }
@@ -36242,21 +36270,22 @@ public class MainActivity extends Activity {
         // Adopting the bound one is safe: the device probe is filled
         // lazily by probeNow() (maxImportPixels calls it), so a reused
         // engine still gets its caps read before anything renders. The
-        // adoption is published under engineLock, and the creation below
-        // is double-checked under the same lock, so two threads racing
-        // here still build at most one engine.
+        // adoption is published under the one creation lock
+        // (FilmRenderService.ENSURE_LOCK), and the creation below is
+        // double-checked under the same lock, so two threads racing
+        // here still build at most one engine. The bound engine is
+        // re-read inside the lock: unbindIf() clears it under this
+        // same lock, so a read taken outside could adopt a corpse.
         SpektraLabEngine e = engine;
         if (e == null && FilmRenderService.isBound()) {
-            final SpektraLabEngine shared = FilmRenderService.boundEngine();
-            if (shared != null) {
-                synchronized (engineLock) {
-                    if (engine == null) engine = shared;
-                    e = engine;
-                }
+            synchronized (FilmRenderService.ENSURE_LOCK) {
+                final SpektraLabEngine shared = FilmRenderService.boundEngine();
+                if (engine == null && shared != null) engine = shared;
+                e = engine;
             }
         }
         if (e != null) return e;
-        synchronized (engineLock) {
+        synchronized (FilmRenderService.ENSURE_LOCK) {
             if (engine != null) return engine;
             vkLogFile().delete();
             // **Before the device exists** -- `vulkan_gpu.cpp` reads this once,
@@ -36754,12 +36783,18 @@ public class MainActivity extends Activity {
                         CrashTrail.mark(this, "import:superseded " + importEpoch + "/" + renderEpoch);
                         return;
                     }
-                    String resourcesDir = getResourcesDir();
-                    if (engine == null) {
-                        vkLogFile().delete();
-                        engine = SpektraLabEngine.create(resourcesDir, vkLogFile().getAbsolutePath());
-                        uploadCapabilities();
-                    }
+                    // Phase 6 (v1 audit B-1): never create the engine
+                    // here. This worker runs without any lock, so a
+                    // create here could build a second Vulkan device
+                    // next to the one ensureEngine()/ensureBound() is
+                    // building, and it would run on the engine's
+                    // default env (no band rows, no scratch dir, no
+                    // probe, no canary, no bind). ensureEngine() does
+                    // all of that under the one creation lock, and
+                    // returns the existing engine when one is already
+                    // built. It throws on failure, which the outer
+                    // catch reports as a RAW load failure.
+                    ensureEngine();
                     // Under the render lock: the shelf queue can still be
                     // inside `renderBegin` when this thread gets here, and
                     // closing a session out from under it is a native crash,
@@ -39742,7 +39777,11 @@ public class MainActivity extends Activity {
             DebugSink.text("border", "fotu pf=" + pfKind + " card=" + frameTemplate
                     + " gate=" + overscanFormat + " film=" + filmStock + " frame=" + currentFrame);
         } catch (Throwable ignored) { }
-        if (fotuRendering) {
+        // Phase 6 (v1 audit S-04): the first engine counts too -- a
+        // SpektraLab render (or export) holds the same one native
+        // result buffer, so a fotufilm render defers while either
+        // flag is set instead of claiming past it.
+        if (fotuRendering || rendering) {
             fotuPending = true;
             statusText.setText("渲染中…");
             return;
@@ -40299,6 +40338,22 @@ public class MainActivity extends Activity {
         final long liveTsUs = (liveClipPath != null && currentFrame >= 0
                 && currentFrame < frames.size()) ? frames.get(currentFrame).liveTsUs : 0L;
         final boolean[] liveDone = {false};
+        // Phase 6 (v1 audit S-04): same gate as the first engine's
+        // export (see exportImage): fotufilm renders through its own
+        // host, but the process-wide gate is what keeps it from
+        // interleaving with a darkroom scan frame or a camera still.
+        // A scan already running holds the gate per frame, so a
+        // failed claim here means a render is in flight: refuse
+        // loudly instead of rendering anyway. `rendering` is set
+        // next to `fotuRendering` so a first-engine canvas render
+        // defers while this export runs (renderImage only watches
+        // `rendering`). Released in the thread's finally below.
+        if (DevelopService.isScanning() || !claimProcessRender()) {
+            showInAppToast("正在冲洗胶卷，导出请稍后再试");
+            if (onDone != null) onDone.run();
+            return;
+        }
+        rendering = true;
         new Thread(() -> {
             java.io.File file = null;
             Throwable failure = null;
@@ -40431,6 +40486,16 @@ public class MainActivity extends Activity {
                     if (onDone != null) onDone.run();
                 });
             } finally {
+                // Phase 6 (v1 audit S-04): release the process render
+                // gate claimed before this thread started, and clear
+                // `rendering` (fotuRendering is cleared by the UI
+                // callbacks above). Synchronous, on this worker
+                // thread: the flag is volatile (see
+                // processRenderClaimed). The gate goes first, then
+                // `rendering`, for the same reason as the first
+                // engine's export (see there).
+                releaseProcessRender();
+                rendering = false;
                 // The album has its own copy; this one is a full-size JPEG in
                 // cacheDir and nothing will ever read it again.
                 if (written != null) written.delete();
@@ -41419,9 +41484,14 @@ public class MainActivity extends Activity {
         // 3:2. Cheap (ten ratios), and it never touches the picture itself.
         if (overscanOn) refreshEdgeFormats();
         stopPrefetch();
-        if (rendering) {
+        if (rendering || fotuRendering) {
             // One native result buffer for the whole process: two renders would
             // interleave on it and hand back another frame's dimensions.
+            // Phase 6 (v1 audit S-04): the second engine counts too --
+            // a fotufilm render (or export) is a render, and the two
+            // engines must not enter the kernel together (AGENT_RULES
+            // 2.1), so a first-engine render defers while either flag
+            // is set instead of claiming past it.
             try { DebugSink.text("render", "already rendering"); } catch (Throwable ignored) { }
             Probe.log("render", "queued film=" + filmStock + " pending=" + pendingRender);
             statusText.setText("Rendering…");
@@ -44073,6 +44143,14 @@ public class MainActivity extends Activity {
             showInAppToast("只有一张照片，不需要批量");
             return;
         }
+        // Phase 6 (v1 audit S-04): a scan holds the render gate per
+        // frame, so every export below would be refused -- and a
+        // refused frame must not be counted as exported. Refuse the
+        // whole batch up front instead of failing it frame by frame.
+        if (DevelopService.isScanning()) {
+            showInAppToast("正在冲洗胶卷，批量导出请稍后再试");
+            return;
+        }
         saveLookIntoFrames();
         final int total = frames.size();
         final int home = currentFrame;
@@ -44153,6 +44231,16 @@ public class MainActivity extends Activity {
                     try { DebugSink.text("batch-export", "open failed " + index + " " + name); }
                     catch (Throwable ignored) { }
                     continue;
+                }
+                // Phase 6 (v1 audit S-04): a scan that starts mid-batch
+                // holds the render gate per frame, so the export below
+                // would be refused -- and a refused frame must not be
+                // counted as exported. Stop the batch instead; the
+                // summary stays honest.
+                if (DevelopService.isScanning()) {
+                    ++failed;
+                    runOnUiThread(() -> showInAppToast("冲洗开始了，批量导出先停下，冲完再导"));
+                    break;
                 }
                 final java.util.concurrent.CountDownLatch done =
                         new java.util.concurrent.CountDownLatch(1);
@@ -44928,6 +45016,25 @@ public class MainActivity extends Activity {
         // film_stock under the full-size render. That -- not the params delta --
         // is what used to come back as a flat grey.
         stopPrefetch();
+        // Phase 6 (v1 audit S-04): the export renders through the
+        // shared native result buffer, so it must hold the
+        // process-wide render gate for its whole run -- a darkroom
+        // scan frame (or a camera still) starting mid-export would
+        // otherwise interleave on the same buffer and silently
+        // corrupt one of the two pictures. A scan already running
+        // holds the gate per frame, so a failed claim here means a
+        // render is in flight: refuse loudly instead of rendering
+        // anyway. `rendering` is set for the same reason renderImage
+        // sets it: the editor's own renders defer while it is true,
+        // so a tap on a film card mid-export becomes the next render
+        // instead of a concurrent one. Released in the export
+        // thread's finally below.
+        if (DevelopService.isScanning() || !claimProcessRender()) {
+            showInAppToast("正在冲洗胶卷，导出请稍后再试");
+            if (onDone != null) onDone.run();
+            return;
+        }
+        rendering = true;
         new Thread(() -> {
             exportThread = Thread.currentThread();
             // **The negative, before anything can take the session away.** The
@@ -44938,6 +45045,13 @@ public class MainActivity extends Activity {
             final android.graphics.Bitmap developNeg =
                     devLive ? spkNegativeForDevelop(DEV_CLIP_EDGE) : null;
             java.io.File tmp = new java.io.File(getCacheDir(), "export_" + System.currentTimeMillis() + ext);
+            // Phase 6 (v1 audit S-04): a heal retry re-invokes
+            // exportImage, which claims the render gate fresh -- so
+            // the catch below only records the intent here, and the
+            // finally posts the retry after releasing the gate.
+            // Posting it from the catch would let it run before the
+            // release and clear the retry's own claim.
+            final String[] healRetryNote = {null};
             try {
                 runOnUiThread(() -> {
                     statusText.setText("导出中：准备全尺寸渲染（分条）...");
@@ -45928,22 +46042,12 @@ public class MainActivity extends Activity {
                 // a second time and should just be reported.
                 if (exportHeals < 2 && healCanvasFromError(msg)) {
                     ++exportHeals;
-                    final String f2 = format, t2 = tier;
-                    runOnUiThread(() -> {
-                        if (exportProgressBar != null) hideBusy();
-                        statusText.setText("片边太大，已关闭，重试导出…");
-                        exportImage(f2, t2, onDone);
-                    });
+                    healRetryNote[0] = "片边太大，已关闭，重试导出…";
                     return;
                 }
                 if (exportHeals < 2 && healGateFromError(msg)) {
                     ++exportHeals;
-                    final String f2 = format, t2 = tier;
-                    runOnUiThread(() -> {
-                        if (exportProgressBar != null) hideBusy();
-                        statusText.setText("按片门比例重试导出…");
-                        exportImage(f2, t2, onDone);
-                    });
+                    healRetryNote[0] = "按片门比例重试导出…";
                     return;
                 }
                 uploadExportProgress(tmp);
@@ -45959,6 +46063,31 @@ public class MainActivity extends Activity {
                 final int code = SpkError.codeOf(msg);
                 if (code == 1001 || code == 1009) offerSmallerImport();
             } finally {
+                // Phase 6 (v1 audit S-04): release the process render
+                // gate claimed before this thread started, and clear
+                // `rendering` so a deferred canvas render can run.
+                // Synchronous, on this worker thread: the flag is
+                // volatile, and a release posted to the UI thread
+                // could run after a retry posted from this finally
+                // and clear the retry's own claim. The heal retry
+                // below is posted after this release, so it claims
+                // the gate fresh. The gate goes first, then
+                // `rendering`: a canvas render that lands between
+                // the two would otherwise claim past the flag and
+                // run while this release clears the gate under it.
+                releaseProcessRender();
+                rendering = false;
+                // A heal retry re-invokes exportImage (see the catch
+                // above): posted here, after the release, so it
+                // claims the gate fresh.
+                if (healRetryNote[0] != null) {
+                    final String note = healRetryNote[0];
+                    runOnUiThread(() -> {
+                        if (exportProgressBar != null) hideBusy();
+                        statusText.setText(note);
+                        exportImage(format, tier, onDone);
+                    });
+                }
                 if (tmp.exists()) tmp.delete();
                 // **An export that came back as noise is not an export.**
                 // The render cost fifteen seconds; a silent bad file costs the

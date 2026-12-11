@@ -98,6 +98,8 @@ public class DarkroomActivity extends Activity {
     private TextView negativesInfo;
     private TextView clearNegativesButton;
     private TextView exportRollButton;
+    /** Phase 6 (v1 audit S-20): discard a roll with no frames. */
+    private TextView discardEmptyButton;
     private boolean heaterTracking = false;
     private int lastHeaterStep = -1;
 
@@ -577,6 +579,20 @@ public class DarkroomActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, -2);
         clearLp.setMargins(0, dp(10), 0, 0);
         content.addView(clearNegativesButton, clearLp);
+
+        // Phase 6 (v1 audit S-20): discard a roll that has no frames.
+        // Visibility is refresh()'s job; starts hidden.
+        discardEmptyButton = actionButton("丢弃这卷空胶卷",
+                theme.surfaceContainerHighest, theme.onSurface);
+        discardEmptyButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            showDiscardEmptyConfirm();
+        });
+        final LinearLayout.LayoutParams discardLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        discardLp.setMargins(0, dp(10), 0, 0);
+        content.addView(discardEmptyButton, discardLp);
 
         frameGrid = new GridLayout(this);
         frameGrid.setColumnCount(6);
@@ -1237,6 +1253,101 @@ public class DarkroomActivity extends Activity {
         refresh();
     }
 
+    /** Phase 6 (v1 audit S-20): confirm discarding a roll with no
+     *  frames. The store refuses a roll with photos
+     *  (abandonEmptyRoll), and the button only shows for an empty
+     *  roll, so this sheet is the last check, not the only one. */
+    private void showDiscardEmptyConfirm() {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null || viewed.currentCount != 0) return;
+        final String rollId = viewed.rollId;
+        final M3SheetView sheet = new M3SheetView(this);
+        sheet.setTheme(theme);
+        sheet.setDismissOnScrimTap(true);
+        final android.widget.ScrollView scroll =
+                new android.widget.ScrollView(this);
+        final LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(26));
+        scroll.addView(content,
+                new android.widget.ScrollView.LayoutParams(-1, -2));
+
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView title = new TextView(this);
+        title.setText("丢弃这卷空胶卷");
+        title.setTextSize(16);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.onSurface);
+        titleCol.addView(title);
+        final TextView sub = new TextView(this);
+        sub.setText(viewed.name);
+        sub.setTextSize(11);
+        sub.setTextColor(theme.onSurfaceVariant);
+        titleCol.addView(sub);
+        header.addView(titleCol);
+        final TextView cancel = tonalPill("取消");
+        cancel.setOnClickListener(v -> sheet.hide());
+        header.addView(cancel);
+        final LinearLayout.LayoutParams headerLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        headerLp.bottomMargin = dp(12);
+        content.addView(header, headerLp);
+
+        final TextView body = new TextView(this);
+        body.setText("本卷一张照片都没拍。丢弃后它会从胶卷架上消失，不影响已出片和其他卷。");
+        body.setTextSize(14);
+        body.setTextColor(theme.onSurfaceVariant);
+        body.setLineSpacing(0, 1.35f);
+        final LinearLayout.LayoutParams bodyLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        bodyLp.bottomMargin = dp(16);
+        content.addView(body, bodyLp);
+
+        final TextView confirm = actionButton("丢弃本卷",
+                theme.primary, theme.onPrimary);
+        confirm.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            sheet.hide();
+            discardEmptyRoll(rollId);
+        });
+        content.addView(confirm,
+                new LinearLayout.LayoutParams(-1, -2));
+
+        sheet.setContent(scroll);
+        sheet.show((android.view.ViewGroup) getWindow().getDecorView());
+    }
+
+    /** Phase 6 (v1 audit S-20): drop the viewed roll when it has no
+     *  frames. The store re-checks the count (a roll with photos
+     *  throws there), and the page finishes afterwards: the roll is
+     *  gone, so there is nothing left for this page to show. */
+    private void discardEmptyRoll(final String rollId) {
+        final FilmRollStore.FilmRoll viewed = viewedRoll();
+        if (viewed == null || !rollId.equals(viewed.rollId)) return;
+        if (viewed.currentCount != 0) {
+            Toast.makeText(this, "本卷已有照片，不能丢弃。",
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
+        try {
+            FilmRollStore.abandonEmptyRoll(this, rollId);
+        } catch (Throwable t) {
+            Toast.makeText(this, "丢弃失败：" + t.getMessage(),
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Toast.makeText(this, "空胶卷已丢弃。", Toast.LENGTH_SHORT).show();
+        finish();
+    }
+
     /** Send a DEVELOPED roll back to "待冲洗" for a re-wash: the user
      *  re-tunes the heater slider or the paper, then starts again. The
      *  finished photos are forgotten (their album files stay), the
@@ -1344,6 +1455,21 @@ public class DarkroomActivity extends Activity {
                 || FilmRollStore.STATUS_DEVELOPING.equals(viewed.status));
         developButton.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
         speedSwitch.setVisibility(canDevelop ? View.VISIBLE : View.GONE);
+        // Phase 6 (v1 audit S-20): a roll with no frames at all is
+        // dead weight -- the old code had abandonEmptyRoll but no
+        // caller, so an empty READY roll could only sit on the shelf
+        // forever (its darkroom "fail" prompt looped, M-17). The
+        // button shows only for an empty roll that is not shooting
+        // and not developing: the roll in progress is not discardable
+        // from here, and a roll with even one frame is never offered
+        // (abandonEmptyRoll also refuses it at the store).
+        final boolean canDiscardEmpty = viewed != null
+                && viewed.currentCount == 0
+                && (FilmRollStore.STATUS_READY_TO_DEVELOP.equals(viewed.status)
+                || FilmRollStore.STATUS_DEVELOPED.equals(viewed.status));
+        discardEmptyButton.setVisibility(
+                canDiscardEmpty ? View.VISIBLE : View.GONE);
+
         if (viewed != null && FilmRollStore.STATUS_DEVELOPING.equals(viewed.status)) {
             developButton.setText("继续冲洗扫描");
         } else {
