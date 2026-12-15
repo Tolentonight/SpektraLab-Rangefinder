@@ -4633,11 +4633,11 @@ public class MainActivity extends Activity {
 
     private void loadUiFonts() {
         try {
-            tfDisplay = Typeface.createFromAsset(getAssets(), "fonts/Inter-Medium.ttf");
-            tfBody = Typeface.createFromAsset(getAssets(), "fonts/Inter-Regular.ttf");
+            tfDisplay = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-Medium.ttf"); // fork face (upstream 1.7.8fv: Inter)
+            tfBody = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-Regular.ttf");
             tfMedium = tfDisplay;
         } catch (Throwable t) {
-            DebugSink.text("font", "inter: " + t);
+            DebugSink.text("font", "newsreader: " + t);
             tfDisplay = Typeface.create("sans-serif-medium", Typeface.NORMAL);
             tfBody = Typeface.create("sans-serif", Typeface.NORMAL);
             tfMedium = tfDisplay;
@@ -4657,16 +4657,16 @@ public class MainActivity extends Activity {
         // previous `tfSemi` was a 400 wearing the name, and 600 rendered
         // identically to 400 everywhere it was asked for.
         try {
-            tfSemi = Typeface.createFromAsset(getAssets(), "fonts/Inter-SemiBold.ttf");
+            tfSemi = Typeface.createFromAsset(getAssets(), "fonts/Newsreader-SemiBold.ttf");
         } catch (Throwable t) {
             DebugSink.text("font", "semibold: " + t);
             tfSemi = Typeface.create(tfBody, Typeface.BOLD);
         }
         tfBold = Typeface.create(tfSemi, Typeface.BOLD);
         try {
-            tfHan = Typeface.createFromAsset(getAssets(), "fonts/OPPOSans.ttf");
+            tfHan = Typeface.createFromAsset(getAssets(), "fonts/NotoSerifSC-Light-subset.ttf"); // fork Han face (upstream: OPPOSans)
         } catch (Throwable t) {
-            DebugSink.text("font", "oppo: " + t);
+            DebugSink.text("font", "han: " + t);
             tfHan = Typeface.create("sans-serif", Typeface.NORMAL);
         }
         try {
@@ -43724,6 +43724,9 @@ public class MainActivity extends Activity {
     }
 
     private void requestLivePreview() {
+        // A develop scan renders on the shared engine/native result
+        // buffer; a live frame must not interleave with it.
+        if (DevelopService.isScanning()) return;
         if (batchExportRunning || photoOpens.active() != null) return;
         // **The second engine does have a cheaper tier**: the 800 px frame its
         // own panel drags with, about a fifth of a second. The 光学 page used to
