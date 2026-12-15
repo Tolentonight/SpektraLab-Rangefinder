@@ -52,10 +52,11 @@ import java.util.Locale;
  * it needs no SpektraLab session -- FotuFilm.process takes the captured
  * file by path and the stock's cfg skeleton -- and it is given the same
  * treatment the editor gives a frame nobody touched: every adjustment at
- * its default, the stock's default medium, and an empty slots string, so
- * the engine's own calibration stands (MainActivity.fotuSlots is empty at
- * rest: fotuFilmGrain defaults false, grain and preflash are 0, the view
- * and curves are the identity). The two engines share one serial gate
+ * its default, the stock's default medium, and only the stock's native
+ * frame-gauge slot, so the engine's own calibration stands
+ * (MainActivity.fotuSlots otherwise rests at identity: fotuFilmGrain
+ * defaults false, grain and preflash are 0, the view and curves are the
+ * identity). The two engines share one serial gate
  * (RENDER_GATE) and one album write, so a Fotufilm frame and a SpektraLab
  * frame can never render at the same time.
  *
@@ -521,10 +522,11 @@ public final class FilmRenderService {
      *
      * <p>Mirrors MainActivity.fotuDevelopFrom, with the editor's state
      * replaced by its at-rest defaults: the caller's medium when the
-     * stock ships it (else the stock's default medium --
+     * stock allows it (else the stock's default medium --
      * FotuFilm.defaultMedium: the screen for a direct-read stock, else
-     * crystal-archive), every adjustment at 0, FOTU_JPEG_Q, and an empty
-     * slots string. The cfg skeleton must exist for that stock+medium, or
+     * crystal-archive), every adjustment at its neutral value,
+     * FOTU_JPEG_Q, and the stock's native frame-gauge slot. The cfg
+     * skeleton must exist for that stock+medium, or
      * the failure says so instead of dying inside the native call.
      * maxEdge is 0 (keep the photograph's own size), the same "full" the
      * SpektraLab path exports at; a frame the float chain cannot hold
@@ -555,10 +557,14 @@ public final class FilmRenderService {
         // Linkage: the paper slot carries the Fotufilm medium when the
         // caller picked one (camera medium sheet, home medium picker);
         // anything else (a SpektraLab paper id, a stale pick) falls back
-        // to the stock's default medium. The cfg skeleton's existence is
-        // the validation: a medium the stock does not ship has no cfg.
+        // to the stock's default medium. Both checks matter: the medium
+        // must be in the stock's availability list and its cfg skeleton
+        // must exist. Direct-read stocks ship negative/cineon skeletons
+        // that are not offered media, so cfg existence alone is not proof
+        // that a stored medium is valid for the stock.
         String medium = FotuFilm.defaultMedium(id);
         if (paper != null && !paper.isEmpty() && !paper.equals(medium)
+                && FotuFilm.isMediumAllowed(id, paper)
                 && new File(root + "/cfg/" + id + "/" + paper
                         + "/config.f32").isFile()) {
             medium = paper;
@@ -579,12 +585,18 @@ public final class FilmRenderService {
         // Fotufilm has no grain parameter in process(), so the grain
         // factor is not applied here -- see DevelopTemp's note.
         final float contrast = profile.contrastOffset;
+        // Match the editor's stock-native gauge. Empty slots made the host
+        // fall back to 24 mm for every stock: close for 135, but wrong for
+        // the Super 35 motion stocks and the two Instax sheets, whose
+        // grain/halation/MTF scale from this short side.
+        final String slots = String.format(Locale.US, "mm:%.2f",
+                FotuFilm.defaultFrameShortMm(id));
         final int rc = FotuFilm.process(root, prefix, source.getAbsolutePath(),
                 out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
                 FotuFilm.SCREEN.equals(medium),
                 0f, contrast, -contrast, 1f, 0f, FOTU_JPEG_Q,
                 0f, 0f, 0f, -contrast / 2f, contrast,
-                0f, 0f, fotuTableCache(context), null, 0f, "");
+                0f, 0f, fotuTableCache(context), null, 0f, slots);
         if (rc != 0) {
             out.delete();
             if (rc == 3) throw new IOException("已取消");

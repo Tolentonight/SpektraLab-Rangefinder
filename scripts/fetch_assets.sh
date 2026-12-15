@@ -65,7 +65,10 @@ APK="$CACHE/SpektraLab-arm64-v8a.apk"
 EXTRACT="$CACHE/extracted"
 MARKER="$CACHE/.fetch-assets-ok"
 
-OFFICIAL_APK_URL="${OFFICIAL_APK_URL:-https://spektralab.workshop.skin/download}"
+# Pin the exact baseline release asset. The author's website /download URL
+# is a moving "latest" endpoint; when upstream published 1.7.8fv it silently
+# changed the asset layout and broke this 1.7.4t-based fork's CI.
+OFFICIAL_APK_URL="${OFFICIAL_APK_URL:-https://github.com/SAINTTaiYi/SpektraLab-Android/releases/download/v1.7.4t/SpektraLab-1.7.4t-arm64-v8a.apk}"
 OFFICIAL_APK_SHA256="${OFFICIAL_APK_SHA256:-5f09107f28e0b83bc415d085dbe621bcfe83723fad5b33d74ea92a38a7d2974c}"
 OFFICIAL_APK_VERSION="${OFFICIAL_APK_VERSION:-1.7.4t}"
 UPSTREAM_ENGINE_REPO="${UPSTREAM_ENGINE_REPO:-https://github.com/JamesQiu2005/SpektraLab.git}"

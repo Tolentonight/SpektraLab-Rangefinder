@@ -231,6 +231,49 @@ public final class FotuFilm {
         return DIRECT_READ.contains(stockId) ? SCREEN : "crystal-archive";
     }
 
+    /**
+     * Whether a medium is in the stock's own availability list.
+     *
+     * <p>This mirrors {@link #mediaFor(Stock)} for callers that only have a
+     * stock id. A cfg skeleton existing on disk is not enough: direct-read
+     * stocks also ship negative/cineon skeletons, but those media are not
+     * offered for them and must not be selected from a stale stored value.
+     */
+    public static boolean isMediumAllowed(String stockId, String medium) {
+        if (stockId == null || medium == null || indexOfMedium(medium) < 0) {
+            return false;
+        }
+        if (DIRECT_READ.contains(stockId)) {
+            if (SCREEN.equals(medium)) return true;
+            boolean instant = "instaxmini".equals(stockId)
+                    || "instaxwide".equals(stockId);
+            return !instant && medium.startsWith("ilfochrome");
+        }
+        return SCREEN.equals(medium) || !medium.startsWith("ilfochrome");
+    }
+
+    /**
+     * The stock's native frame short side in millimetres.
+     *
+     * <p>The editor sends this as the {@code mm:} slot when a Fotufilm stock
+     * is selected; grain, halation and MTF are scaled from it. Most stocks
+     * are 135 still film. The motion stocks are Super 35, and the two Instax
+     * stocks are their own sheets. Without the slot the host falls back to a
+     * 24 mm gauge, which is close for 135 but wrong for those ten stocks.
+     */
+    public static float defaultFrameShortMm(String stockId) {
+        if ("instaxmini".equals(stockId) || "instaxwide".equals(stockId)) {
+            return 62f;
+        }
+        if ("doublex5222".equals(stockId) || "eterna500".equals(stockId)
+                || "eternavivid500".equals(stockId) || "f64d".equals(stockId)
+                || "reala500d".equals(stockId) || "verita200d".equals(stockId)
+                || "vision250d".equals(stockId) || "vision500t".equals(stockId)) {
+            return 18.67f;
+        }
+        return 24.13f;
+    }
+
     public static boolean isFotu(String stock) {
         return stock != null && stock.startsWith(PREFIX);
     }

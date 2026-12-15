@@ -43,11 +43,14 @@ that layout with symlinks instead of editing the scripts.
    `cfg/<stock>/<medium>/`.
 2. The official release APK is the only deterministic source that
    contains the *assembled* Fotufilm skeletons, the Fotufilm libraries,
-   the fonts and the vendor libraries as shipped: `update.json` gives
-   `https://spektralab.workshop.skin/download`,
-   `SpektraLab-arm64-v8a.apk`, 30,806,515 bytes, sha256
+   the fonts and the vendor libraries as shipped. CI pins the exact
+   GitHub Release asset for this fork's baseline:
+   `https://github.com/SAINTTaiYi/SpektraLab-Android/releases/download/v1.7.4t/SpektraLab-1.7.4t-arm64-v8a.apk`,
+   30,806,515 bytes, sha256
    `5f09107f28e0b83bc415d085dbe621bcfe83723fad5b33d74ea92a38a7d2974c`
-   (1.7.4t / versionCode 839).
+   (1.7.4t / versionCode 839). Do not use the author's website
+   `/download` endpoint for this baseline: it is a moving latest-version
+   URL and changed to 1.7.8fv with a different packaged-asset layout.
 
 `scripts/fetch_assets.sh` therefore uses the official APK as its primary
 source, verifies its sha256 before extracting anything, and documents the
