@@ -61,6 +61,9 @@ public final class Library extends FrameLayout {
 
         void onSettings();
 
+        /** Fork camera entry: the home header's labelled 相机 button. */
+        default void onCamera() { }
+
         /** Top-right ◐: the host owns the palette, the album only asks. */
         default void onToggleTheme() { }
 
@@ -745,6 +748,21 @@ public final class Library extends FrameLayout {
         // photo grid and Settings > 配色 -- and in English their translations
         // ("Negative library", "◐ Dark") pushed `+ Import` off the right edge.
         // The bar is the wordmark, Settings and Import; nothing else.
+
+        // Fork: the camera used to live only as an unlabelled 26 dp icon
+        // in the editor's top bar, so from this home page there was no
+        // way to find it. A labelled button in the header, outlined in
+        // the accent so it reads as an entry, not a caption.
+        final Label camera = label("相机", sp(12f), A.han, A.accent);
+        final android.graphics.drawable.GradientDrawable cameraBg =
+                new android.graphics.drawable.GradientDrawable();
+        cameraBg.setColor(0x00000000);
+        cameraBg.setStroke(Math.max(1, A.dpi(1)), A.accent);
+        camera.setBackground(cameraBg);
+        camera.setPadding(A.dpi(11), A.dpi(6), A.dpi(11), A.dpi(6));
+        camera.setContentDescription("打开相机");
+        camera.setOnClickListener(v -> host.onCamera());
+        row.addView(camera, new LinearLayout.LayoutParams(-2, -2));
 
         final Label settings = label("设置", sp(12f), A.han, A.text2);
         settings.setPadding(A.dpi(11), A.dpi(6), A.dpi(6), A.dpi(6));

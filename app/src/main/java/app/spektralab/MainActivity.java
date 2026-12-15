@@ -1031,12 +1031,6 @@ public class MainActivity extends Activity {
         // the photograph arrives.
         new android.os.Handler(android.os.Looper.getMainLooper()).post(this::restoreSessionState);
 
-        // **The splash tells us when the window is really ready.** Checking
-        // before it lifts put a dialog over the plate; checking three seconds
-        // after it lifted meant the first two seconds of the home page were
-        // spent not knowing. `Splash.onDone` now starts the check.
-        // Once per build, and late enough that the canvas has settled first.
-        maybeShowFeedbackGroup();
         // The settings page is forty views of `label()` + font spans. Built here,
         // on an idle-ish moment, the first tap on the menu is one frame instead
         // of six.
@@ -4393,7 +4387,7 @@ public class MainActivity extends Activity {
      * ended 38 dp *below* the line and 「高太多了」 was right.
      */
     private static final int PANEL_CAP_DP = 230;
-    /** 反馈群：the one place a user can reach a human. Shown once per build. */
+    /** 反馈群：the one place a user can reach a human. Settings row only. */
     private static final String QQ_GROUP = "1134320449";
     // **A hidden pixel ceiling, for one purpose: letting a tester name a size
     // the device's free-memory estimate would not pick.** `maxImportPixels`
@@ -4408,11 +4402,11 @@ public class MainActivity extends Activity {
      *  own 2^21. Raising it is the only way to ask "is this a band seam?" on a
      *  device that shows the symptom and not on one that does not. */
     private static final String DEBUG_BAND_CAP = "band_cap";
-    private static final String PROMO_PREFS = "promo";
-    private static final String PROMO_SEEN_CODE = "qq_group_seen_code";
-    /** Retired: 「不再自动弹出」 is gone, and the card shows once per build
-     *  regardless. Kept so an old install's value can never be mistaken for a
-     *  setting this build reads. */
+    /** Retired: the feedback-group card used to pop up once per build
+     *  (upstream reintroduced it in 1.7.8fv; removed again 2026-12-16,
+     *  matching the 1.7.4t fork). It opens only from the settings
+     *  「反馈群」 row now. The key stays so an old install's value can
+     *  never be mistaken for a setting this build reads. */
     private static final String PROMO_MUTED = "qq_group_muted";
 
     // **One shelf, both engines.** The second engine used to get a tab of its
@@ -16375,6 +16369,10 @@ public class MainActivity extends Activity {
                 DebugSink.text("recipe", "armed " + r.id + " · " + r.title);
             }
 
+            @Override public void onCamera() {
+                openCamera();
+            }
+
             @Override public void onSettings() {
                 // **The corner transition is a step, not the entry point.**
                 // `openSettingsCorner` starts with `settingsScreen == null ->
@@ -18011,6 +18009,7 @@ public class MainActivity extends Activity {
         camera.setImageResource(getResources().getIdentifier(
                 "ic_camera_white", "drawable", getPackageName()));
         camera.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);
+        camera.setContentDescription("打开相机");
         camera.setOnClickListener(v -> openCamera());
         LinearLayout.LayoutParams cameraLp = new LinearLayout.LayoutParams(dp(26), dp(26));
         cameraLp.rightMargin = dp(6);
@@ -32995,232 +32994,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The feedback group, in the app's own card rather than a system dialog.
-     *
-     *  <p>Shown once per build -- **unconditionally**. 「不再自动弹出」 used to be
-     *  honoured across updates, and a build that arrived after it never
-     *  introduced the groups at all; the owner's rule now is that every update
-     *  mentions them exactly once, so `PROMO_MUTED` is deliberately not read any
-     *  more (the key stays for old installs). The About sheet keeps a permanent
-     *  entry, so the way back never depends on this having appeared. */
-    private void maybeShowFeedbackGroup() {
-        final android.content.SharedPreferences p = getSharedPreferences(PROMO_PREFS, MODE_PRIVATE);
-        if (p.getInt(PROMO_SEEN_CODE, 0) == UpdateCheck.versionCode(this)) return;
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            if (isFinishing() || !uiReady) return;
-            // **Not behind the splash.** `showFeedbackGroup` marks this build as
-            // seen; covering it with the boot plate would spend that mark on a
-            // card nobody saw.
-            if (bootSplash != null) { maybeShowFeedbackGroup(); return; }
-            showFeedbackGroup();
-        }, 1800);
-    }
-
-    /**
-     * One "scan to join" block: the code on the left, the words on the right.
-     *
-     * <p>There are two rooms now -- the first one filled up -- and building the
-     * second by copying the first would leave two places to fix the day either
-     * one changes.
-     *
-     * @param hint2 a second, quieter line; null for none
-     */
-    private LinearLayout groupRow(int drawableId, String title, String hint, String hint2) {
-        android.graphics.Bitmap bmp = null;
-        if (drawableId != 0) {
-            try {
-                bmp = android.graphics.BitmapFactory.decodeResource(getResources(), drawableId);
-            } catch (Throwable t) {
-                bmp = null;
-            }
-        }
-        return groupRow(bmp, title, hint, hint2);
-    }
-
-    /**
-     * The same row with a code the server sent.
-     *
-     * <p>`Bitmap` rather than a drawable id because the invites arrive in
-     * `latest.json` as base64 -- that is what lets a QR be replaced without a
-     * build. Null falls back to the empty white box, which is what a card with
-     * no code at all should look like.
-     */
-    private LinearLayout groupRow(android.graphics.Bitmap code, String title, String hint, String hint2) {
-        final LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        final android.widget.ImageView qr = new android.widget.ImageView(this);
-        if (code != null) qr.setImageBitmap(code);
-        qr.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
-        qr.setBackgroundColor(0xFFFFFFFF);
-        qr.setPadding(dp(5), dp(5), dp(5), dp(5));
-        row.addView(qr, new LinearLayout.LayoutParams(dp(112), dp(112)));
-        final LinearLayout words = new LinearLayout(this);
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.setPadding(dp(14), 0, 0, 0);
-        words.addView(label(title, 15, UI_INK, tfHan));
-        final TextView first = label(hint, 9.5f, UI_MUTED, tfHan);
-        LinearLayout.LayoutParams firstLp = new LinearLayout.LayoutParams(-1, -2);
-        firstLp.topMargin = dp(4);
-        words.addView(first, firstLp);
-        if (hint2 != null) {
-            final TextView second = label(hint2, 8.5f, UI_MUTED, tfHan);
-            second.setLineSpacing(dp(3), 1f);
-            LinearLayout.LayoutParams secondLp = new LinearLayout.LayoutParams(-1, -2);
-            secondLp.topMargin = dp(4);
-            words.addView(second, secondLp);
-        }
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1f));
-        return row;
-    }
-
-    void showFeedbackGroup() {
-        if (isFinishing()) return;
-        final android.content.SharedPreferences p = getSharedPreferences(PROMO_PREFS, MODE_PRIVATE);
-        final android.app.Dialog dialog = new android.app.Dialog(this);
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackgroundColor(UI_PAPER);
-        View cap = new View(this);
-        cap.setBackgroundColor(UI_BLUE);
-        card.addView(cap, new LinearLayout.LayoutParams(-1, dp(3)));
-
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(16), 0, dp(16), 0);
-        head.addView(mixedLabel("FEEDBACK / 反馈与交流", 8, UI_BLUE),
-                new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView close = label("关闭", 9, UI_MUTED, tfHan);
-        close.setPaintFlags(close.getPaintFlags() | android.graphics.Paint.UNDERLINE_TEXT_FLAG);
-        close.setPadding(dp(12), dp(14), 0, dp(14));
-        close.setOnClickListener(v -> dialog.dismiss());
-        head.addView(close);
-        card.addView(head, new LinearLayout.LayoutParams(-1, dp(42)));
-
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(16), 0, dp(16), 4);
-        TextView title = label("遇到问题，或者想聊冲印？", 17, UI_INK, tfHan);
-        body.addView(title);
-        TextView copyText = label("渲染报错、导出异常、想要某支胶片，直接发在群里。"
-                + "问题能复现的话，把「复制错误信息」的内容一起贴上。", 10, UI_MUTED, tfHan);
-        copyText.setLineSpacing(dp(4), 1f);
-        LinearLayout.LayoutParams copyTextLp = new LinearLayout.LayoutParams(-1, -2);
-        copyTextLp.topMargin = dp(9);
-        body.addView(copyText, copyTextLp);
-
-        // **Two rooms, one door.** The QQ group is a number you type; the
-        // WeChat group is a code you scan. A report should never stall on
-        // "which app do I not have installed".
-        //
-        // **The invites come from the server when it has any.** A code expires
-        // and a room fills up faster than this app ships, so `latest.json` may
-        // carry the current pair (label, hint and PNG, base64). The packaged two
-        // are the answer only until the first successful fetch -- and again on a
-        // phone that has never reached the server.
-        final java.util.List<NoticeBook.Qr> live = NoticeBook.qrs(this);
-        if (!live.isEmpty()) {
-            boolean first = true;
-            for (NoticeBook.Qr q : live) {
-                final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-                lp.topMargin = dp(first ? 16 : 12);
-                first = false;
-                body.addView(groupRow(q.bitmap, q.label, q.hint, null), lp);
-            }
-        } else {
-            LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(-1, -2);
-            groupLp.topMargin = dp(16);
-            body.addView(groupRow(
-                    getResources().getIdentifier("wechat_qr", "drawable", getPackageName()),
-                    "微信一群", "一群已满，扫下面的二群", "二维码会过期，失效就加下面的 QQ 群"), groupLp);
-            final int qr2 = getResources().getIdentifier("group_qr_2", "drawable", getPackageName());
-            if (qr2 != 0) {
-                LinearLayout.LayoutParams group2Lp = new LinearLayout.LayoutParams(-1, -2);
-                group2Lp.topMargin = dp(12);
-                body.addView(groupRow(qr2, "微信二群", "扫码加入", null), group2Lp);
-            }
-        }
-
-        View divider = new View(this);
-        divider.setBackgroundColor(UI_LINE);
-        LinearLayout.LayoutParams dividerLp = new LinearLayout.LayoutParams(-1, dp(1));
-        dividerLp.topMargin = dp(16);
-        body.addView(divider, dividerLp);
-
-        TextView number = label(qqNumber(), 20, UI_BLUE, tfDisplay);
-        number.setLetterSpacing(-0.02f);
-        LinearLayout.LayoutParams numberLp = new LinearLayout.LayoutParams(-1, -2);
-        numberLp.topMargin = dp(16);
-        body.addView(number, numberLp);
-        // **The QQ room is not full.** It was labelled 「已满」, which sent people
-        // away from the one door that always works.
-        TextView hint = label(qqHintText(), 9, UI_MUTED, tfHan);
-        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(-1, -2);
-        hintLp.topMargin = dp(5);
-        body.addView(hint, hintLp);
-        // **The body scrolls, the buttons do not.** Two group codes made the card
-        // ~630 dp tall -- taller than a 640 dp screen, which is the shape of bug
-        // that once pushed 「去更新」 off the update dialog. The cap leaves the
-        // head and the two actions where they are and scrolls the middle.
-        final CappedScroll bodyScroll = new CappedScroll(this, Math.max(dp(300),
-                (int) (getResources().getDisplayMetrics().heightPixels * 0.62f)));
-        bodyScroll.addView(body, new android.widget.FrameLayout.LayoutParams(-1, -2));
-        card.addView(bodyScroll, new LinearLayout.LayoutParams(-1, -2));
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(dp(16), dp(16), dp(16), dp(16));
-
-        TextView open = label("打开 QQ", 10, UI_BLUE, tfHan);
-        open.setGravity(android.view.Gravity.CENTER);
-        android.graphics.drawable.GradientDrawable openBg = new android.graphics.drawable.GradientDrawable();
-        openBg.setColor(UI_PAPER);
-        openBg.setStroke(dp(1), UI_BLUE);
-        open.setBackground(openBg);
-        open.setOnClickListener(v -> openQqGroup());
-        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        openLp.rightMargin = dp(8);
-        actions.addView(open, openLp);
-
-        TextView copy = label("复制群号", 10, UI_PAPER, tfHan);
-        copy.setGravity(android.view.Gravity.CENTER);
-        android.graphics.drawable.GradientDrawable copyBg = new android.graphics.drawable.GradientDrawable();
-        copyBg.setColor(UI_BLUE);
-        copy.setBackground(copyBg);
-        copy.setOnClickListener(v -> {
-            if (copyToClipboard("SpektraLab 反馈群", qqNumber())) {
-                copy.setText("已复制");
-            } else {
-                copy.setText("复制失败 · 请长按");
-            }
-        });
-        copy.setLongClickable(true);
-        copy.setOnLongClickListener(v -> {
-            copyToClipboard("SpektraLab 反馈群", qqNumber());
-            return true;
-        });
-        actions.addView(copy, new LinearLayout.LayoutParams(0, dp(42), 1.45f));
-        card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-
-        // **No 「不再自动弹出」 any more.** The card reappears once per update by
-        // design (see `maybeShowFeedbackGroup`), so the button could only lie.
-
-        dialog.setContentView(card);
-        dialog.setCanceledOnTouchOutside(true);
-        if (!showDialogSafely(dialog, "feedback-card")) return;
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0x00000000));
-            int width = Math.min(dp(358), getResources().getDisplayMetrics().widthPixels - dp(32));
-            dialog.getWindow().setLayout(width, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            dialog.getWindow().setDimAmount(0.32f);
-        }
-        popInCard(card);
-        // Shown counts as seen: the point is that a new build mentions it once.
-        p.edit().putInt(PROMO_SEEN_CODE, UpdateCheck.versionCode(this)).apply();
-    }
-
     /**
      * **The bulletin, on its own sheet.**
      *
@@ -33259,12 +33032,6 @@ public class MainActivity extends Activity {
     private String qqNumber() {
         final String live = NoticeBook.qq(this);
         return live == null || live.isEmpty() ? QQ_GROUP : live;
-    }
-
-    /** The line under the number, same source. */
-    private String qqHintText() {
-        final String live = NoticeBook.qqHint(this);
-        return live == null || live.isEmpty() ? "QQ 群 · 没满，直接加" : live;
     }
 
     private boolean copyToClipboard(String labelText, String text) {
