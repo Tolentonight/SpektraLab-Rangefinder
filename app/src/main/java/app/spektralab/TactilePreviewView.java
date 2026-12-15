@@ -121,11 +121,12 @@ public class TactilePreviewView extends View {
         if (w <= 0 || h <= 0) return;
         // Card: panel fill, 15dp radius, no stroke (the prototype's
         // box has no heavy outline).
-        final float radius = dp(15);
+        final float radius = theme.console2001 ? dp(7) : dp(15);
         tmpRect.set(0, 0, w, h);
         if (theme.console2001) {
             Console2001Drawable.drawCarbon(canvas, tmpRect, radius,
-                    getResources().getDisplayMetrics().density);
+                    getResources().getDisplayMetrics().density,
+                    Console2001Drawable.variantOf(theme));
         } else {
             cardFill.setColor(theme.surfaceContainer);
             canvas.drawRoundRect(tmpRect, radius, radius, cardFill);
@@ -142,7 +143,8 @@ public class TactilePreviewView extends View {
         tmpRect.set(inset, inset, w - inset, h - inset);
         canvas.save();
         clipPath.reset();
-        clipPath.addRoundRect(tmpRect, dp(12), dp(12), Path.Direction.CW);
+        final float tr = theme.console2001 ? dp(4) : dp(12);
+        clipPath.addRoundRect(tmpRect, tr, tr, Path.Direction.CW);
         canvas.clipPath(clipPath);
         if (thumbnail != null && !thumbnail.isRecycled()) {
             // Centre-crop the bitmap into the clipped area.
@@ -168,7 +170,7 @@ public class TactilePreviewView extends View {
         final float rw = area.width() * 0.28f;
         final float rh = area.height() * 0.30f;
         glyphPaint.setColor(theme.console2001
-                ? TactileTheme.CONSOLE_PALE : theme.onSurfaceVariant);
+                ? theme.retroPale() : theme.onSurfaceVariant);
         glyphPaint.setStyle(Paint.Style.STROKE);
         glyphPaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         picRect.set(cx - rw, cy - rh, cx + rw, cy + rh);
@@ -189,10 +191,12 @@ public class TactilePreviewView extends View {
     private void drawRoll(Canvas canvas, int w, int h) {
         final String count = rollShot + "/" + rollSize;
         final boolean hasLabel = !TextUtils.isEmpty(rollState);
-        textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
-        textPaint.setTextSize(sp(13.5f));
+        textPaint.setTypeface(theme.console2001
+                ? android.graphics.Typeface.MONOSPACE
+                : AppFonts.forStyle(getContext(), Typeface.BOLD));
+        textPaint.setTextSize(sp(theme.console2001 ? 19f : 13.5f));
         textPaint.setColor(theme.console2001
-                ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
+                ? theme.retroWayfinding() : theme.onSurface);
         final Paint.FontMetrics fmCount = textPaint.getFontMetrics();
         final float countH = fmCount.descent - fmCount.ascent;
         float labelH = 0f;
@@ -201,7 +205,7 @@ public class TactilePreviewView extends View {
             textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
             textPaint.setColor(theme.console2001
-                    ? TactileTheme.CONSOLE_PALE
+                    ? theme.retroPale()
                     : theme.onSurfaceVariant);
             fmLabel = textPaint.getFontMetrics();
             labelH = fmLabel.descent - fmLabel.ascent;
@@ -210,13 +214,15 @@ public class TactilePreviewView extends View {
         final float totalH = countH + gap + labelH;
         final float blockTop = (h - totalH) / 2f;
         final float cx = w / 2f;
-        textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
-        textPaint.setTextSize(sp(13.5f));
+        textPaint.setTypeface(theme.console2001
+                ? android.graphics.Typeface.MONOSPACE
+                : AppFonts.forStyle(getContext(), Typeface.BOLD));
+        textPaint.setTextSize(sp(theme.console2001 ? 19f : 13.5f));
         textPaint.setColor(theme.console2001
-                ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
+                ? theme.retroWayfinding() : theme.onSurface);
         if (theme.console2001) {
             textPaint.setShadowLayer(dp(5f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    theme.retroWayfinding());
         }
         canvas.drawText(count, cx, blockTop - fmCount.ascent, textPaint);
         textPaint.clearShadowLayer();
@@ -224,7 +230,7 @@ public class TactilePreviewView extends View {
             textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
             textPaint.setColor(theme.console2001
-                    ? TactileTheme.CONSOLE_PALE
+                    ? theme.retroPale()
                     : theme.onSurfaceVariant);
             canvas.drawText(rollState, cx,
                     blockTop + countH + gap - fmLabel.ascent, textPaint);

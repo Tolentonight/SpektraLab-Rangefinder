@@ -161,6 +161,11 @@ public class TactileFlashSliderView extends View {
         // bounds, whatever the knob animation or shadow does.
         canvas.save();
         canvas.clipRect(0, 0, w, h);
+        if (t.console2001) {
+            drawRetroButton(canvas, w, h);
+            canvas.restore();
+            return;
+        }
         final float radius = h / 2f;
         final float density = getResources().getDisplayMetrics().density;
         // Track: panel fill with a darker top edge (inset) and a lighter
@@ -169,7 +174,7 @@ public class TactileFlashSliderView extends View {
         tmpRect.set(0, 0, w, h);
         if (t.console2001) {
             Console2001Drawable.drawMetal(canvas, tmpRect, radius,
-                    density);
+                    density, Console2001Drawable.variantOf(t));
         } else {
             trackPaint.setColor(t.surfaceContainer);
             canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
@@ -199,8 +204,8 @@ public class TactileFlashSliderView extends View {
             // Carbon knob for auto/on (selected-state language).
             tmpRect.set(knobCx - knobR, knobCy - knobR,
                     knobCx + knobR, knobCy + knobR);
-            Console2001Drawable.drawCarbon(canvas, tmpRect, knobR,
-                    density);
+            Console2001Drawable.drawSelected(canvas, tmpRect, knobR,
+                    density, Console2001Drawable.variantOf(t));
         } else {
             switch (flash) {
                 case CameraSettings.FLASH_AUTO:
@@ -227,10 +232,10 @@ public class TactileFlashSliderView extends View {
         // only on ON, pale on the carbon auto knob, engraved on off.
         if (t.console2001) {
             boltPaint.setColor(flash == CameraSettings.FLASH_ON
-                    ? TactileTheme.CONSOLE_AMBER
+                    ? t.retroWayfinding()
                     : flash == CameraSettings.FLASH_AUTO
-                            ? TactileTheme.CONSOLE_PALE
-                            : TactileTheme.CONSOLE_ENGRAVED);
+                            ? t.retroPale()
+                            : t.retroEngraved());
         } else if (flash == CameraSettings.FLASH_ON) {
             boltPaint.setColor(0xFF1C1917);
         } else {
@@ -246,12 +251,62 @@ public class TactileFlashSliderView extends View {
         canvas.restore();
     }
 
+    /** Retro-hardware flash button (both retro presets): metal
+     *  button, bolt + OFF/AUTO/ON text; ON takes the selected fill
+     *  (carbon / orange), AUTO stays metal with wayfinding ink,
+     *  OFF is engraved. Press sinks 2dp. Tap/drag logic unchanged. */
+    private void drawRetroButton(Canvas canvas, float w, float h) {
+        final TactileTheme t = theme;
+        final float density = getResources().getDisplayMetrics().density;
+        final float sink = isPressed() ? dp(2f) : 0f;
+        canvas.save();
+        canvas.translate(0f, sink);
+        tmpRect.set(0, 0, w, h - sink);
+        if (flash == CameraSettings.FLASH_ON) {
+            Console2001Drawable.drawSelected(canvas, tmpRect, dp(8f),
+                    density, Console2001Drawable.variantOf(t));
+        } else {
+            Console2001Drawable.drawMetal(canvas, tmpRect, dp(8f),
+                    density, Console2001Drawable.variantOf(t));
+        }
+        final String label = flash == CameraSettings.FLASH_ON ? "ON"
+                : flash == CameraSettings.FLASH_AUTO ? "AUTO" : "OFF";
+        final int ink = flash == CameraSettings.FLASH_ON
+                ? t.retroSelectedText()
+                : flash == CameraSettings.FLASH_AUTO
+                        ? t.retroWayfinding() : t.retroEngraved();
+        boltPaint.setTextSize(dp(11f));
+        boltPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        final float textW = boltPaint.measureText(label);
+        final float bolt = dp(13f);
+        final float total = bolt + dp(4f) + textW;
+        final float x0 = (w - total) / 2f;
+        final float cy = (h - sink) / 2f;
+        boltPaint.setColor(ink);
+        if (flash == CameraSettings.FLASH_ON) {
+            boltPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    t.retroWayfinding());
+        }
+        canvas.save();
+        canvas.translate(x0, cy - bolt / 2f);
+        canvas.scale(bolt / 24f, bolt / 24f);
+        canvas.drawPath(boltPath, boltPaint);
+        canvas.restore();
+        boltPaint.setTextAlign(Paint.Align.LEFT);
+        canvas.drawText(label, x0 + bolt + dp(4f),
+                cy + dp(11f) * 0.35f, boltPaint);
+        boltPaint.clearShadowLayer();
+        canvas.restore();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (!isEnabled()) return false;
         final float x = e.getX();
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                setPressed(true);
+                invalidate();
                 downX = x;
                 downOffset = knobOffset;
                 dragging = false;
@@ -266,6 +321,7 @@ public class TactileFlashSliderView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP: {
+                setPressed(false);
                 if (!dragging) {
                     // Tap: cycle off -> auto -> on.
                     final int next = flash == CameraSettings.FLASH_OFF
@@ -293,6 +349,8 @@ public class TactileFlashSliderView extends View {
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
+                setPressed(false);
+                invalidate();
                 animateKnobTo(detentOffset(flash));
                 return true;
             default:

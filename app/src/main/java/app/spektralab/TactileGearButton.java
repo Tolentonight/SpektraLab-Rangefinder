@@ -124,14 +124,15 @@ public class TactileGearButton extends View {
         // bounds.
         canvas.save();
         canvas.clipRect(0, 0, w, h);
-        final float radius = dp(RADIUS_DP);
+        if (t.console2001 && isPressed()) canvas.translate(0f, dp(2f));
+        final float radius = t.console2001 ? dp(8f) : dp(RADIUS_DP);
         final float density = getResources().getDisplayMetrics().density;
         // Panel fill, darker top edge, lighter bottom edge (Console
         // 2001: raised metal plate).
         tmpRect.set(0, 0, w, h);
         if (t.console2001) {
             Console2001Drawable.drawMetal(canvas, tmpRect, radius,
-                    density);
+                    density, Console2001Drawable.variantOf(t));
         } else {
             fillPaint.setColor(t.surfaceContainer);
             canvas.drawRoundRect(tmpRect, radius, radius, fillPaint);
@@ -151,10 +152,12 @@ public class TactileGearButton extends View {
         final float cy = h / 2f;
         canvas.save();
         canvas.translate(cx - dp(CENTER_DP), cy - dp(CENTER_DP));
-        cogPaint.setColor(t.onSurface);
+        cogPaint.setColor(t.console2001 ? t.retroEngraved()
+                : t.onSurface);
         canvas.drawPath(cogPath, cogPaint);
         canvas.restore();
-        holePaint.setColor(t.console2001 ? 0xFFA9B9E8
+        holePaint.setColor(t.console2001
+                ? (t.creamConsole ? 0xFFF0DCBA : 0xFFA9B9E8)
                 : t.surfaceContainer);
         canvas.drawCircle(cx, cy, dp(COG_HOLE_DP), holePaint);
         canvas.restore();

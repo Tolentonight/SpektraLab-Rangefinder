@@ -165,7 +165,7 @@ public class MfSliderView extends View {
         tmpRect.set(0, 0, w, h);
         if (t.console2001) {
             Console2001Drawable.drawCarbon(canvas, tmpRect, radius,
-                    density);
+                    density, Console2001Drawable.variantOf(t));
             // Knurling: vertical light/dark stripes whose phase
             // follows the value, so the wheel reads as turning.
             canvas.save();
@@ -217,7 +217,7 @@ public class MfSliderView extends View {
             final boolean major = i == 0 || i == last || i == last / 2;
             final float len = dp(major ? MAJOR_TICK_DP : MINOR_TICK_DP);
             tickPaint.setColor(t.console2001
-                    ? (major ? TactileTheme.CONSOLE_PALE
+                    ? (major ? t.retroPale()
                             : 0x80D5DDF9)
                     : major ? t.accent
                             : TactileTheme.alpha(t.onSurfaceVariant,
@@ -234,9 +234,9 @@ public class MfSliderView extends View {
                 Math.min(w - dp(3), cx + half), bottom);
         if (t.console2001) {
             // Amber index triangle over the current detent.
-            indicatorPaint.setColor(TactileTheme.CONSOLE_AMBER);
+            indicatorPaint.setColor(t.retroWayfinding());
             indicatorPaint.setShadowLayer(dp(4f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    t.retroWayfinding());
             final android.graphics.Path tri =
                     new android.graphics.Path();
             tri.moveTo(cx - dp(6f), dp(1f));

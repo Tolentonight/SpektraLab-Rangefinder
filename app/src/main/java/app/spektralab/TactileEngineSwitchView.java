@@ -109,6 +109,10 @@ public class TactileEngineSwitchView extends View {
         final float w = getWidth();
         final float h = getHeight();
         if (w <= 0 || h <= 0) return;
+        if (t.console2001) {
+            drawRetroButtons(canvas, w, h);
+            return;
+        }
         final float radius = h / 2f;
         final float density = getResources().getDisplayMetrics().density;
         // Track: panel fill, darker top edge, lighter bottom edge
@@ -116,7 +120,7 @@ public class TactileEngineSwitchView extends View {
         tmpRect.set(0, 0, w, h);
         if (t.console2001) {
             Console2001Drawable.drawMetal(canvas, tmpRect, radius,
-                    density);
+                    density, Console2001Drawable.variantOf(t));
         } else {
             trackPaint.setColor(t.surfaceContainer);
             canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
@@ -144,8 +148,8 @@ public class TactileEngineSwitchView extends View {
         tmpRect.set(thumbLeft, dp(PAD_DP),
                 thumbLeft + thumbW, dp(PAD_DP) + thumbH);
         if (t.console2001) {
-            Console2001Drawable.drawCarbon(canvas, tmpRect, thumbRadius,
-                    density);
+            Console2001Drawable.drawSelected(canvas, tmpRect, thumbRadius,
+                    density, Console2001Drawable.variantOf(t));
         } else {
             thumbPaint.setColor(t.panelActive);
             canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius,
@@ -157,19 +161,19 @@ public class TactileEngineSwitchView extends View {
         final float ty = h / 2f - (fm.ascent + fm.descent) / 2f;
         final boolean fotu = engine == FilmRollStore.ENGINE_FOTUFILM;
         textPaint.setColor(t.console2001 && !fotu
-                ? TactileTheme.CONSOLE_AMBER : t.onSurface);
+                ? t.retroWayfinding() : t.onSurface);
         if (t.console2001 && !fotu) {
             textPaint.setShadowLayer(dp(4f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    t.retroWayfinding());
         } else {
             textPaint.clearShadowLayer();
         }
         canvas.drawText("SpektraLab", w / 4f, ty, textPaint);
         textPaint.setColor(t.console2001 && fotu
-                ? TactileTheme.CONSOLE_AMBER : t.onSurface);
+                ? t.retroWayfinding() : t.onSurface);
         if (t.console2001 && fotu) {
             textPaint.setShadowLayer(dp(4f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    t.retroWayfinding());
         } else {
             textPaint.clearShadowLayer();
         }
@@ -177,12 +181,79 @@ public class TactileEngineSwitchView extends View {
         textPaint.clearShadowLayer();
     }
 
+    /** Retro-hardware engine switch: two joined metal buttons
+     *  (8dp outer corners, square seam), selected half takes the
+     *  selected fill with SPEKTRA / FOTUFILM labels. The thumb
+     *  offset still animates the seam position. */
+    private void drawRetroButtons(Canvas canvas, float w, float h) {
+        final TactileTheme t = theme;
+        final float density = getResources().getDisplayMetrics().density;
+        final float sink = isPressed() ? dp(2f) : 0f;
+        canvas.save();
+        canvas.translate(0f, sink);
+        final float bh = h - sink;
+        tmpRect.set(0, 0, w, bh);
+        Console2001Drawable.drawMetal(canvas, tmpRect, dp(8f), density,
+                Console2001Drawable.variantOf(t));
+        // Selected half, clipped to the joined-button outline.
+        final float half = w / 2f;
+        final float selLeft = thumbOffset * half;
+        canvas.save();
+        final android.graphics.Path clip = new android.graphics.Path();
+        clip.addRoundRect(new android.graphics.RectF(0, 0, w, bh),
+                dp(8f), dp(8f), android.graphics.Path.Direction.CW);
+        canvas.clipPath(clip);
+        tmpRect.set(selLeft, 0, selLeft + half, bh);
+        Console2001Drawable.drawSelected(canvas, tmpRect, 0f, density,
+                Console2001Drawable.variantOf(t));
+        canvas.restore();
+        // Seam line.
+        edgePaint.setColor(t.creamConsole ? 0xFFB08D57 : 0xFF5D6FB4);
+        edgePaint.setStrokeWidth(Math.max(1f, dp(1f)));
+        canvas.drawLine(half, dp(2f), half, bh - dp(2f), edgePaint);
+        final boolean fotu = engine == FilmRollStore.ENGINE_FOTUFILM;
+        final Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final float ty = bh / 2f - (fm.ascent + fm.descent) / 2f;
+        textPaint.setTextSize(sp(12f));
+        textPaint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        textPaint.setColor(!fotu ? t.retroSelectedText()
+                : t.retroEngraved());
+        if (!fotu) {
+            textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    t.retroWayfinding());
+        } else {
+            textPaint.clearShadowLayer();
+        }
+        canvas.drawText("SPEKTRA", w / 4f, ty, textPaint);
+        textPaint.setColor(fotu ? t.retroSelectedText()
+                : t.retroEngraved());
+        if (fotu) {
+            textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    t.retroWayfinding());
+        } else {
+            textPaint.clearShadowLayer();
+        }
+        canvas.drawText("FOTUFILM", w * 3f / 4f, ty, textPaint);
+        textPaint.clearShadowLayer();
+        canvas.restore();
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (!isEnabled()) return false;
-        if (e.getActionMasked() != MotionEvent.ACTION_UP) {
-            return e.getActionMasked() == MotionEvent.ACTION_DOWN;
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            setPressed(true);
+            invalidate();
+            return true;
         }
+        if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            setPressed(false);
+            invalidate();
+            return true;
+        }
+        if (e.getActionMasked() != MotionEvent.ACTION_UP) return false;
+        setPressed(false);
+        invalidate();
         final int next = e.getX() < getWidth() / 2f
                 ? FilmRollStore.ENGINE_SPEKTRALAB
                 : FilmRollStore.ENGINE_FOTUFILM;

@@ -61,6 +61,12 @@ public class M3SegmentedView extends View {
     private boolean[] disabledSegments;
     /** Label size; 13sp default, the 30dp zoom strip uses 11sp. */
     private float textSizeSp = TEXT_SP;
+    /** Retro focal style: separate metal buttons (7dp gaps, 8dp
+     *  corners) with a ratio label + mm sub-label, used by the zoom
+     *  switch on the retro-hardware presets only. */
+    private boolean focalStyle;
+    private String[] subLabels = new String[0];
+    private int pressedSegment = -1;
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -170,6 +176,12 @@ public class M3SegmentedView extends View {
         invalidate();
     }
 
+    public void setFocalStyle(boolean focal, String[] subs) {
+        focalStyle = focal;
+        subLabels = subs == null ? new String[0] : subs.clone();
+        invalidate();
+    }
+
     @Override
     public void setEnabled(boolean enabled) {
         super.setEnabled(enabled);
@@ -196,6 +208,11 @@ public class M3SegmentedView extends View {
         final int w = getWidth();
         final int h = getHeight();
         if (w <= 0 || h <= 0) return;
+        if (focalStyle && t instanceof TactileTheme
+                && ((TactileTheme) t).console2001) {
+            drawFocalButtons(canvas, w, h, (TactileTheme) t);
+            return;
+        }
         final float stroke = dp(STROKE_DP);
         final float radius = h / 2f;
 
@@ -206,7 +223,8 @@ public class M3SegmentedView extends View {
         final float density = getResources().getDisplayMetrics().density;
         final RectF outer = new RectF(0f, 0f, w, h);
         if (console) {
-            Console2001Drawable.drawMetal(canvas, outer, radius, density);
+            Console2001Drawable.drawMetal(canvas, outer, radius, density,
+                    Console2001Drawable.variantOf((TactileTheme) t));
         } else {
             fillPaint.setColor(t.surfaceContainer);
             canvas.drawRoundRect(outer, radius, radius, fillPaint);
@@ -240,8 +258,9 @@ public class M3SegmentedView extends View {
             if (console) {
                 // Carbon-black halftone selected segment; the amber
                 // selected text below is the wayfinding light.
-                Console2001Drawable.drawCarbonPath(canvas, p,
-                        new RectF(left, 0f, right, h), density);
+                Console2001Drawable.drawSelectedPath(canvas, p,
+                        new RectF(left, 0f, right, h), density,
+                        Console2001Drawable.variantOf((TactileTheme) t));
             } else {
                 fillPaint.setColor(t.primaryContainer);
                 canvas.drawPath(p, fillPaint);
@@ -304,7 +323,7 @@ public class M3SegmentedView extends View {
                 // for every other label/skin so it never leaks.
                 if (console && isSel) {
                     textPaint.setShadowLayer(dp(4f), 0f, 0f,
-                            TactileTheme.CONSOLE_AMBER);
+                            ((TactileTheme) t).retroWayfinding());
                 } else {
                     textPaint.clearShadowLayer();
                 }
@@ -320,6 +339,55 @@ public class M3SegmentedView extends View {
         }
     }
 
+    /** Retro focal buttons: one metal button per segment, selected
+     *  takes the selected fill; ratio over mm sub-label. */
+    private void drawFocalButtons(Canvas canvas, int w, int h,
+            TactileTheme t) {
+        final int n = Math.max(1, labels.length);
+        final float gap = dp(7f);
+        final float segW = (w - gap * (n - 1)) / n;
+        final float density = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < labels.length; i++) {
+            final float left = i * (segW + gap);
+            final float sink = i == pressedSegment ? dp(2f) : 0f;
+            final RectF r = new RectF(left, sink, left + segW, h);
+            if (i == selected) {
+                Console2001Drawable.drawSelected(canvas, r, dp(8f),
+                        density, Console2001Drawable.variantOf(t));
+            } else {
+                Console2001Drawable.drawMetal(canvas, r, dp(8f), density,
+                        Console2001Drawable.variantOf(t));
+            }
+            final boolean isSel = i == selected;
+            final int ink = isSel ? t.retroSelectedText()
+                    : t.retroEngraved();
+            textPaint.setColor(ink);
+            textPaint.setAlpha(isSegmentDisabled(i) ? DISABLED_ALPHA : 255);
+            if (isSel) {
+                textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                        t.retroWayfinding());
+            } else {
+                textPaint.clearShadowLayer();
+            }
+            AppFonts.applyToPaint(getContext(), textPaint,
+                    android.graphics.Typeface.BOLD);
+            textPaint.setTextSize(sp(14.5f));
+            final float cx = left + segW / 2f;
+            canvas.drawText(labels[i] == null ? "" : labels[i], cx,
+                    sink + h / 2f - dp(1f), textPaint);
+            if (i < subLabels.length && subLabels[i] != null) {
+                textPaint.setTextSize(sp(8.5f));
+                textPaint.setAlpha(isSegmentDisabled(i)
+                        ? DISABLED_ALPHA : 191);
+                canvas.drawText(subLabels[i], cx,
+                        sink + h / 2f + dp(12f), textPaint);
+            }
+            textPaint.setAlpha(255);
+        }
+        textPaint.clearShadowLayer();
+        textPaint.setTextSize(sp(textSizeSp));
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (!isEnabled() || labels.length == 0) return false;
@@ -329,6 +397,8 @@ public class M3SegmentedView extends View {
                 downX = event.getX();
                 downY = event.getY();
                 moved = false;
+                pressedSegment = segmentAt(event.getX());
+                invalidate();
                 return true;
             case MotionEvent.ACTION_MOVE:
                 if (Math.abs(event.getX() - downX) > slop
@@ -337,11 +407,10 @@ public class M3SegmentedView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                pressedSegment = -1;
+                invalidate();
                 if (!moved) {
-                    final int index = (int) (event.getX() / getWidth()
-                            * labels.length);
-                    final int clamped = Math.max(0,
-                            Math.min(index, labels.length - 1));
+                    final int clamped = segmentAt(event.getX());
                     if (isSegmentDisabled(clamped)) {
                         // Disabled, not dead: explain, do not select.
                         performHapticFeedback(
@@ -364,10 +433,28 @@ public class M3SegmentedView extends View {
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 moved = false;
+                pressedSegment = -1;
+                invalidate();
                 return true;
             default:
                 return super.onTouchEvent(event);
         }
+    }
+
+    /** Segment index for an x position, honouring the focal-style
+     *  gaps (a tap in a gap picks the nearer button). */
+    private int segmentAt(float x) {
+        if (labels.length == 0 || getWidth() <= 0) return 0;
+        if (focalStyle && theme instanceof TactileTheme
+                && ((TactileTheme) theme).console2001) {
+            final float gap = dp(7f);
+            final float segW = (getWidth() - gap * (labels.length - 1))
+                    / labels.length;
+            final int i = (int) ((x + gap / 2f) / (segW + gap));
+            return Math.max(0, Math.min(i, labels.length - 1));
+        }
+        final int index = (int) (x / getWidth() * labels.length);
+        return Math.max(0, Math.min(index, labels.length - 1));
     }
 
     /** A 4-point star (sparkle) path centred at (cx, cy) with outer
