@@ -17,7 +17,9 @@ import android.view.View;
  * (200 ms) and a switch vibrates once. Labels use the main text colour
  * (the prototype's choice, even where the thumb is pale yellow on the
  * Forest skin). No shadow layer: the thumb's shadow is a translucent
- * rounded rect behind it.
+ * rounded rect behind it. Console 2001: metal track, carbon-black
+ * halftone thumb, amber label on the selected engine, engraved
+ * indigo on the other.
  */
 public class TactileEngineSwitchView extends View {
 
@@ -108,17 +110,24 @@ public class TactileEngineSwitchView extends View {
         final float h = getHeight();
         if (w <= 0 || h <= 0) return;
         final float radius = h / 2f;
-        // Track: panel fill, darker top edge, lighter bottom edge.
+        final float density = getResources().getDisplayMetrics().density;
+        // Track: panel fill, darker top edge, lighter bottom edge
+        // (Console 2001: raised metal plate).
         tmpRect.set(0, 0, w, h);
-        trackPaint.setColor(t.surfaceContainer);
-        canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
-        edgePaint.setColor(t.shadowDark);
+        if (t.console2001) {
+            Console2001Drawable.drawMetal(canvas, tmpRect, radius,
+                    density);
+        } else {
+            trackPaint.setColor(t.surfaceContainer);
+            canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
+        }
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowDark);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         // The edge lines must end where the pill's corner curve
         // begins (x = radius): the old 6dp inset let the line ends
         // float outside the rounded corners, past the curve.
         canvas.drawLine(radius, dp(1.5f), w - radius, dp(1.5f), edgePaint);
-        edgePaint.setColor(t.shadowLight);
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowLight);
         canvas.drawLine(radius, h - dp(1.5f), w - radius, h - dp(1.5f),
                 edgePaint);
         // Thumb: a soft dark rounded rect behind it, then the active
@@ -134,14 +143,38 @@ public class TactileEngineSwitchView extends View {
         canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius, shadowPaint);
         tmpRect.set(thumbLeft, dp(PAD_DP),
                 thumbLeft + thumbW, dp(PAD_DP) + thumbH);
-        thumbPaint.setColor(t.panelActive);
-        canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius, thumbPaint);
-        // Labels, centred on each half.
-        textPaint.setColor(t.onSurface);
+        if (t.console2001) {
+            Console2001Drawable.drawCarbon(canvas, tmpRect, thumbRadius,
+                    density);
+        } else {
+            thumbPaint.setColor(t.panelActive);
+            canvas.drawRoundRect(tmpRect, thumbRadius, thumbRadius,
+                    thumbPaint);
+        }
+        // Labels, centred on each half. Console 2001: amber on the
+        // selected engine (wayfinding), engraved indigo on the other.
         final Paint.FontMetrics fm = textPaint.getFontMetrics();
         final float ty = h / 2f - (fm.ascent + fm.descent) / 2f;
+        final boolean fotu = engine == FilmRollStore.ENGINE_FOTUFILM;
+        textPaint.setColor(t.console2001 && !fotu
+                ? TactileTheme.CONSOLE_AMBER : t.onSurface);
+        if (t.console2001 && !fotu) {
+            textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+        } else {
+            textPaint.clearShadowLayer();
+        }
         canvas.drawText("SpektraLab", w / 4f, ty, textPaint);
+        textPaint.setColor(t.console2001 && fotu
+                ? TactileTheme.CONSOLE_AMBER : t.onSurface);
+        if (t.console2001 && fotu) {
+            textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+        } else {
+            textPaint.clearShadowLayer();
+        }
         canvas.drawText("Fotufilm", w * 3f / 4f, ty, textPaint);
+        textPaint.clearShadowLayer();
     }
 
     @Override

@@ -23,6 +23,13 @@ import android.content.SharedPreferences;
  *       white, active #E30613, accent #0057B8, shutter core black,
  *       with a halftone-dot panel pattern and a starburst selected
  *       segment (see panelPattern).</li>
+ *   <li>Console 2001 (light): periwinkle beveled brushed-metal
+ *       chassis, carbon-black halftone selected states and LED
+ *       windows, amber reserved for wayfinding only (selected text,
+ *       viewfinder frame/level/focus, EV index, LED digits, shutter
+ *       centre). The console2001 marker switches the tactile views
+ *       to that drawing language; it is an internal preset flag,
+ *       not part of the workshop JSON spec.</li>
  *   <li>自定义档位 ("custom:&lt;id&gt;"): user-saved palettes in the
  *       "我的自定义" drawer (see CustomSlots) -- Haze as the base,
  *       with four user-picked colours (switch / chassis /
@@ -73,6 +80,9 @@ public class TactileTheme extends M3Theme {
     public static final String SKIN_LEICA = "leica";
     /** v1 celebration preset: pop art, halftone panel, starburst switch. */
     public static final String SKIN_POP = "pop";
+    /** Console 2001 preset: periwinkle metal chassis, carbon-black
+     *  halftone selected states, amber wayfinding only. */
+    public static final String SKIN_CONSOLE2001 = "console2001";
     /** Legacy single-custom id. It is NOT in SKINS any more -- custom
      *  palettes live in slots ("custom:&lt;id&gt;", see CustomSlots)
      *  -- but a stored "custom" still resolves to the first slot
@@ -84,9 +94,26 @@ public class TactileTheme extends M3Theme {
      *  workshop skins are listed separately (see allSkinIds and the
      *  "我的自定义" drawer) and are not in this array. */
     public static final String[] SKINS = {SKIN_HAZE, SKIN_FOREST, SKIN_LEICA,
-            SKIN_POP};
+            SKIN_POP, SKIN_CONSOLE2001};
     public static final String[] SKIN_LABELS = {"Haze 粉灰", "Forest 绿机",
-            "Leica 黑银", "Pop 波普"};
+            "Leica 黑银", "Pop 波普", "Console 2001"};
+
+    // Console 2001 palette (only the console2001 preset and its
+    // drawing branches read these; other skins never see them).
+    /** Amber wayfinding light: selected text/glow, viewfinder
+     *  frame/level/focus, EV index, LED digits, shutter centre.
+     *  Used nowhere else on this skin. */
+    public static final int CONSOLE_AMBER = 0xFFFFB000;
+    /** Carbon-black halftone base (selected states, LED windows). */
+    public static final int CONSOLE_CARBON = 0xFF14161D;
+    /** Carbon gradient top / raised carbon edge. */
+    public static final int CONSOLE_CARBON_HI = 0xFF262A35;
+    /** Engraved label ink on the metal chassis. */
+    public static final int CONSOLE_ENGRAVED = 0xFF2A3468;
+    /** Chassis / plate border. */
+    public static final int CONSOLE_BORDER = 0xFF5D6FB4;
+    /** Pale periwinkle text on carbon (unselected LED-adjacent labels). */
+    public static final int CONSOLE_PALE = 0xFFD5DDF9;
 
     private static final String PREFS = "tactile_theme";
     private static final String KEY_SKIN = "skin";
@@ -157,6 +184,12 @@ public class TactileTheme extends M3Theme {
      *  to solid. A user override in prefs ("shutter_pattern") wins
      *  over this; see effectiveShutterPattern(). */
     public final String shutterPattern;
+    /** True only for the Console 2001 preset: the tactile views draw
+     *  the periwinkle metal / carbon halftone / amber-wayfinding
+     *  language instead of the plain tactile fills. Internal preset
+     *  marker (like panelPattern for Pop); workshop skins cannot set
+     *  it and the JSON spec does not carry it. */
+    public final boolean console2001;
 
     private TactileTheme(String skin, int panelActive, int accent,
                          int shutterCore, int shutterRing, int shadowLight,
@@ -175,7 +208,7 @@ public class TactileTheme extends M3Theme {
                          int inverseOnSurface, int inversePrimary,
                          int shutter, boolean dark,
                          int frameLine, int levelLine, boolean panelPattern,
-                         String shutterPattern) {
+                         String shutterPattern, boolean console2001) {
         super(primary, onPrimary, primaryContainer, onPrimaryContainer,
                 secondary, secondaryContainer, onSecondaryContainer,
                 tertiary, tertiaryContainer, onTertiaryContainer, surface,
@@ -202,6 +235,7 @@ public class TactileTheme extends M3Theme {
         this.shutterPattern = shutterPattern != null
                 && isValidShutterPattern(shutterPattern)
                 ? shutterPattern : SHUTTER_PATTERN_SOLID;
+        this.console2001 = console2001;
     }
 
     /** Haze 粉灰: light, pink-grey chassis, pink active. */
@@ -217,7 +251,8 @@ public class TactileTheme extends M3Theme {
                 0xFF232227, 0xFF6C6770, 0xFFA79BA2, 0xFFD8CFD5,
                 0xFFB3261E, 0xFFF9DEDC, 0xFF601410, 0x80000000,
                 0xFF2C2D32, 0xFFF7F1F4, 0xFFE58AC4, 0xFF2C2D32, false,
-                0xCCFFFFFF, 0xFFF3B5DC, false, SHUTTER_PATTERN_SOLID);
+                0xCCFFFFFF, 0xFFF3B5DC, false, SHUTTER_PATTERN_SOLID,
+                false);
     }
 
     /** Forest 绿机: dark green chassis, pale-yellow active. */
@@ -233,7 +268,8 @@ public class TactileTheme extends M3Theme {
                 0xFFF4F7F4, 0xFFB7CDB9, 0xFF7FA387, 0xFF3D6B4A,
                 0xFFFFB4AB, 0xFF93000A, 0xFFFFDAD6, 0x80000000,
                 0xFFF4F7F4, 0xFF2F5D3E, 0xFFEB6A38, 0xFFF3D68A, true,
-                0xCCFFFFFF, 0xFFF2D488, false, SHUTTER_PATTERN_SOLID);
+                0xCCFFFFFF, 0xFFF2D488, false, SHUTTER_PATTERN_SOLID,
+                false);
     }
 
     /** Leica 旁轴黑银: dark grey chassis, red active and red shutter. */
@@ -249,7 +285,8 @@ public class TactileTheme extends M3Theme {
                 0xFFF2F2F4, 0xFFA3A7B2, 0xFF6E727C, 0xFF494D56,
                 0xFFFFB4AB, 0xFF93000A, 0xFFFFDAD6, 0x80000000,
                 0xFFF2F2F4, 0xFF2C2E33, 0xFFD93829, 0xFFD93829, true,
-                0xCCFFFFFF, 0xFFD93829, false, SHUTTER_PATTERN_SOLID);
+                0xCCFFFFFF, 0xFFD93829, false, SHUTTER_PATTERN_SOLID,
+                false);
     }
 
     /** Pop 波普: v1 celebration preset. Loud pop-art colours -- bright
@@ -269,7 +306,35 @@ public class TactileTheme extends M3Theme {
                 0xFF111111, 0xFF4A4A4A, 0xFF111111, 0xFF8A8A8A,
                 0xFFB3261E, 0xFFF9DEDC, 0xFF410E0B, 0x80000000,
                 0xFF111111, 0xFFFFFFFF, 0xFFE30613, 0xFF111111, false,
-                0xCCFFFFFF, 0xFF0057B8, true, SHUTTER_PATTERN_STAR);
+                0xCCFFFFFF, 0xFF0057B8, true, SHUTTER_PATTERN_STAR, false);
+    }
+
+    /** Console 2001: periwinkle beveled brushed-metal chassis
+     *  (gradient #BCC8F2 -> #93A5DC -> #C9D3F6 -> #8296D2, drawn by
+     *  Console2001Drawable; surface is its mid tone), carbon-black
+     *  halftone selected states (panelActive / primaryContainer) with
+     *  amber selected text (onPrimaryContainer), engraved indigo
+     *  labels (onSurface) and amber frame/level lines. Amber is the
+     *  primary/accent wayfinding colour and appears nowhere else:
+     *  containers, text and outlines stay in the periwinkle family.
+     *  Light theme (dark status-bar icons on the pale chassis);
+     *  every colour is explicit, so auto-contrast never touches it. */
+    public static TactileTheme console2001() {
+        return new TactileTheme(SKIN_CONSOLE2001,
+                CONSOLE_CARBON, CONSOLE_AMBER, 0xFFB9C6F0, 0xFF2C3140,
+                0xBFFFFFFF, 0x59262F5E,
+                CONSOLE_AMBER, CONSOLE_CARBON, CONSOLE_CARBON,
+                CONSOLE_AMBER,
+                CONSOLE_CARBON_HI, 0xFFC9D3F6, CONSOLE_ENGRAVED,
+                CONSOLE_BORDER, 0xFFD5DDF9, CONSOLE_ENGRAVED,
+                0xFF93A5DC, 0xFF8296D2, 0xFFC9D3F6,
+                0xFFD5DDF9, 0xFFBCC8F2, 0xFFA9B9E8, 0xFF93A5DC, 0xFF8296D2,
+                CONSOLE_ENGRAVED, 0xFF3D4C96, CONSOLE_BORDER, 0xFF7E90CC,
+                0xFFB3261E, 0xFFF9DEDC, 0xFF601410, 0x80000000,
+                CONSOLE_CARBON, CONSOLE_AMBER, CONSOLE_AMBER, 0xFFB9C6F0,
+                false,
+                CONSOLE_AMBER, CONSOLE_AMBER, false,
+                SHUTTER_PATTERN_SOLID, true);
     }
 
     /** The theme for a built-in skin id; unknown ids fall back to Haze.
@@ -280,6 +345,7 @@ public class TactileTheme extends M3Theme {
         if (SKIN_FOREST.equals(skin)) return forest();
         if (SKIN_LEICA.equals(skin)) return leica();
         if (SKIN_POP.equals(skin)) return pop();
+        if (SKIN_CONSOLE2001.equals(skin)) return console2001();
         return haze();
     }
 
@@ -314,7 +380,7 @@ public class TactileTheme extends M3Theme {
         return false;
     }
 
-    /** All skin ids in settings-sheet order: the five built-ins, then
+    /** All skin ids in settings-sheet order: the built-ins, then
      *  the installed workshop skins (by name). */
     public static String[] allSkinIds(Context ctx) {
         final java.util.List<WorkshopSkinStore.WorkshopSkin> installed =
@@ -563,7 +629,7 @@ public class TactileTheme extends M3Theme {
                 role(colors, "frameLine", null, base.frameLine),
                 role(colors, "levelLine", null, base.levelLine),
                 panelPattern,
-                shutterPattern);
+                shutterPattern, false);
     }
 
     /** fromRoles with a solid shutter pattern (the custom palette's

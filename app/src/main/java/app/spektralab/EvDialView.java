@@ -21,6 +21,9 @@ import android.view.View;
  * indicator by only a few pixels, which reads as a bug, so the
  * indicator here travels proportionally from the first to the last
  * tick). Disabled (manual exposure) dims the dial and ignores input.
+ * Console 2001: the track is a carbon knurled wheel (stripes shift
+ * with the value), ticks are pale periwinkle, and the index is an
+ * amber triangle over the current tick.
  */
 public class EvDialView extends View {
 
@@ -136,17 +139,41 @@ public class EvDialView extends View {
         final float h = getHeight();
         if (w <= 0 || h <= 0 || steps.length == 0) return;
         final float radius = dp(RADIUS_DP);
-        // Track: panel fill, darker top edge, lighter bottom edge.
+        final float density = getResources().getDisplayMetrics().density;
+        // Track: panel fill, darker top edge, lighter bottom edge
+        // (Console 2001: carbon knurled wheel, stripes below).
         tmpRect.set(0, 0, w, h);
-        trackPaint.setColor(t.surfaceContainer);
-        canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
-        edgePaint.setColor(t.shadowDark);
+        if (t.console2001) {
+            Console2001Drawable.drawCarbon(canvas, tmpRect, radius,
+                    density);
+            // Knurling: vertical light/dark stripes whose phase
+            // follows the value, so the wheel reads as turning.
+            canvas.save();
+            final android.graphics.Path wheelClip =
+                    new android.graphics.Path();
+            wheelClip.addRoundRect(tmpRect, radius, radius,
+                    android.graphics.Path.Direction.CW);
+            canvas.clipPath(wheelClip);
+            edgePaint.setStrokeWidth(dp(2f));
+            final float phase = (index * dp(3f)) % dp(9f);
+            for (float x = -dp(9f) + phase; x < w; x += dp(9f)) {
+                edgePaint.setColor(0x40FFFFFF);
+                canvas.drawLine(x, 0, x, h, edgePaint);
+                edgePaint.setColor(0x66000000);
+                canvas.drawLine(x + dp(2f), 0, x + dp(2f), h, edgePaint);
+            }
+            canvas.restore();
+        } else {
+            trackPaint.setColor(t.surfaceContainer);
+            canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
+        }
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowDark);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         // The edge lines must end where the corner curve begins
         // (x = radius): the old 6dp inset let the line ends float
         // outside the rounded corners, past the curve.
         canvas.drawLine(radius, dp(1.5f), w - radius, dp(1.5f), edgePaint);
-        edgePaint.setColor(t.shadowLight);
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowLight);
         canvas.drawLine(radius, h - dp(1.5f), w - radius, h - dp(1.5f),
                 edgePaint);
         // Ticks: ends and centre are major (taller, accent).
@@ -157,8 +184,12 @@ public class EvDialView extends View {
             final boolean major = i == 0 || i == steps.length - 1
                     || i == steps.length / 2;
             final float len = dp(major ? MAJOR_TICK_DP : MINOR_TICK_DP);
-            tickPaint.setColor(major ? t.accent
-                    : TactileTheme.alpha(t.onSurfaceVariant, 0.45f));
+            tickPaint.setColor(t.console2001
+                    ? (major ? TactileTheme.CONSOLE_PALE
+                            : 0x80D5DDF9)
+                    : major ? t.accent
+                            : TactileTheme.alpha(t.onSurfaceVariant,
+                                    0.45f));
             final float x = tickX(i);
             canvas.drawLine(x, cy - len / 2f, x, cy + len / 2f, tickPaint);
         }
@@ -169,8 +200,24 @@ public class EvDialView extends View {
         final float bottom = h - dp(3);
         tmpRect.set(Math.max(dp(3), cx - half), top,
                 Math.min(w - dp(3), cx + half), bottom);
-        indicatorPaint.setColor(t.panelActive);
-        canvas.drawRoundRect(tmpRect, dp(6), dp(6), indicatorPaint);
+        if (t.console2001) {
+            // Amber index triangle over the current tick (the
+            // wayfinding mark); the carbon wheel needs no block.
+            indicatorPaint.setColor(TactileTheme.CONSOLE_AMBER);
+            indicatorPaint.setShadowLayer(dp(4f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+            final android.graphics.Path tri =
+                    new android.graphics.Path();
+            tri.moveTo(cx - dp(6f), dp(1f));
+            tri.lineTo(cx + dp(6f), dp(1f));
+            tri.lineTo(cx, dp(9f));
+            tri.close();
+            canvas.drawPath(tri, indicatorPaint);
+            indicatorPaint.clearShadowLayer();
+        } else {
+            indicatorPaint.setColor(t.panelActive);
+            canvas.drawRoundRect(tmpRect, dp(6), dp(6), indicatorPaint);
+        }
     }
 
     @Override

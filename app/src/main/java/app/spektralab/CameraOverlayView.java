@@ -12,7 +12,11 @@ import android.view.View;
 /**
  * The viewfinder overlay -- guides and the level indicator.
  *
- * <p>Material You restyle: flat, no glow, no amber. The grid is the
+ * <p>Material You restyle: flat, no glow, no amber (the Console
+ * 2001 skin is the deliberate exception: its frameLine/levelLine
+ * are amber wayfinding, the focus box and level reference segments
+ * follow, and the angle badge is a carbon LED pill with amber
+ * digits via the inverse roles). The grid is the
  * skin's frameLine with a dark halo, so it reads on any scene (a flat
  * onSurface line vanished at night); the level line and centre dot are
  * the skin's levelLine; the angle badge is an inverseSurface pill with
@@ -385,7 +389,9 @@ public class CameraOverlayView extends View {
             // segments read as one continuous line and a tilt visibly
             // breaks the active line away from them. Plain white at
             // ~60% opacity, the active line's width, never green.
-            paint.setColor(0x99FFFFFF);
+            paint.setColor(theme instanceof TactileTheme
+                    && ((TactileTheme) theme).console2001
+                    ? 0x99FFB000 : 0x99FFFFFF);
             paint.setStrokeWidth(dp(1.5f));
             paint.setStyle(Paint.Style.STROKE);
             if (orientationBucket == 90 || orientationBucket == 270) {
@@ -444,11 +450,14 @@ public class CameraOverlayView extends View {
                 }
             }
             if (focusState != FOCUS_IDLE) {
+                final boolean console = theme instanceof TactileTheme
+                        && ((TactileTheme) theme).console2001;
                 final int color = focusState == FOCUS_LOCKED
                         ? (theme != null ? theme.primary : 0xFF4CAF50)
                         : focusState == FOCUS_FAILED
                                 ? 0xFFE57373
-                                : 0xFFFFFFFF;
+                                : console ? TactileTheme.CONSOLE_AMBER
+                                        : 0xFFFFFFFF;
                 final float half = dp(32) * scale;
                 // Clamp the centre so the brackets never draw
                 // half off-screen at the viewfinder's edges.

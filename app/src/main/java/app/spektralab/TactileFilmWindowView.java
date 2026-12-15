@@ -15,7 +15,9 @@ import android.view.View;
  * left/right to switch film, tap to open the film drawer. While
  * pressed the window scales to 0.97. The card's colours follow the
  * film's box scheme (Kodak yellow, Fuji green, B&W silver, generic
- * dark), exactly as FilmBoxArt draws them.
+ * dark), exactly as FilmBoxArt draws them. Console 2001: the frame
+ * is the carbon-black halftone plate; the card keeps its scheme
+ * colours and gold labels (no amber here).
  */
 public class TactileFilmWindowView extends View {
 
@@ -123,17 +125,23 @@ public class TactileFilmWindowView extends View {
         if (w <= 0 || h <= 0) return;
         // Window: dark inset frame, darker top edge, lighter bottom edge.
         tmpRect.set(0, 0, w, h);
-        fillPaint.setColor(t.filmWindowBg);
-        canvas.drawRoundRect(tmpRect, dp(RADIUS_DP), dp(RADIUS_DP),
-                fillPaint);
-        edgePaint.setColor(0x66000000);
+        if (t.console2001) {
+            Console2001Drawable.drawCarbon(canvas, tmpRect,
+                    dp(RADIUS_DP),
+                    getResources().getDisplayMetrics().density);
+        } else {
+            fillPaint.setColor(t.filmWindowBg);
+            canvas.drawRoundRect(tmpRect, dp(RADIUS_DP), dp(RADIUS_DP),
+                    fillPaint);
+        }
+        edgePaint.setColor(t.console2001 ? 0x00000000 : 0x66000000);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         // The edge lines must end where the corner curve begins
         // (x = radius): the old 6dp inset let the line ends float
         // outside the rounded corners, past the curve.
         canvas.drawLine(dp(RADIUS_DP), dp(1.5f),
                 w - dp(RADIUS_DP), dp(1.5f), edgePaint);
-        edgePaint.setColor(t.shadowLight);
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowLight);
         canvas.drawLine(dp(RADIUS_DP), h - dp(1.5f),
                 w - dp(RADIUS_DP), h - dp(1.5f), edgePaint);
         // Top row: FILM | ISO, gold, 8.5sp bold, slight letter spacing.

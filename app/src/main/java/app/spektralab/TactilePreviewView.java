@@ -19,7 +19,9 @@ import android.view.View;
  * the roll count ("shot/size") with the roll state under it. Pressing
  * sinks it 2.5dp (the prototype's .mech press). No stroke, no badge:
  * the prototype's box is a plain inset panel with the picture or the
- * count only.
+ * count only. Console 2001: the card is a carbon-black halftone
+ * LED window -- amber count digits, pale state label; the thumbnail
+ * sits in the same carbon frame.
  */
 public class TactilePreviewView extends View {
 
@@ -121,8 +123,13 @@ public class TactilePreviewView extends View {
         // box has no heavy outline).
         final float radius = dp(15);
         tmpRect.set(0, 0, w, h);
-        cardFill.setColor(theme.surfaceContainer);
-        canvas.drawRoundRect(tmpRect, radius, radius, cardFill);
+        if (theme.console2001) {
+            Console2001Drawable.drawCarbon(canvas, tmpRect, radius,
+                    getResources().getDisplayMetrics().density);
+        } else {
+            cardFill.setColor(theme.surfaceContainer);
+            canvas.drawRoundRect(tmpRect, radius, radius, cardFill);
+        }
         if (realistic) {
             drawRoll(canvas, w, h);
         } else {
@@ -160,7 +167,8 @@ public class TactilePreviewView extends View {
         final float cy = area.centerY();
         final float rw = area.width() * 0.28f;
         final float rh = area.height() * 0.30f;
-        glyphPaint.setColor(theme.onSurfaceVariant);
+        glyphPaint.setColor(theme.console2001
+                ? TactileTheme.CONSOLE_PALE : theme.onSurfaceVariant);
         glyphPaint.setStyle(Paint.Style.STROKE);
         glyphPaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         picRect.set(cx - rw, cy - rh, cx + rw, cy + rh);
@@ -183,7 +191,8 @@ public class TactilePreviewView extends View {
         final boolean hasLabel = !TextUtils.isEmpty(rollState);
         textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
         textPaint.setTextSize(sp(13.5f));
-        textPaint.setColor(theme.onSurface);
+        textPaint.setColor(theme.console2001
+                ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
         final Paint.FontMetrics fmCount = textPaint.getFontMetrics();
         final float countH = fmCount.descent - fmCount.ascent;
         float labelH = 0f;
@@ -191,7 +200,9 @@ public class TactilePreviewView extends View {
         if (hasLabel) {
             textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
-            textPaint.setColor(theme.onSurfaceVariant);
+            textPaint.setColor(theme.console2001
+                    ? TactileTheme.CONSOLE_PALE
+                    : theme.onSurfaceVariant);
             fmLabel = textPaint.getFontMetrics();
             labelH = fmLabel.descent - fmLabel.ascent;
         }
@@ -201,12 +212,20 @@ public class TactilePreviewView extends View {
         final float cx = w / 2f;
         textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.BOLD));
         textPaint.setTextSize(sp(13.5f));
-        textPaint.setColor(theme.onSurface);
+        textPaint.setColor(theme.console2001
+                ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
+        if (theme.console2001) {
+            textPaint.setShadowLayer(dp(5f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+        }
         canvas.drawText(count, cx, blockTop - fmCount.ascent, textPaint);
+        textPaint.clearShadowLayer();
         if (hasLabel && fmLabel != null) {
             textPaint.setTypeface(AppFonts.forStyle(getContext(), Typeface.NORMAL));
             textPaint.setTextSize(sp(9));
-            textPaint.setColor(theme.onSurfaceVariant);
+            textPaint.setColor(theme.console2001
+                    ? TactileTheme.CONSOLE_PALE
+                    : theme.onSurfaceVariant);
             canvas.drawText(rollState, cx,
                     blockTop + countH + gap - fmLabel.ascent, textPaint);
         }

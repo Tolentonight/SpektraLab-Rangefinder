@@ -21,7 +21,9 @@ import android.view.View;
  * detent on release. The knob animates (180 ms) and a state change
  * vibrates once. No text, no shadow layer: the inset is a darker top
  * edge and a lighter bottom edge, the knob's shadow is a translucent
- * circle behind it.
+ * circle behind it. Console 2001: metal track; off is a metal knob
+ * with an engraved bolt, auto/on are carbon knobs (pale bolt on
+ * auto, amber bolt on on -- amber only signals the live state).
  */
 public class TactileFlashSliderView extends View {
 
@@ -160,18 +162,25 @@ public class TactileFlashSliderView extends View {
         canvas.save();
         canvas.clipRect(0, 0, w, h);
         final float radius = h / 2f;
+        final float density = getResources().getDisplayMetrics().density;
         // Track: panel fill with a darker top edge (inset) and a lighter
-        // bottom edge, per the prototype's inset shadow.
+        // bottom edge, per the prototype's inset shadow (Console
+        // 2001: raised metal plate).
         tmpRect.set(0, 0, w, h);
-        trackPaint.setColor(t.surfaceContainer);
-        canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
-        edgePaint.setColor(t.shadowDark);
+        if (t.console2001) {
+            Console2001Drawable.drawMetal(canvas, tmpRect, radius,
+                    density);
+        } else {
+            trackPaint.setColor(t.surfaceContainer);
+            canvas.drawRoundRect(tmpRect, radius, radius, trackPaint);
+        }
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowDark);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         // The edge lines must end where the pill's corner curve
         // begins (x = radius): the old 6dp inset let the line ends
         // float outside the rounded corners, past the curve.
         canvas.drawLine(radius, dp(1.5f), w - radius, dp(1.5f), edgePaint);
-        edgePaint.setColor(t.shadowLight);
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowLight);
         canvas.drawLine(radius, h - dp(1.5f), w - radius, h - dp(1.5f),
                 edgePaint);
         // Knob: a soft dark circle behind it, then the knob itself,
@@ -186,18 +195,27 @@ public class TactileFlashSliderView extends View {
         // so the translucency has to be set after it, every draw.
         shadowPaint.setAlpha(70);
         canvas.drawCircle(knobCx, knobCy + dp(1f), knobR, shadowPaint);
-        switch (flash) {
-            case CameraSettings.FLASH_AUTO:
-                knobPaint.setColor(t.panelActive);
-                break;
-            case CameraSettings.FLASH_ON:
-                knobPaint.setColor(t.flashOn);
-                break;
-            default:
-                knobPaint.setColor(t.surface);
-                break;
+        if (t.console2001 && flash != CameraSettings.FLASH_OFF) {
+            // Carbon knob for auto/on (selected-state language).
+            tmpRect.set(knobCx - knobR, knobCy - knobR,
+                    knobCx + knobR, knobCy + knobR);
+            Console2001Drawable.drawCarbon(canvas, tmpRect, knobR,
+                    density);
+        } else {
+            switch (flash) {
+                case CameraSettings.FLASH_AUTO:
+                    knobPaint.setColor(t.panelActive);
+                    break;
+                case CameraSettings.FLASH_ON:
+                    knobPaint.setColor(t.flashOn);
+                    break;
+                default:
+                    knobPaint.setColor(t.console2001
+                            ? 0xFFC9D3F6 : t.surface);
+                    break;
+            }
+            canvas.drawCircle(knobCx, knobCy, knobR, knobPaint);
         }
-        canvas.drawCircle(knobCx, knobCy, knobR, knobPaint);
         edgePaint.setStyle(Paint.Style.STROKE);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1)));
         edgePaint.setColor(t.onSurface);
@@ -205,8 +223,15 @@ public class TactileFlashSliderView extends View {
         canvas.drawCircle(knobCx, knobCy, knobR - dp(0.5f), edgePaint);
         edgePaint.setAlpha(255);
         edgePaint.setStyle(Paint.Style.FILL);
-        // Lightning bolt, centred on the knob.
-        if (flash == CameraSettings.FLASH_ON) {
+        // Lightning bolt, centred on the knob. Console 2001: amber
+        // only on ON, pale on the carbon auto knob, engraved on off.
+        if (t.console2001) {
+            boltPaint.setColor(flash == CameraSettings.FLASH_ON
+                    ? TactileTheme.CONSOLE_AMBER
+                    : flash == CameraSettings.FLASH_AUTO
+                            ? TactileTheme.CONSOLE_PALE
+                            : TactileTheme.CONSOLE_ENGRAVED);
+        } else if (flash == CameraSettings.FLASH_ON) {
             boltPaint.setColor(0xFF1C1917);
         } else {
             boltPaint.setColor(t.onSurface);

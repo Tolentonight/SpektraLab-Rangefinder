@@ -5,6 +5,9 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
@@ -17,7 +20,10 @@ import android.view.View;
  * down, the shutter itself on release (still inside, 12dp tolerance).
  * No shadow layer: the drop shadow is a translucent dark circle behind
  * the key. Colours come from the skin (Leica red, Forest pale yellow,
- * Haze dark).
+ * Haze dark). Console 2001: a knurled ring around a metal dome, with
+ * an amber inner ring and centre dot (wayfinding only); the press
+ * sink/scale is unchanged, and a user shutter pattern still draws
+ * faintly on the dome.
  */
 public class TactileShutterView extends View {
 
@@ -103,6 +109,11 @@ public class TactileShutterView extends View {
         canvas.drawCircle(cx, cy + dp(pressed ? 1f : 1.5f), shadowR,
                 paint);
         paint.setAlpha(255);
+        if (t.console2001) {
+            drawConsoleKey(canvas, cx, cy, outerR);
+            canvas.restore();
+            return;
+        }
         // Outer ring: 3dp shutter-ring stroke.
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(RING_DP));
@@ -136,6 +147,63 @@ public class TactileShutterView extends View {
         canvas.drawCircle(cx, cy,
                 (outerR - dp(MICRO_INSET_DP)) * discScale, paint);
         canvas.restore();
+    }
+
+    /** Console 2001 key: knurled outer ring (alternating light/dark
+     *  wedges), metal dome with a radial highlight, amber inner ring
+     *  and centre dot. The dome tracks the press scale; the ring
+     *  stays put, like a real key in its collar. */
+    private void drawConsoleKey(Canvas canvas, float cx, float cy,
+            float outerR) {
+        // Knurled ring: 45 wedges, 4 degrees light / 4 degrees dark.
+        paint.setStyle(Paint.Style.FILL);
+        final RectF ringRect = new RectF(cx - outerR, cy - outerR,
+                cx + outerR, cy + outerR);
+        for (int i = 0; i < 45; i++) {
+            paint.setColor(i % 2 == 0 ? 0xFF6B7490 : 0xFF2C3140);
+            canvas.drawArc(ringRect, i * 8f, 8f, true, paint);
+        }
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, dp(1f)));
+        paint.setColor(0xFF454E63);
+        canvas.drawCircle(cx, cy, outerR - dp(0.5f), paint);
+        // Metal dome, scaled while pressed.
+        final float domeR = (outerR - dp(7f)) * discScale;
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new RadialGradient(cx - domeR * 0.35f,
+                cy - domeR * 0.4f, domeR * 1.5f,
+                new int[]{0xFFF2F5FF, 0xFFB9C6F0, 0xFF8498D6,
+                        0xFF6478BA},
+                new float[]{0f, 0.42f, 0.75f, 1f},
+                Shader.TileMode.CLAMP));
+        canvas.drawCircle(cx, cy, domeR, paint);
+        paint.setShader(null);
+        // A user-chosen shutter pattern still shows on the dome,
+        // faint indigo, under the amber ring/dot.
+        if (!TactileTheme.SHUTTER_PATTERN_SOLID.equals(pattern)) {
+            canvas.save();
+            final Path clip = new Path();
+            clip.addCircle(cx, cy, domeR, Path.Direction.CW);
+            canvas.clipPath(clip);
+            drawShutterPattern(canvas, cx, cy, domeR, 0x332A3468);
+            canvas.restore();
+        }
+        // Amber inner ring + centre dot: the only amber on the key.
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(2f));
+        paint.setColor(TactileTheme.CONSOLE_AMBER);
+        paint.setShadowLayer(dp(5f), 0f, 0f,
+                TactileTheme.CONSOLE_AMBER);
+        canvas.drawCircle(cx, cy, domeR - dp(1f), paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new RadialGradient(cx - dp(2f), cy - dp(2f),
+                dp(8f),
+                new int[]{0xFFFFE9BB, TactileTheme.CONSOLE_AMBER,
+                        0xFF9C6700},
+                new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+        canvas.drawCircle(cx, cy, dp(5.5f) * discScale, paint);
+        paint.setShader(null);
+        paint.clearShadowLayer();
     }
 
     /** Draw the shutter pattern inside the core disc (the caller

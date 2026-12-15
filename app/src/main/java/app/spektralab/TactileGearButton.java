@@ -13,7 +13,8 @@ import android.view.View;
  * Pressing sinks it 2.5dp (the prototype's .mech press). The gear is
  * a solid cog silhouette (filled path, eight trapezoid teeth, centre
  * hole): the first build drew it as hollow stroke outlines and it
- * read as a spiky flower instead of a gear.
+ * read as a spiky flower instead of a gear. Console 2001: metal
+ * plate with an engraved indigo cog.
  */
 public class TactileGearButton extends View {
 
@@ -124,17 +125,24 @@ public class TactileGearButton extends View {
         canvas.save();
         canvas.clipRect(0, 0, w, h);
         final float radius = dp(RADIUS_DP);
-        // Panel fill, darker top edge, lighter bottom edge.
+        final float density = getResources().getDisplayMetrics().density;
+        // Panel fill, darker top edge, lighter bottom edge (Console
+        // 2001: raised metal plate).
         tmpRect.set(0, 0, w, h);
-        fillPaint.setColor(t.surfaceContainer);
-        canvas.drawRoundRect(tmpRect, radius, radius, fillPaint);
-        edgePaint.setColor(t.shadowDark);
+        if (t.console2001) {
+            Console2001Drawable.drawMetal(canvas, tmpRect, radius,
+                    density);
+        } else {
+            fillPaint.setColor(t.surfaceContainer);
+            canvas.drawRoundRect(tmpRect, radius, radius, fillPaint);
+        }
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowDark);
         edgePaint.setStrokeWidth(Math.max(1f, dp(1.5f)));
         // The edge lines must end where the corner curve begins
         // (x = radius): the old 6dp inset let the line ends float
         // outside the rounded corners, past the curve.
         canvas.drawLine(radius, dp(1.5f), w - radius, dp(1.5f), edgePaint);
-        edgePaint.setColor(t.shadowLight);
+        edgePaint.setColor(t.console2001 ? 0x00000000 : t.shadowLight);
         canvas.drawLine(radius, h - dp(1.5f), w - radius, h - dp(1.5f),
                 edgePaint);
         // Gear: solid cog silhouette + centre hole in the panel
@@ -146,7 +154,8 @@ public class TactileGearButton extends View {
         cogPaint.setColor(t.onSurface);
         canvas.drawPath(cogPath, cogPaint);
         canvas.restore();
-        holePaint.setColor(t.surfaceContainer);
+        holePaint.setColor(t.console2001 ? 0xFFA9B9E8
+                : t.surfaceContainer);
         canvas.drawCircle(cx, cy, dp(COG_HOLE_DP), holePaint);
         canvas.restore();
     }

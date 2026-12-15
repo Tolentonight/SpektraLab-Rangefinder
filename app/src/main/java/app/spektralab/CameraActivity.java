@@ -186,6 +186,11 @@ public class CameraActivity extends Activity {
     private TactileFilmWindowView filmWindow;
     private EvDialView evDial;
     private TextView evReadout;
+    /** The top control bar and the EV label, kept as fields so
+     *  retintPage can give them the Console 2001 carbon bar /
+     *  engraved-label treatment without moving any control. */
+    private LinearLayout topBarView;
+    private TextView evLabelView;
     private TactileFlashSliderView flashSlider;
     private TactileEngineSwitchView engineSwitch;
     private M3SegmentedView zoomSwitch;
@@ -787,6 +792,7 @@ public class CameraActivity extends Activity {
 
         // --- top bar: flash slider | engine switch | gear button ---
         final LinearLayout topBar = new LinearLayout(this);
+        topBarView = topBar;
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         // Do not clip children: the gear button sinks 2.5dp on press
@@ -954,6 +960,7 @@ public class CameraActivity extends Activity {
         final LinearLayout.LayoutParams evBadgeLp =
                 new LinearLayout.LayoutParams(dp(78), -2);
         final TextView evLabel = new TextView(this);
+        evLabelView = evLabel;
         evLabel.setText("EV");
         evLabel.setTextSize(19);
         evLabel.setTypeface(android.graphics.Typeface.create(
@@ -1136,6 +1143,10 @@ public class CameraActivity extends Activity {
         });
 
         applySystemBars();
+        // Born in the right skin, including the Console 2001 chassis /
+        // carbon bar / LED windows that buildUi's plain fills do not
+        // know about (retintPage is null-guarded throughout).
+        retintPage();
         root.requestApplyInsets();
         // App-wide typography: Newsreader for every Latin/digit label.
         AppFonts.applyTo(root);
@@ -2454,8 +2465,27 @@ public class CameraActivity extends Activity {
      *  for the next colour. */
     private void retintPage() {
         theme = TactileTheme.load(this);
-        if (rootView != null) rootView.setBackgroundColor(theme.surface);
+        if (rootView != null) {
+            if (theme.console2001) {
+                // Beveled brushed-metal chassis plate as the page body.
+                rootView.setBackground(new Console2001Drawable(this,
+                        Console2001Drawable.CHASSIS, 0f));
+            } else {
+                rootView.setBackgroundColor(theme.surface);
+            }
+        }
         applySystemBars();
+        if (topBarView != null) {
+            // Console 2001 top status bar: carbon-black halftone
+            // behind the existing controls (no control moves; the
+            // metal flash/engine/gear plates sit on it). The
+            // prototype's wordmark strip has no room here without
+            // shifting the layout, so the bar itself carries it.
+            topBarView.setBackground(theme.console2001
+                    ? new Console2001Drawable(this,
+                            Console2001Drawable.CARBON, 12f)
+                    : null);
+        }
         if (flashSlider != null) flashSlider.setTheme(theme);
         if (engineSwitch != null) engineSwitch.setTheme(theme);
         if (settingsButton != null) settingsButton.setTheme(theme);
@@ -2463,7 +2493,11 @@ public class CameraActivity extends Activity {
             final GradientDrawable housingBg = new GradientDrawable();
             housingBg.setColor(theme.surfaceContainer);
             housingBg.setCornerRadius(dp(22));
-            if (theme.panelPattern) {
+            if (theme.console2001) {
+                // Carbon bezel with corner screws around the screen.
+                finderHousing.setBackground(new Console2001Drawable(
+                        this, Console2001Drawable.CARBON, 22f, true));
+            } else if (theme.panelPattern) {
                 // Pop: halftone dots over the panel. The dots are a
                 // print texture, so they sit above the solid panel
                 // colour in a LayerDrawable; every other skin keeps
@@ -2477,23 +2511,77 @@ public class CameraActivity extends Activity {
             }
         }
         if (evDial != null) evDial.setTheme(theme);
-        if (evReadout != null) evReadout.setTextColor(theme.onSurfaceVariant);
+        if (evLabelView != null) {
+            evLabelView.setTextColor(theme.onSurface);
+            // Engraved label: indigo ink, white lower offset.
+            if (theme.console2001) {
+                evLabelView.setShadowLayer(1f, 0f, 1f, 0x8CFFFFFF);
+            } else {
+                evLabelView.setShadowLayer(0f, 0f, 0f, 0);
+            }
+        }
+        if (evReadout != null) retintLedReadout(evReadout);
+        retintViewfinderPill(vfBadge);
+        retintViewfinderPill(statusPill);
         if (zoomSwitch != null) zoomSwitch.setTheme(theme);
         if (shutterSpeedButton != null) {
             shutterSpeedButton.setTextColor(theme.onSurface);
-            final GradientDrawable speedBg = new GradientDrawable();
-            speedBg.setColor(theme.surfaceContainer);
-            speedBg.setCornerRadius(dp(10));
-            shutterSpeedButton.setBackground(speedBg);
+            if (theme.console2001) {
+                shutterSpeedButton.setBackground(
+                        new Console2001Drawable(this,
+                                Console2001Drawable.METAL, 10f));
+            } else {
+                final GradientDrawable speedBg = new GradientDrawable();
+                speedBg.setColor(theme.surfaceContainer);
+                speedBg.setCornerRadius(dp(10));
+                shutterSpeedButton.setBackground(speedBg);
+            }
         }
         if (mfSlider != null) mfSlider.setTheme(theme);
-        if (mfDistanceLabel != null) {
-            mfDistanceLabel.setTextColor(theme.onSurfaceVariant);
-        }
+        if (mfDistanceLabel != null) retintLedReadout(mfDistanceLabel);
         if (overlayView != null) overlayView.setTheme(theme);
         if (previewWindow != null) previewWindow.setTheme(theme);
         if (shutterView != null) shutterView.setTheme(theme);
         if (filmWindow != null) filmWindow.setTheme(theme);
+    }
+
+    /** A numeric readout: on Console 2001 a carbon LED window with
+     *  amber digits; on every other skin the plain variant-coloured
+     *  text it always was (background and padding fully restored). */
+    private void retintLedReadout(TextView tv) {
+        if (theme.console2001) {
+            tv.setBackground(new Console2001Drawable(this,
+                    Console2001Drawable.CARBON, 6f));
+            tv.setTextColor(TactileTheme.CONSOLE_AMBER);
+            tv.setPadding(dp(7), dp(2), dp(7), dp(2));
+            tv.setShadowLayer(dp(4f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+        } else {
+            tv.setBackground(null);
+            tv.setTextColor(theme.onSurfaceVariant);
+            tv.setPadding(0, 0, 0, 0);
+            tv.setShadowLayer(0f, 0f, 0f, 0);
+        }
+    }
+
+    /** A viewfinder pill (film badge / status): carbon + amber LED
+     *  text on Console 2001, the fixed dark pill otherwise. */
+    private void retintViewfinderPill(TextView pill) {
+        if (pill == null) return;
+        if (theme.console2001) {
+            pill.setBackground(new Console2001Drawable(this,
+                    Console2001Drawable.CARBON, 6f));
+            pill.setTextColor(TactileTheme.CONSOLE_AMBER);
+            pill.setShadowLayer(dp(4f), 0f, 0f,
+                    TactileTheme.CONSOLE_AMBER);
+        } else {
+            final GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0x9418181C);
+            bg.setCornerRadius(dp(6));
+            pill.setBackground(bg);
+            pill.setTextColor(0xFFF4F4F6);
+            pill.setShadowLayer(0f, 0f, 0f, 0);
+        }
     }
 
     /** Tint the system bars to the theme surface and set the icon
@@ -2667,7 +2755,7 @@ public class CameraActivity extends Activity {
         intensityLp.bottomMargin = dp(8);
         content.addView(intensityRow, intensityLp);
 
-        // Skins: a vertical list -- the five built-ins (Haze / Forest /
+        // Skins: a vertical list -- the built-ins (Haze / Forest /
         // Leica / Pop / 自定义) first, then any installed workshop
         // skins. Picking one re-themes the camera page at once
         // (applyTheme closes this sheet; the page behind is already in
@@ -2915,7 +3003,7 @@ public class CameraActivity extends Activity {
 
     // ---- Skins: list, custom palette, workshop import ----
 
-    /** Rebuilds the skin list rows: the five built-ins, then the
+    /** Rebuilds the skin list rows: the built-ins, then the
      *  installed workshop skins (name order). The selected row is
      *  highlighted; workshop rows carry a delete button. */
     private void buildSkinList(LinearLayout parent) {
@@ -5680,16 +5768,32 @@ public class CameraActivity extends Activity {
                 == CameraSettings.FOCUS_MANUAL;
         focusButton.setVisibility(mfSupported ? View.VISIBLE : View.GONE);
         focusButton.setText(isMf ? "MF" : "AF");
-        final GradientDrawable bg = new GradientDrawable();
-        if (isMf) {
-            bg.setColor(theme.primaryContainer);
-            focusButton.setTextColor(theme.onPrimaryContainer);
+        if (theme.console2001) {
+            // MF selected = carbon plate + amber text; AF = metal.
+            focusButton.setBackground(new Console2001Drawable(this,
+                    isMf ? Console2001Drawable.CARBON
+                            : Console2001Drawable.METAL, 10f));
+            focusButton.setTextColor(isMf
+                    ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
+            if (isMf) {
+                focusButton.setShadowLayer(dp(4f), 0f, 0f,
+                        TactileTheme.CONSOLE_AMBER);
+            } else {
+                focusButton.setShadowLayer(0f, 0f, 0f, 0);
+            }
         } else {
-            bg.setColor(theme.surfaceContainer);
-            focusButton.setTextColor(theme.onSurface);
+            final GradientDrawable bg = new GradientDrawable();
+            if (isMf) {
+                bg.setColor(theme.primaryContainer);
+                focusButton.setTextColor(theme.onPrimaryContainer);
+            } else {
+                bg.setColor(theme.surfaceContainer);
+                focusButton.setTextColor(theme.onSurface);
+            }
+            bg.setCornerRadius(dp(10));
+            focusButton.setBackground(bg);
+            focusButton.setShadowLayer(0f, 0f, 0f, 0);
         }
-        bg.setCornerRadius(dp(10));
-        focusButton.setBackground(bg);
         mfRow.setVisibility(isMf ? View.VISIBLE : View.GONE);
         if (isMf) {
             final float max = currentMinFocus();

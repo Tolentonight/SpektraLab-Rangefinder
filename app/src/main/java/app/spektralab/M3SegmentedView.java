@@ -24,6 +24,9 @@ import android.view.View;
  * lines, omitted adjacent to the selected segment (M3 rule).
  *
  * <p>No shadow layer, no gradients. All colours come from {@link M3Theme}.
+ * The one exception is the Console 2001 skin: a metal plate container,
+ * a carbon-black halftone selected segment and amber selected text
+ * (see Console2001Drawable); every other skin keeps the flat fill.
  */
 public class M3SegmentedView extends View {
 
@@ -196,10 +199,18 @@ public class M3SegmentedView extends View {
         final float stroke = dp(STROKE_DP);
         final float radius = h / 2f;
 
-        // Container: surfaceContainer capsule.
+        // Container: surfaceContainer capsule (Console 2001: a
+        // raised metal plate with bevel edges).
+        final boolean console = t instanceof TactileTheme
+                && ((TactileTheme) t).console2001;
+        final float density = getResources().getDisplayMetrics().density;
         final RectF outer = new RectF(0f, 0f, w, h);
-        fillPaint.setColor(t.surfaceContainer);
-        canvas.drawRoundRect(outer, radius, radius, fillPaint);
+        if (console) {
+            Console2001Drawable.drawMetal(canvas, outer, radius, density);
+        } else {
+            fillPaint.setColor(t.surfaceContainer);
+            canvas.drawRoundRect(outer, radius, radius, fillPaint);
+        }
 
         // Selected segment: primaryContainer, rounded only on its outer
         // corners, inset by the stroke so the outline stays visible.
@@ -226,8 +237,15 @@ public class M3SegmentedView extends View {
                     left + (selected == 0 ? stroke : 0f), stroke,
                     right - (selected == labels.length - 1 ? stroke : 0f),
                     h - stroke), radii, Path.Direction.CW);
-            fillPaint.setColor(t.primaryContainer);
-            canvas.drawPath(p, fillPaint);
+            if (console) {
+                // Carbon-black halftone selected segment; the amber
+                // selected text below is the wayfinding light.
+                Console2001Drawable.drawCarbonPath(canvas, p,
+                        new RectF(left, 0f, right, h), density);
+            } else {
+                fillPaint.setColor(t.primaryContainer);
+                canvas.drawPath(p, fillPaint);
+            }
 
             // Pop celebration: a thick black border on the selected
             // segment plus two small star sparkles and a dot at its
@@ -262,9 +280,12 @@ public class M3SegmentedView extends View {
             }
         }
 
-        // Outline stroke on top so divider ends stay clean.
-        strokePaint.setColor(t.outlineVariant);
-        canvas.drawRoundRect(outer, radius, radius, strokePaint);
+        // Outline stroke on top so divider ends stay clean. (The
+        // Console metal plate already drew its own border.)
+        if (!console) {
+            strokePaint.setColor(t.outlineVariant);
+            canvas.drawRoundRect(outer, radius, radius, strokePaint);
+        }
 
         // Labels: 13sp, centred, single line, ellipsized to the segment.
         if (labels.length > 0) {
@@ -278,7 +299,15 @@ public class M3SegmentedView extends View {
                         isSel ? android.graphics.Typeface.BOLD
                                 : android.graphics.Typeface.NORMAL);
                 textPaint.setColor(isSel ? t.onPrimaryContainer
-                        : t.onSurfaceVariant);
+                        : console ? t.onSurface : t.onSurfaceVariant);
+                // Console selected text glows amber; clear the shadow
+                // for every other label/skin so it never leaks.
+                if (console && isSel) {
+                    textPaint.setShadowLayer(dp(4f), 0f, 0f,
+                            TactileTheme.CONSOLE_AMBER);
+                } else {
+                    textPaint.clearShadowLayer();
+                }
                 // A disabled segment reads as off, not as a choice.
                 textPaint.setAlpha(isSegmentDisabled(i) ? DISABLED_ALPHA : 255);
                 final String label = labels[i] == null ? "" : labels[i];
