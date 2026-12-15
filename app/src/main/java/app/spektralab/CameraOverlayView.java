@@ -473,7 +473,12 @@ public class CameraOverlayView extends View {
             final float bw = textW + padX * 2;
             final float bh = dp(10) + padY * 2;
             final float bx = w - dp(10) - bw;
-            final float by = h - dp(10) - bh;
+            // Retro HUD occupies the bottom-right corner (speed /
+            // aperture); stack the angle badge above it there so the
+            // two never garble together. Other skins unchanged.
+            final boolean retro = theme instanceof TactileTheme
+                    && ((TactileTheme) theme).console2001;
+            final float by = h - dp(10) - bh - (retro ? dp(24) : 0);
             paint.setColor(theme != null ? theme.inverseSurface : 0xFF000000);
             canvas.drawRoundRect(bx, by, bx + bw, by + bh,
                     dp(6), dp(6), paint);
