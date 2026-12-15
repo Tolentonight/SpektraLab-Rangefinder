@@ -38686,6 +38686,9 @@ public class MainActivity extends Activity {
     }
 
     private void requestLivePreview() {
+        // A develop scan renders on the shared engine/native result
+        // buffer; a live frame must not interleave with it.
+        if (DevelopService.isScanning()) return;
         // **The second engine does have a cheaper tier**: the 800 px frame its
         // own panel drags with, about a fifth of a second. The 光学 page used to
         // get nothing at all -- the picture only arrived on release.

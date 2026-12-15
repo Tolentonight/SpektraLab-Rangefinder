@@ -262,9 +262,11 @@ public final class FotuFilm {
      * 24 mm gauge, which is close for 135 but wrong for those ten stocks.
      */
     public static float defaultFrameShortMm(String stockId) {
-        if ("instaxmini".equals(stockId) || "instaxwide".equals(stockId)) {
-            return 62f;
-        }
+        // Editor gauge: EDGE_MM/EDGE_RATIO -- Mini short side is
+        // 46 mm, Wide 62 mm. Returning 62 for Mini scaled its
+        // grain/halation/MTF differently camera vs editor.
+        if ("instaxmini".equals(stockId)) return 46f;
+        if ("instaxwide".equals(stockId)) return 62f;
         if ("doublex5222".equals(stockId) || "eterna500".equals(stockId)
                 || "eternavivid500".equals(stockId) || "f64d".equals(stockId)
                 || "reala500d".equals(stockId) || "verita200d".equals(stockId)

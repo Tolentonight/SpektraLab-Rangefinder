@@ -24,6 +24,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
 import java.util.Locale;
 
 /**
@@ -591,12 +593,40 @@ public final class FilmRenderService {
         // grain/halation/MTF scale from this short side.
         final String slots = String.format(Locale.US, "mm:%.2f",
                 FotuFilm.defaultFrameShortMm(id));
-        final int rc = FotuFilm.process(root, prefix, source.getAbsolutePath(),
-                out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
-                FotuFilm.SCREEN.equals(medium),
-                0f, contrast, -contrast, 1f, 0f, FOTU_JPEG_Q,
-                0f, 0f, 0f, -contrast / 2f, contrast,
-                0f, 0f, fotuTableCache(context), null, 0f, slots);
+        // A camera DNG must not go to the Fotufilm host as a raw: its
+        // LibRaw decode auto-brightens our DngCreator files (no
+        // BaselineExposure/ProfileToneCurve it understands) and the
+        // frame comes back washed out -- confirmed on device,
+        // LomoChrome Turquoise at 1x pale, zoom JPEG fine. Decode
+        // through the SpektraLab engine first, the same decode the
+        // SpektraLab branch renders from, and feed the host an SDR
+        // PNG. JPEG sources (zoom segments) are already SDR and go
+        // direct, untouched. The editor's imported-DNG path is
+        // upstream behaviour and is not changed here.
+        File feed = source;
+        File decoded = null;
+        if (source.getName().toLowerCase(Locale.US).endsWith(".dng")) {
+            try {
+                decoded = decodeDngToSdrPng(context, source);
+                feed = decoded;
+            } catch (Throwable t) {
+                Log.w(TAG, "DNG SDR decode failed, feeding raw direct: "
+                        + t.getMessage());
+                decoded = null;
+                feed = source;
+            }
+        }
+        final int rc;
+        try {
+            rc = FotuFilm.process(root, prefix, feed.getAbsolutePath(),
+                    out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
+                    FotuFilm.SCREEN.equals(medium),
+                    0f, contrast, -contrast, 1f, 0f, FOTU_JPEG_Q,
+                    0f, 0f, 0f, -contrast / 2f, contrast,
+                    0f, 0f, fotuTableCache(context), null, 0f, slots);
+        } finally {
+            if (decoded != null) decoded.delete();
+        }
         if (rc != 0) {
             out.delete();
             if (rc == 3) throw new IOException("已取消");
@@ -609,6 +639,164 @@ public final class FilmRenderService {
         FilmDefects.applyToFile(out, defects, defectSeed, frameIndex, frameCount);
         return saveToAlbum(context, out,
                 "SpektraLab_" + System.currentTimeMillis() + ".jpg");
+    }
+
+
+    /**
+     * Decode a camera DNG to a full-size SDR PNG through the shared
+     * SpektraLab engine -- the same openRawSession decode (same caps,
+     * same ProPhoto/no-CCTF params) the SpektraLab branch renders
+     * from, so both engines start from the same pixels. The source
+     * tier is copied out in bands and streamed into the PNG, so no
+     * full-frame bitmap is ever allocated; the session is closed and
+     * the pool trimmed on every path, and a partial file is deleted
+     * before the failure propagates (the caller then falls back to
+     * feeding the DNG direct). Pixels come out upright, as the
+     * engine's export does (Orientation 1), so the PNG needs no
+     * EXIF. The vendor display profile, when the DNG carries one,
+     * is applied exactly as the editor's original view applies it.
+     */
+    private static File decodeDngToSdrPng(Context context, File source)
+            throws Exception {
+        ensureBound(context);
+        final SpektraLabEngine engine = sharedEngine;
+        if (engine == null) throw new IOException("渲染引擎未就绪");
+        try {
+            SpektraLabEngine.clearRawCache();
+        } catch (Throwable ignored) {
+        }
+        zeroCaptureGlobals();
+        final File png = new File(context.getCacheDir(),
+                "fotu-sdr-" + System.currentTimeMillis() + ".png");
+        SpektraLabEngine.Session session = null;
+        boolean ok = false;
+        try {
+            session = engine.openRawSession(source.getAbsolutePath(),
+                    buildParams(context, null, DEFAULT_PAPER, 1f, true),
+                    sharedMaxPixels, sharedMaxLongEdge);
+            final int[] dims = session.exportSource(EXPORT_TIER);
+            if (dims == null || dims.length < 2 || dims[0] <= 0 || dims[1] <= 0) {
+                throw new IOException("DNG 解码没有返回尺寸");
+            }
+            // Same order as MainActivity.exportSourceBitmap: the frame
+            // exists first, then the display rule, then the copy that
+            // applies it.
+            SpektraLabEngine.setSourceToneCurve(
+                    SpektraLabEngine.sourceDisplayProfile(
+                            source.getAbsolutePath()));
+            SpektraLabEngine.setSourceDisplayEv(0, false);
+            writePngBands(session, dims[0], dims[1], png);
+            ok = true;
+            return png;
+        } finally {
+            try {
+                SpektraLabEngine.setSourceDisplayEv(0, false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                SpektraLabEngine.setSourceToneCurve(null);
+            } catch (Throwable ignored) {
+            }
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                engine.trimPool();
+            } catch (Throwable ignored) {
+            }
+            if (!ok) png.delete();
+        }
+    }
+
+    /** Stream the session's current source frame into an 8-bit RGB
+     *  PNG, a band of rows at a time. Filter-none rows and fastest
+     *  deflate: the file is a temp hand-off to the Fotufilm host
+     *  (which accepts PNG by path), deleted right after the render,
+     *  so size matters less than not holding a full bitmap. */
+    private static void writePngBands(SpektraLabEngine.Session session,
+                                      int w, int h, File png)
+            throws IOException {
+        final int band = Math.max(1, Math.min(h, 64));
+        final int[] argb = new int[w * band];
+        final byte[] row = new byte[1 + w * 3];
+        final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        try (OutputStream out = new java.io.BufferedOutputStream(
+                new FileOutputStream(png), 1 << 16)) {
+            out.write(new byte[]{(byte) 0x89, 'P', 'N', 'G',
+                    0x0D, 0x0A, 0x1A, 0x0A});
+            final byte[] ihdr = new byte[13];
+            putInt(ihdr, 0, w);
+            putInt(ihdr, 4, h);
+            ihdr[8] = 8;   // bit depth
+            ihdr[9] = 2;   // colour type: truecolour RGB
+            writePngChunk(out, "IHDR", ihdr, 0, ihdr.length);
+            final byte[] compressed = new byte[1 << 16];
+            for (int y = 0; y < h; y += band) {
+                final int n = Math.min(band, h - y);
+                if (session.copyArgbRange(argb, y, n) != w * n) {
+                    throw new IOException("DNG 解码像素拷贝不完整（行 " + y + "）");
+                }
+                for (int r = 0; r < n; r++) {
+                    row[0] = 0;   // filter: none
+                    int o = 1;
+                    final int base = r * w;
+                    for (int x = 0; x < w; x++) {
+                        final int px = argb[base + x];
+                        row[o++] = (byte) (px >> 16);
+                        row[o++] = (byte) (px >> 8);
+                        row[o++] = (byte) px;
+                    }
+                    deflater.setInput(row);
+                    while (!deflater.needsInput()) {
+                        final int c = deflater.deflate(compressed);
+                        if (c > 0) writePngChunk(out, "IDAT", compressed, 0, c);
+                    }
+                }
+            }
+            deflater.finish();
+            while (!deflater.finished()) {
+                final int c = deflater.deflate(compressed);
+                if (c > 0) writePngChunk(out, "IDAT", compressed, 0, c);
+            }
+            writePngChunk(out, "IEND", compressed, 0, 0);
+        } finally {
+            deflater.end();
+        }
+    }
+
+    private static void putInt(byte[] b, int off, int v) {
+        b[off] = (byte) (v >> 24);
+        b[off + 1] = (byte) (v >> 16);
+        b[off + 2] = (byte) (v >> 8);
+        b[off + 3] = (byte) v;
+    }
+
+    private static void writePngChunk(OutputStream out, String type,
+                                      byte[] data, int off, int len)
+            throws IOException {
+        final byte[] head = new byte[8];
+        putInt(head, 0, len);
+        for (int i = 0; i < 4; i++) head[4 + i] = (byte) type.charAt(i);
+        out.write(head);
+        if (len > 0) out.write(data, off, len);
+        final CRC32 crc = new CRC32();
+        crc.update(head, 4, 4);
+        if (len > 0) crc.update(data, off, len);
+        final byte[] tail = new byte[4];
+        putInt(tail, 0, (int) crc.getValue());
+        out.write(tail);
+    }
+
+/** Capture sharpen/denoise are process-global native decode
+     *  state the editor sets for its imports; a camera/develop
+     *  decode must not silently inherit them. No getter exists, so
+     *  zero here and the editor re-applies before its next import. */
+    private static void zeroCaptureGlobals() {
+        // 1.7.4t engine has no capture-sharpen/denoise globals;
+        // the migrate tree zeroes them here.
     }
 
     /** MainActivity.ensureFotuRoot, verbatim except for the version key:
@@ -655,7 +843,7 @@ public final class FilmRenderService {
             throw new IOException("不支持的原图格式：" + source.getName()
                     + "（Phase 1 只接受 DNG 或 JPEG）");
         }
-        final String params = buildParams(film, paper, profile.grainFactor);
+        final String params = buildParams(context, film, paper, profile.grainFactor, raw);
         final File tmp = new File(context.getCacheDir(),
                 "phase1-" + System.currentTimeMillis() + ".jpg");
         SpektraLabEngine.Session session = null;
@@ -667,6 +855,7 @@ public final class FilmRenderService {
                     SpektraLabEngine.clearRawCache();
                 } catch (Throwable ignored) {
                 }
+                zeroCaptureGlobals();
                 session = engine.openRawSession(source.getAbsolutePath(), params,
                         sharedMaxPixels, sharedMaxLongEdge);
             } else {
@@ -723,16 +912,69 @@ public final class FilmRenderService {
      * rest default is 1.0); the value is clamped here, never trusted from
      * the caller.
      */
-    private static String buildParams(String film, String paper, float grainFactor) {
+    private static String buildParams(Context context, String film, String paper,
+                                      float grainFactor, boolean raw) {
         final String filmField = (film == null || film.isEmpty()) ? ""
                 : String.format(Locale.US, "\"film_stock\":\"%s\",", film);
-        final float grain = Math.max(0f, Math.min(2f, grainFactor));
+        // Sentinels are UI ideas, not profile files: the engine reads
+        // print_stock as a filename and refuses '__scan__'/'__di__'
+        // (editor: spkPaperForEngine). Slide/no-paper renders scan
+        // the film; DI scans the negative.
+        final boolean scanMedium = FilmPresets.PAPER_SCAN.equals(paper);
+        final boolean diMedium = "__di__".equals(paper);
+        final boolean positive = film != null && FilmPresets.isPositive(context, film);
+        final boolean scannedPositive = positive || scanMedium;
+        final String enginePaper = (scanMedium || diMedium || paper == null
+                || paper.isEmpty()) ? DEFAULT_PAPER : paper;
+        // Weather grain multiplies the stock's own grain (editor
+        // wireGrain), it does not replace it: Tri-X 1.70, HP5 1.49,
+        // T-Max 100 0.74, Acros 0.64, colour stocks 1.
+        final float grain = Math.max(0f, Math.min(2f,
+                grainFactor * ownGrain(film)));
+        // Source-aware input + meter, as the editor sends: RAW is
+        // linear ProPhoto metered protect_highlights; a camera JPEG
+        // is display sRGB and must not be metered a second time
+        // (the engine default mean meter washes it grey).
         return String.format(Locale.US,
-                "{%s\"print_stock\":\"%s\",\"input_color_space\":\"ProPhoto RGB\","
-                        + "\"input_cctf_decoding\":false,\"output_color_space\":\"sRGB\","
+                "{%s\"print_stock\":\"%s\","
+                        + "\"input_color_space\":\"%s\","
+                        + "\"input_cctf_decoding\":%s,"
+                        + "\"auto_exposure\":%s,"
+                        + "\"auto_exposure_method\":\"%s\","
+                        + "\"exposure_compensation_ev\":0,"
+                        + "\"scan_film\":%s,\"scan_hdr_headroom\":0.0,"
+                        + "\"digital_intermediate\":%s,"
+                        + "\"output_color_space\":\"sRGB\","
+                        + "\"output_cctf_encoding\":true,"
                         + "\"print_exposure\":%.2f,\"grain_amount\":%.3f,"
+                        + "\"grain_sublayers_active\":%s,"
+                        + "\"halation_amount\":1.000,\"glare_amount\":1.000,"
+                        + "\"halation_headroom_ev\":4.00,"
+                        + "\"extended_dynamic_range\":%s,"
+                        + "\"film_format_mm\":36.0,"
                         + "\"preview_long_edge\":%d}",
-                filmField, paper, PRINT_EXPOSURE, grain, PREVIEW_LONG_EDGE);
+                filmField, enginePaper,
+                raw ? "ProPhoto RGB" : "sRGB", raw ? "false" : "true",
+                raw ? "true" : "false",
+                raw ? "protect_highlights" : "balanced",
+                scannedPositive ? "true" : "false",
+                (!scannedPositive && diMedium) ? "true" : "false",
+                PRINT_EXPOSURE, grain,
+                FilmPresets.isMonochrome(film) ? "false" : "true",
+                "ilford_multigrade_iv_rc".equals(enginePaper) ? "false" : "true",
+                PREVIEW_LONG_EDGE);
+    }
+
+    /** Editor ownGrain: B&W stocks' published granularity scale. */
+    private static float ownGrain(String film) {
+        if (film == null) return 1f;
+        switch (film) {
+            case "kodak_tri_x_400": return 1.70f;
+            case "ilford_hp5_plus_400": return 1.49f;
+            case "kodak_tmax_100": return 0.74f;
+            case "fujifilm_neopan_acros_100_ii": return 0.64f;
+            default: return 1f;
+        }
     }
 
     /**
