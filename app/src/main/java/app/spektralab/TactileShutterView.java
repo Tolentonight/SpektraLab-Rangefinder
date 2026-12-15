@@ -88,7 +88,9 @@ public class TactileShutterView extends View {
         final TactileTheme t = theme;
         final float cx = getWidth() / 2f;
         final float cy = getHeight() / 2f;
-        final float outerR = dp(SIZE_DP) / 2f;
+        final float outerR = t.console2001
+                ? Math.min(getWidth(), getHeight()) / 2f - dp(1f)
+                : dp(SIZE_DP) / 2f;
         // Hard clip: nothing in this view may draw outside its own
         // bounds. The first build's shadow circle was 1.02x the key
         // and offset 2.5dp down, so it stuck 3.1dp past the bottom
@@ -159,20 +161,25 @@ public class TactileShutterView extends View {
         paint.setStyle(Paint.Style.FILL);
         final RectF ringRect = new RectF(cx - outerR, cy - outerR,
                 cx + outerR, cy + outerR);
+        final boolean cream = theme.creamConsole;
         for (int i = 0; i < 45; i++) {
-            paint.setColor(i % 2 == 0 ? 0xFF6B7490 : 0xFF2C3140);
+            paint.setColor(cream
+                    ? (i % 2 == 0 ? 0xFFC9A86A : 0xFF7A5A30)
+                    : (i % 2 == 0 ? 0xFF6B7490 : 0xFF2C3140));
             canvas.drawArc(ringRect, i * 8f, 8f, true, paint);
         }
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(Math.max(1f, dp(1f)));
-        paint.setColor(0xFF454E63);
+        paint.setColor(cream ? 0xFF8A6A38 : 0xFF454E63);
         canvas.drawCircle(cx, cy, outerR - dp(0.5f), paint);
         // Metal dome, scaled while pressed.
         final float domeR = (outerR - dp(7f)) * discScale;
         paint.setStyle(Paint.Style.FILL);
         paint.setShader(new RadialGradient(cx - domeR * 0.35f,
                 cy - domeR * 0.4f, domeR * 1.5f,
-                new int[]{0xFFF2F5FF, 0xFFB9C6F0, 0xFF8498D6,
+                cream ? new int[]{0xFFFFFAF0, 0xFFF7ECD4, 0xFFECD9B4,
+                        0xFFD9BA84}
+                      : new int[]{0xFFF2F5FF, 0xFFB9C6F0, 0xFF8498D6,
                         0xFF6478BA},
                 new float[]{0f, 0.42f, 0.75f, 1f},
                 Shader.TileMode.CLAMP));
@@ -185,21 +192,23 @@ public class TactileShutterView extends View {
             final Path clip = new Path();
             clip.addCircle(cx, cy, domeR, Path.Direction.CW);
             canvas.clipPath(clip);
-            drawShutterPattern(canvas, cx, cy, domeR, 0x332A3468);
+            drawShutterPattern(canvas, cx, cy, domeR,
+                    cream ? 0x335C3A1E : 0x332A3468);
             canvas.restore();
         }
         // Amber inner ring + centre dot: the only amber on the key.
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(2f));
-        paint.setColor(TactileTheme.CONSOLE_AMBER);
+        paint.setColor(theme.retroWayfinding());
         paint.setShadowLayer(dp(5f), 0f, 0f,
-                TactileTheme.CONSOLE_AMBER);
+                theme.retroWayfinding());
         canvas.drawCircle(cx, cy, domeR - dp(1f), paint);
         paint.setStyle(Paint.Style.FILL);
         paint.setShader(new RadialGradient(cx - dp(2f), cy - dp(2f),
                 dp(8f),
-                new int[]{0xFFFFE9BB, TactileTheme.CONSOLE_AMBER,
-                        0xFF9C6700},
+                new int[]{cream ? 0xFFFFD9B0 : 0xFFFFE9BB,
+                        theme.retroWayfinding(),
+                        cream ? 0xFFB34A00 : 0xFF9C6700},
                 new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP));
         canvas.drawCircle(cx, cy, dp(5.5f) * discScale, paint);
         paint.setShader(null);

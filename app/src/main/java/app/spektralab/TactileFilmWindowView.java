@@ -123,12 +123,17 @@ public class TactileFilmWindowView extends View {
         final float w = getWidth();
         final float h = getHeight();
         if (w <= 0 || h <= 0) return;
+        if (t.console2001) {
+            drawRetroWindow(canvas, w, h);
+            return;
+        }
         // Window: dark inset frame, darker top edge, lighter bottom edge.
         tmpRect.set(0, 0, w, h);
         if (t.console2001) {
             Console2001Drawable.drawCarbon(canvas, tmpRect,
                     dp(RADIUS_DP),
-                    getResources().getDisplayMetrics().density);
+                    getResources().getDisplayMetrics().density,
+                    Console2001Drawable.variantOf(t));
         } else {
             fillPaint.setColor(t.filmWindowBg);
             canvas.drawRoundRect(tmpRect, dp(RADIUS_DP), dp(RADIUS_DP),
@@ -195,6 +200,57 @@ public class TactileFilmWindowView extends View {
         final float subW = textPaint.measureText(sub);
         canvas.drawText(sub, tmpRect.centerX() - subW / 2f,
                 ty - fmSub.ascent, textPaint);
+    }
+
+    /** Retro film window: film-scheme gradient behind sprocket-hole
+     *  strips top and bottom, film name centred. */
+    private void drawRetroWindow(Canvas canvas, float w, float h) {
+        final TactileTheme t = theme;
+        final int scheme = info == null
+                ? FilmBoxArt.SCHEME_KODAK : info.scheme;
+        canvas.save();
+        final android.graphics.Path clip = new android.graphics.Path();
+        clip.addRoundRect(new android.graphics.RectF(0, 0, w, h),
+                dp(7f), dp(7f), android.graphics.Path.Direction.CW);
+        canvas.clipPath(clip);
+        fillPaint.setShader(new android.graphics.LinearGradient(
+                0, 0, 0, h,
+                new int[]{cardBody(scheme), 0xFF2C2140, 0xFF171126},
+                new float[]{0f, 0.53f, 1f},
+                android.graphics.Shader.TileMode.CLAMP));
+        canvas.drawRect(0, 0, w, h, fillPaint);
+        fillPaint.setShader(null);
+        // Sprocket strips: dark band, pale holes every 14dp.
+        for (int strip = 0; strip < 2; strip++) {
+            final float y0 = strip == 0 ? 0f : h - dp(7f);
+            fillPaint.setColor(0xFF0E0C16);
+            canvas.drawRect(0, y0, w, y0 + dp(7f), fillPaint);
+            fillPaint.setColor(0xD9FFF0D2);
+            for (float x = dp(5f); x < w - dp(4f); x += dp(14f)) {
+                canvas.drawRoundRect(x, y0 + dp(1.5f), x + dp(4f),
+                        y0 + dp(5.5f), dp(1f), dp(1f), fillPaint);
+            }
+        }
+        final String name = info == null ? "Portra 400" : info.name;
+        textPaint.setTypeface(AppFonts.forStyle(getContext(),
+                android.graphics.Typeface.BOLD));
+        textPaint.setTextSize(sp(10f));
+        textPaint.setLetterSpacing(0.04f);
+        textPaint.setColor(0xFFFFF6E0);
+        textPaint.setShadowLayer(dp(3f), 0f, dp(1f), 0xCC000000);
+        final float nameW = textPaint.measureText(name);
+        final Paint.FontMetrics fm = textPaint.getFontMetrics();
+        canvas.drawText(name, (w - nameW) / 2f,
+                h / 2f - (fm.ascent + fm.descent) / 2f, textPaint);
+        textPaint.clearShadowLayer();
+        textPaint.setLetterSpacing(0f);
+        canvas.restore();
+        edgePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setColor(t.creamConsole ? 0xFF170D08 : 0xFF0B0C11);
+        edgePaint.setStrokeWidth(Math.max(1f, dp(1f)));
+        canvas.drawRoundRect(dp(0.5f), dp(0.5f), w - dp(0.5f),
+                h - dp(0.5f), dp(7f), dp(7f), edgePaint);
+        edgePaint.setStyle(Paint.Style.FILL);
     }
 
     @Override

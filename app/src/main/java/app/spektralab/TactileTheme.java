@@ -83,6 +83,9 @@ public class TactileTheme extends M3Theme {
     /** Console 2001 preset: periwinkle metal chassis, carbon-black
      *  halftone selected states, amber wayfinding only. */
     public static final String SKIN_CONSOLE2001 = "console2001";
+    /** Cream Console preset: cream plastic chassis, dark-brown top
+     *  bar with vent slots, orange wayfinding, orange selected fill. */
+    public static final String SKIN_CREAM = "creamconsole";
     /** Legacy single-custom id. It is NOT in SKINS any more -- custom
      *  palettes live in slots ("custom:&lt;id&gt;", see CustomSlots)
      *  -- but a stored "custom" still resolves to the first slot
@@ -94,9 +97,9 @@ public class TactileTheme extends M3Theme {
      *  workshop skins are listed separately (see allSkinIds and the
      *  "我的自定义" drawer) and are not in this array. */
     public static final String[] SKINS = {SKIN_HAZE, SKIN_FOREST, SKIN_LEICA,
-            SKIN_POP, SKIN_CONSOLE2001};
+            SKIN_POP, SKIN_CONSOLE2001, SKIN_CREAM};
     public static final String[] SKIN_LABELS = {"Haze 粉灰", "Forest 绿机",
-            "Leica 黑银", "Pop 波普", "Console 2001"};
+            "Leica 黑银", "Pop 波普", "Console 2001", "Cream Console"};
 
     // Console 2001 palette (only the console2001 preset and its
     // drawing branches read these; other skins never see them).
@@ -114,6 +117,19 @@ public class TactileTheme extends M3Theme {
     public static final int CONSOLE_BORDER = 0xFF5D6FB4;
     /** Pale periwinkle text on carbon (unselected LED-adjacent labels). */
     public static final int CONSOLE_PALE = 0xFFD5DDF9;
+
+    // Cream Console palette (same retro-hardware layout, warm plastic).
+    /** Orange wayfinding light (Cream's amber role). */
+    public static final int CREAM_ORANGE = 0xFFFF7A1A;
+    /** Dark-brown topbar / bezel / LED base. */
+    public static final int CREAM_BROWN = 0xFF2B1810;
+    public static final int CREAM_BROWN_HI = 0xFF4A2C1C;
+    /** Engraved brown label ink. */
+    public static final int CREAM_ENGRAVED = 0xFF5C3A1E;
+    /** Chassis / plate border. */
+    public static final int CREAM_BORDER = 0xFFB08D57;
+    /** Cream text on brown / orange. */
+    public static final int CREAM_PALE = 0xFFFDF3DF;
 
     private static final String PREFS = "tactile_theme";
     private static final String KEY_SKIN = "skin";
@@ -190,6 +206,31 @@ public class TactileTheme extends M3Theme {
      *  marker (like panelPattern for Pop); workshop skins cannot set
      *  it and the JSON spec does not carry it. */
     public final boolean console2001;
+    /** True only for Cream Console. console2001 stays true for both
+     *  retro-hardware presets (it gates the shared layout/drawing
+     *  language); creamConsole picks the warm palette variant. */
+    public final boolean creamConsole;
+
+    /** Wayfinding light colour of the retro preset in use. */
+    public int retroWayfinding() {
+        return creamConsole ? CREAM_ORANGE : CONSOLE_AMBER;
+    }
+
+    /** Engraved label ink of the retro preset in use. */
+    public int retroEngraved() {
+        return creamConsole ? CREAM_ENGRAVED : CONSOLE_ENGRAVED;
+    }
+
+    /** Pale text on the dark retro surfaces. */
+    public int retroPale() {
+        return creamConsole ? CREAM_PALE : CONSOLE_PALE;
+    }
+
+    /** Selected-state text: amber on carbon (Console), cream on
+     *  orange fill (Cream). */
+    public int retroSelectedText() {
+        return creamConsole ? 0xFFFFF7EA : CONSOLE_AMBER;
+    }
 
     private TactileTheme(String skin, int panelActive, int accent,
                          int shutterCore, int shutterRing, int shadowLight,
@@ -236,6 +277,7 @@ public class TactileTheme extends M3Theme {
                 && isValidShutterPattern(shutterPattern)
                 ? shutterPattern : SHUTTER_PATTERN_SOLID;
         this.console2001 = console2001;
+        this.creamConsole = SKIN_CREAM.equals(skin);
     }
 
     /** Haze 粉灰: light, pink-grey chassis, pink active. */
@@ -333,7 +375,31 @@ public class TactileTheme extends M3Theme {
                 0xFFB3261E, 0xFFF9DEDC, 0xFF601410, 0x80000000,
                 CONSOLE_CARBON, CONSOLE_AMBER, CONSOLE_AMBER, 0xFFB9C6F0,
                 false,
-                CONSOLE_AMBER, CONSOLE_AMBER, false,
+                0x33FFFFFF, CONSOLE_AMBER, false,
+                SHUTTER_PATTERN_SOLID, true);
+    }
+
+    /** Cream Console: cream plastic chassis (gradient #F7ECD4 ->
+     *  #ECD9B4 -> #FAF1DC -> #E2C491 drawn by Console2001Drawable;
+     *  surface is its mid tone), dark-brown topbar/bezel/LED,
+     *  orange selected fill (panelActive / primaryContainer) with
+     *  cream selected text, engraved brown labels, orange
+     *  frame/level wayfinding. Light theme; explicit colours. */
+    public static TactileTheme creamConsole() {
+        return new TactileTheme(SKIN_CREAM,
+                0xFFF2620F, CREAM_ORANGE, 0xFFF7ECD4, 0xFF8A6A38,
+                0xBFFFFFFF, 0x597A5428,
+                CREAM_ORANGE, 0xFFFFF7EA, 0xFFF2620F,
+                0xFFFFF7EA,
+                CREAM_BROWN_HI, 0xFFFAF1DC, CREAM_ENGRAVED,
+                CREAM_BORDER, 0xFFFDF6E3, CREAM_ENGRAVED,
+                0xFFECD9B4, 0xFFE2C491, 0xFFFAF1DC,
+                0xFFFDF6E3, 0xFFF7ECD4, 0xFFF0DCBA, 0xFFECD9B4, 0xFFE2C491,
+                CREAM_ENGRAVED, 0xFF7A5428, CREAM_BORDER, 0xFFC9A86A,
+                0xFFB3261E, 0xFFF9DEDC, 0xFF601410, 0x80000000,
+                CREAM_BROWN, CREAM_ORANGE, CREAM_ORANGE, 0xFFF7ECD4,
+                false,
+                0x33FFFFFF, CREAM_ORANGE, false,
                 SHUTTER_PATTERN_SOLID, true);
     }
 
@@ -346,6 +412,7 @@ public class TactileTheme extends M3Theme {
         if (SKIN_LEICA.equals(skin)) return leica();
         if (SKIN_POP.equals(skin)) return pop();
         if (SKIN_CONSOLE2001.equals(skin)) return console2001();
+        if (SKIN_CREAM.equals(skin)) return creamConsole();
         return haze();
     }
 

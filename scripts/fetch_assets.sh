@@ -1,87 +1,51 @@
 #!/usr/bin/env bash
-# fetch_assets.sh — idempotent asset injection for SpektraLab-Rangefinder.
+# fetch_assets.sh -- asset injection for the 1.7.8fv migration baseline.
 #
-# What it fetches, and from where (read docs/REPRODUCING.md first):
+# The repository is incomplete by design: app/src/main/assets/ is gitignored
+# and the native libraries are not distributed with the source. CI therefore
+# downloads the exact pinned upstream GitHub Release APK, verifies its
+# SHA-256, and extracts only the runtime payload:
 #
-#   app/src/main/assets/resources/  (~30 MB, 103 files)
-#       Primary: the official 1.7.4t release APK (see below), which ships the
-#       assembled resources as the author distributes them.
-#       Optional overlay (--with-upstream-resources): a fresh copy straight
-#       from JamesQiu2005/SpektraLab engine/resources/ at the pinned commit
-#       the Android port was built against (445e314). When the overlay
-#       succeeds it replaces the APK-extracted copy, then
-#       app/build/gen-stock-catalog.py regenerates stock_catalog.json.
+#   assets/pack-core.lz + pack-core.id      (resources/frames/lensfun pack)
+#   assets/pack-fotu.lz + pack-fotu.id      (Fotufilm cfg/stocks pack)
+#   assets/fonts/*, assets/licenses/*, assets/i18n/*
+#   assets/recipes/index.json
+#   assets/fotufilm/{catalog.txt,assets.id}
+#   assets/resources/{stock_catalog.json,assets.id,vulkan/*.spv}
+#   lib/arm64-v8a/*.so (12 libraries, staged under app/build/apk/lib/)
 #
-#   app/src/main/assets/fotufilm/   (~48 MB, 2290 files, 462 cfg skeletons)
-#       Primary: the same official release APK. The clean-room route —
-#       baking the skeletons from DhaliwalX/fotufilm-engine with the
-#       fotufilm-android-probe CI tables job and then assembling them with
-#       assemble.py — is documented in docs/REPRODUCING.md, but assemble.py
-#       is not in this repository, so that route cannot be run here yet.
-#       The APK route is therefore the deterministic source for the
-#       baseline CI build. It is NOT a claim that these files are ours:
-#       they are SpektraLab / spektrafilm / Fotufilm assets, CC BY-SA 4.0,
-#       distributed by the author, with their LICENSE files carried along.
-#
-#   app/src/main/assets/fonts/      (~1.5 MB)
-#       Primary: the same official release APK (OPPOSans + Inter subsets,
-#       including the Inter-Medium / Inter-SemiBold weights).
-#
-#   app/build/fotu-apk/lib/arm64-v8a/libfotufilmhost.so
-#   app/build/fotu-apk/lib/arm64-v8a/libfotufilmcodecs.so
-#   app/build/fetch-cache/extracted/lib/arm64-v8a/*.so  (all shipped libs,
-#       including libraw / libraw_r / liblcms2 / libjpeg_8 / libz_1)
-#       Staged from the same APK, into the exact directory build-fotu.sh
-#       reads when FOTU_FROM_SOURCE is unset (its FOTU_LIBS default is
-#       $HOME/spk-debug/fotu-apk/lib/arm64-v8a; set FOTU_LIBS to the path
-#       above in CI). The Halide AOT kernel archives and libfotufilmcodecs.so
-#       are third-party artefacts, not redistributed in git; the host itself
-#       is built from app/src/main/cpp/fotufilm/ when FOTU_ART is set.
-#       The vendor libraries are extracted in full because
-#       scripts/build-debug-ci.sh stages them into the Termux PREFIX shim
-#       for build-libs.sh; extracting only the two Fotufilm libraries
-#       leaves that step with nothing to stage.
-#
-#   app/build/native/libraw.so / libraw_r.so, libjpeg / libz / lcms2
-#       NOT fetched by this script. LibRaw 0.22.2 is built from its tarball
-#       by app/build/build-libs-raw.sh; the other three are system libraries
-#       on the build machine. See scripts/build-debug-ci.sh.
-#
-# Nothing in this script writes into git, and it never touches .gitignore.
-# Downloaded files live under app/build/fetch-cache/ (already gitignored as
-# part of app/build/) and are reused on the next run. In CI the same cache
-# directory is restored with actions/cache (see .github/workflows/build-debug.yml).
+# These files are SpektraLab / spektrafilm / Fotufilm assets (CC BY-SA 4.0
+# where applicable) as distributed by the upstream author. They are never
+# committed to git: assets/ and *.so are gitignored, and the download cache
+# lives under app/build/fetch-cache/ (also gitignored).
 #
 # Usage:
-#   bash scripts/fetch_assets.sh [--force] [--check-only] [--with-upstream-resources]
-#   OFFICIAL_APK_URL / OFFICIAL_APK_SHA256 / UPSTREAM_ENGINE_REF may be
-#   overridden by environment for a newer official release.
+#   bash scripts/fetch_assets.sh [--force] [--check-only]
+#   OFFICIAL_APK_URL / OFFICIAL_APK_SHA256 may be overridden by environment.
+#   OFFICIAL_APK_FILE=/path/to/apk uses a local copy instead of downloading
+#   (the SHA-256 is still verified).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ASSETS="$ROOT/app/src/main/assets"
 CACHE="${FETCH_ASSETS_CACHE:-$ROOT/app/build/fetch-cache}"
-APK="$CACHE/SpektraLab-arm64-v8a.apk"
+APK="$CACHE/SpektraLab-1.7.8fv-arm64-v8a.apk"
 EXTRACT="$CACHE/extracted"
 MARKER="$CACHE/.fetch-assets-ok"
+LIB_STAGE="$ROOT/app/build/apk/lib/arm64-v8a"
 
 # Pin the exact baseline release asset. The author's website /download URL
-# is a moving "latest" endpoint; when upstream published 1.7.8fv it silently
-# changed the asset layout and broke this 1.7.4t-based fork's CI.
-OFFICIAL_APK_URL="${OFFICIAL_APK_URL:-https://github.com/SAINTTaiYi/SpektraLab-Android/releases/download/v1.7.4t/SpektraLab-1.7.4t-arm64-v8a.apk}"
-OFFICIAL_APK_SHA256="${OFFICIAL_APK_SHA256:-5f09107f28e0b83bc415d085dbe621bcfe83723fad5b33d74ea92a38a7d2974c}"
-OFFICIAL_APK_VERSION="${OFFICIAL_APK_VERSION:-1.7.4t}"
-UPSTREAM_ENGINE_REPO="${UPSTREAM_ENGINE_REPO:-https://github.com/JamesQiu2005/SpektraLab.git}"
-UPSTREAM_ENGINE_REF="${UPSTREAM_ENGINE_REF:-445e314}"
+# is a moving "latest" endpoint and must not be used for a fixed baseline.
+OFFICIAL_APK_URL="${OFFICIAL_APK_URL:-https://github.com/SAINTTaiYi/SpektraLab-Android/releases/download/v1.7.8fv/SpektraLab-1.7.8fv-arm64-v8a.apk}"
+OFFICIAL_APK_SHA256="${OFFICIAL_APK_SHA256:-fbd355a3a63a78666d2758b70a877456d80c9cdc9220699904a7608cd72fefd0}"
+OFFICIAL_APK_VERSION="${OFFICIAL_APK_VERSION:-1.7.8fv}"
 
 FORCE=0
 CHECK_ONLY=0
-WITH_UPSTREAM=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
     --check-only) CHECK_ONLY=1 ;;
-    --with-upstream-resources) WITH_UPSTREAM=1 ;;
     *) echo "fetch_assets: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -90,27 +54,23 @@ log() { echo "fetch_assets: $*"; }
 need_cmd() { command -v "$1" >/dev/null 2>&1 || { echo "fetch_assets: missing required command: $1" >&2; exit 1; }; }
 
 assets_complete() {
-  [ -f "$ASSETS/resources/stock_catalog.json" ] \
+  [ -f "$ASSETS/pack-core.lz" ] && [ -f "$ASSETS/pack-core.id" ] \
+    && [ -f "$ASSETS/pack-fotu.lz" ] && [ -f "$ASSETS/pack-fotu.id" ] \
     && [ -f "$ASSETS/fotufilm/catalog.txt" ] \
-    && [ -d "$ASSETS/fotufilm/cfg" ] \
-    && [ -f "$ASSETS/fonts/Inter-Regular.ttf" ] \
-    && [ -f "$ROOT/app/build/fotu-apk/lib/arm64-v8a/libfotufilmhost.so" ] \
-    && [ -f "$ROOT/app/build/fotu-apk/lib/arm64-v8a/libfotufilmcodecs.so" ] \
-    && [ -f "$CACHE/extracted/lib/arm64-v8a/libraw.so" ] \
-    && [ -f "$CACHE/extracted/lib/arm64-v8a/liblcms2.so" ]
+    && [ -f "$ASSETS/resources/stock_catalog.json" ] \
+    && [ "$(find "$ASSETS/resources/vulkan" -maxdepth 1 -name '*.spv' 2>/dev/null | wc -l | tr -d ' ')" = "67" ] \
+    && [ "$(find "$ASSETS/fonts" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')" = "27" ] \
+    && [ -f "$ASSETS/fonts/Newsreader-Regular.ttf" ] \
+    && [ -f "$ASSETS/fonts/NotoSerifSC-Light-subset.ttf" ] \
+    && [ "$(find "$LIB_STAGE" -maxdepth 1 -name '*.so' 2>/dev/null | wc -l | tr -d ' ')" = "12" ]
 }
 
 report() {
-  local rcfg rres rfont
-  rcfg=$(find "$ASSETS/fotufilm/cfg" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' ')
-  rres=$(find "$ASSETS/resources" -type f 2>/dev/null | wc -l | tr -d ' ')
-  rfont=$(find "$ASSETS/fonts" -type f 2>/dev/null | wc -l | tr -d ' ')
-  log "resources files: $rres"
-  log "fotufilm cfg groups: $rcfg (expected 462)"
-  log "font files: $rfont"
-  if [ "$rcfg" != "462" ]; then
-    log "WARNING: fotufilm cfg groups are $rcfg, not 462 — the APK-extracted set may be incomplete"
-  fi
+  log "pack-core.lz: $(stat -c%s "$ASSETS/pack-core.lz" 2>/dev/null || echo missing) bytes"
+  log "pack-fotu.lz: $(stat -c%s "$ASSETS/pack-fotu.lz" 2>/dev/null || echo missing) bytes"
+  log "fonts: $(find "$ASSETS/fonts" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ') (expected 27 = 18 upstream + 9 fork-tracked)"
+  log "SPIR-V: $(find "$ASSETS/resources/vulkan" -maxdepth 1 -name '*.spv' 2>/dev/null | wc -l | tr -d ' ') (expected 67)"
+  log "native libraries: $(find "$LIB_STAGE" -maxdepth 1 -name '*.so' 2>/dev/null | wc -l | tr -d ' ') (expected 12)"
 }
 
 if [ "$CHECK_ONLY" = 1 ]; then
@@ -120,8 +80,9 @@ if [ "$CHECK_ONLY" = 1 ]; then
   exit 1
 fi
 
-if [ "$FORCE" = 0 ] && assets_complete && [ -f "$MARKER" ]; then
-  log "assets already complete (marker $MARKER) — nothing to do; use --force to re-fetch"
+if [ "$FORCE" = 0 ] && assets_complete && [ -f "$MARKER" ] \
+   && grep -qx "$OFFICIAL_APK_VERSION $OFFICIAL_APK_SHA256" "$MARKER"; then
+  log "assets already complete (marker $MARKER) -- nothing to do; use --force to re-fetch"
   report
   exit 0
 fi
@@ -130,11 +91,16 @@ need_cmd curl
 need_cmd python3
 need_cmd sha256sum
 need_cmd unzip
-mkdir -p "$CACHE" "$ASSETS" "$ROOT/app/build/fotu-apk/lib/arm64-v8a" "$ROOT/app/build/native/fotufilm"
+mkdir -p "$CACHE" "$ASSETS" "$LIB_STAGE"
 
-if [ "$FORCE" = 1 ] || [ ! -f "$APK" ] || ! echo "$OFFICIAL_APK_SHA256  $APK" | sha256sum -c - >/dev/null 2>&1; then
+if [ -n "${OFFICIAL_APK_FILE:-}" ]; then
+  [ -f "$OFFICIAL_APK_FILE" ] || { echo "fetch_assets: OFFICIAL_APK_FILE not found: $OFFICIAL_APK_FILE" >&2; exit 1; }
+  cp -a "$OFFICIAL_APK_FILE" "$APK"
+  log "using local APK $OFFICIAL_APK_FILE"
+elif [ "$FORCE" = 1 ] || [ ! -f "$APK" ] \
+     || ! echo "$OFFICIAL_APK_SHA256  $APK" | sha256sum -c - >/dev/null 2>&1; then
   log "downloading official $OFFICIAL_APK_VERSION APK from $OFFICIAL_APK_URL"
-  curl -fsSL -L -o "$APK.tmp" "$OFFICIAL_APK_URL"
+  curl --http1.1 -fsSL -L --retry 3 -o "$APK.tmp" "$OFFICIAL_APK_URL"
   mv "$APK.tmp" "$APK"
 else
   log "using cached APK $APK"
@@ -146,40 +112,84 @@ log "verified: official $OFFICIAL_APK_VERSION APK, $(stat -c%s "$APK") bytes"
 
 rm -rf "$EXTRACT"
 mkdir -p "$EXTRACT"
-log "extracting assets/ and fotufilm libraries from the APK"
-unzip -q -o "$APK" 'assets/*' 'lib/arm64-v8a/*' -d "$EXTRACT"
+log "extracting allowlisted assets and native libraries"
+python3 - "$APK" "$EXTRACT" <<'PY'
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+apk, out = Path(sys.argv[1]), Path(sys.argv[2])
+exact = {
+    "assets/pack-core.lz", "assets/pack-core.id",
+    "assets/pack-fotu.lz", "assets/pack-fotu.id",
+    "assets/recipes/index.json",
+    "assets/fotufilm/catalog.txt", "assets/fotufilm/assets.id",
+    "assets/resources/stock_catalog.json", "assets/resources/assets.id",
+}
+patterns = [
+    re.compile(r"assets/fonts/[^/]+"),
+    re.compile(r"assets/licenses/[^/]+"),
+    re.compile(r"assets/i18n/[^/]+"),
+    re.compile(r"assets/resources/vulkan/[^/]+\.spv"),
+    re.compile(r"lib/arm64-v8a/[^/]+\.so"),
+]
+with zipfile.ZipFile(apk) as z:
+    names = z.namelist()
+    if len(names) != len(set(names)):
+        raise SystemExit("fetch_assets: duplicate entries in official APK")
+    selected = [n for n in names
+                if n in exact or any(p.fullmatch(n) for p in patterns)]
+    missing = sorted(exact - set(selected))
+    if missing:
+        raise SystemExit(f"fetch_assets: official APK is missing {missing}")
+    counts = {
+        "fonts": sum(n.startswith("assets/fonts/") for n in selected),
+        "licenses": sum(n.startswith("assets/licenses/") for n in selected),
+        "i18n": sum(n.startswith("assets/i18n/") for n in selected),
+        "spv": sum(n.endswith(".spv") for n in selected),
+        "so": sum(n.endswith(".so") for n in selected),
+    }
+    expected = {"fonts": 18, "licenses": 3, "i18n": 2, "spv": 67, "so": 12}
+    if counts != expected:
+        raise SystemExit(f"fetch_assets: payload counts {counts}, expected {expected}")
+    for name in selected:
+        target = out / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(z.read(name))
+    print(f"fetch_assets: extracted {len(selected)} files {counts}")
+PY
+
+# The fork tracks its own AppFonts faces (Newsreader + Noto Serif SC
+# subset, OFL-1.1) inside assets/fonts/ despite the assets gitignore;
+# they are not in the official APK. Stash them before the wholesale
+# replace and restore them after, or every fetch would delete them.
+FORK_FONT_STASH="$(mktemp -d)"
+for f in Newsreader-Bold.ttf Newsreader-BoldItalic.ttf Newsreader-Italic.ttf \
+         Newsreader-Medium.ttf Newsreader-Regular.ttf Newsreader-SemiBold.ttf \
+         NotoSerifSC-Light-subset.ttf OFL.txt OFL-NotoSerifSC.txt; do
+  if [ -f "$ASSETS/fonts/$f" ]; then cp -a "$ASSETS/fonts/$f" "$FORK_FONT_STASH/"; fi
+done
+if [ ! -f "$FORK_FONT_STASH/Newsreader-Regular.ttf" ]; then
+  echo "fetch_assets: fork-tracked fonts missing from $ASSETS/fonts -- restore them from git (they are force-added despite the assets gitignore)" >&2
+  exit 1
+fi
+
+# Replace the staged payload wholesale so a stale file from an older
+# baseline can never leak into the package.
+rm -rf "$ASSETS" "$LIB_STAGE"
+mkdir -p "$ASSETS" "$LIB_STAGE"
 cp -a "$EXTRACT/assets/." "$ASSETS/"
-cp -a "$EXTRACT/lib/arm64-v8a/libfotufilmhost.so" "$EXTRACT/lib/arm64-v8a/libfotufilmcodecs.so" "$ROOT/app/build/fotu-apk/lib/arm64-v8a/"
-cp -a "$EXTRACT/lib/arm64-v8a/libfotufilmhost.so" "$EXTRACT/lib/arm64-v8a/libfotufilmcodecs.so" "$ROOT/app/build/native/fotufilm/"
-
-if [ "$WITH_UPSTREAM" = 1 ]; then
-  need_cmd git
-  log "overlaying resources/ from $UPSTREAM_ENGINE_REPO at $UPSTREAM_ENGINE_REF"
-  if [ ! -d "$CACHE/upstream-engine/.git" ]; then
-    git clone --quiet "$UPSTREAM_ENGINE_REPO" "$CACHE/upstream-engine"
-  fi
-  if (cd "$CACHE/upstream-engine" && git fetch --quiet --depth 1 origin "$UPSTREAM_ENGINE_REF" && git checkout --quiet "$UPSTREAM_ENGINE_REF"); then
-    cp -a "$CACHE/upstream-engine/engine/resources/." "$ASSETS/resources/"
-    log "upstream resources overlay applied"
-  else
-    log "WARNING: could not check out upstream engine $UPSTREAM_ENGINE_REF — keeping the APK-extracted resources/"
-  fi
-fi
-
-if [ -f "$ROOT/app/build/gen-stock-catalog.py" ] && [ -d "$ASSETS/resources/profiles" ]; then
-  log "regenerating stock_catalog.json from profiles/"
-  (cd "$ROOT" && python3 app/build/gen-stock-catalog.py)
-fi
-
-if [ ! -f "$ASSETS/fonts/Inter-Medium.ttf" ] || [ ! -f "$ASSETS/fonts/Inter-SemiBold.ttf" ]; then
-  log "WARNING: Inter-Medium / Inter-SemiBold not present after extraction — the UI falls back to synthesised bold (see docs/REPRODUCING.md §5)"
-fi
+cp -a "$EXTRACT/lib/arm64-v8a/." "$LIB_STAGE/"
+mkdir -p "$ASSETS/fonts"
+cp -a "$FORK_FONT_STASH/." "$ASSETS/fonts/"
+rm -rf "$FORK_FONT_STASH"
 
 report
 if assets_complete; then
   echo "$OFFICIAL_APK_VERSION $OFFICIAL_APK_SHA256" > "$MARKER"
   log "assets injection complete"
 else
-  log "ERROR: assets still incomplete after extraction — see the counts above" >&2
+  log "ERROR: assets still incomplete after extraction -- see the counts above" >&2
   exit 1
 fi
