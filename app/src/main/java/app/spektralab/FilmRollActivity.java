@@ -506,7 +506,7 @@ public class FilmRollActivity extends Activity {
         if (filmInfos == null) {
             filmInfos = FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
                     ? FilmBoxArt.stocksToInfos(fotuStocks)
-                    : FilmBoxArt.presetsToInfos(FilmPresets.all());
+                    : FilmBoxArt.presetsToInfos(FilmPresets.all(this));
         }
         final String activeFilm =
                 FilmRollStore.getActiveFilmPreset(this, fotuFallback());
@@ -672,7 +672,7 @@ public class FilmRollActivity extends Activity {
         // Box art follows the active engine, like the camera page.
         filmInfos = FilmRollStore.getEngine(this) == FilmRollStore.ENGINE_FOTUFILM
                 ? FilmBoxArt.stocksToInfos(fotuStocks)
-                : FilmBoxArt.presetsToInfos(FilmPresets.all());
+                : FilmBoxArt.presetsToInfos(FilmPresets.all(this));
 
         refreshRollList(all, viewed);
 

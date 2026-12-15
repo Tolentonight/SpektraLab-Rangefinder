@@ -345,6 +345,59 @@ public class CameraOverlayView extends View {
             }
         }
 
+        // --- retro-hardware viewfinder furniture: wayfinding corner
+        // brackets, centre rangefinder patch, bubble ring. Drawn
+        // under the level line; other skins never see it. ---
+        if (theme instanceof TactileTheme
+                && ((TactileTheme) theme).console2001) {
+            final int wf = ((TactileTheme) theme).retroWayfinding();
+            final float inset = dp(26);
+            final float arm = dp(30);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2.5f));
+            paint.setStrokeCap(Paint.Cap.SQUARE);
+            paint.setColor(wf);
+            paint.setAlpha(235);
+            paint.setShadowLayer(dp(4), 0f, 0f, wf);
+            // TL / TR / BL / BR brackets.
+            canvas.drawLine(inset, inset + arm, inset, inset, paint);
+            canvas.drawLine(inset, inset, inset + arm, inset, paint);
+            canvas.drawLine(w - inset - arm, inset, w - inset, inset,
+                    paint);
+            canvas.drawLine(w - inset, inset, w - inset, inset + arm,
+                    paint);
+            canvas.drawLine(inset, h - inset - arm, inset, h - inset,
+                    paint);
+            canvas.drawLine(inset, h - inset, inset + arm, h - inset,
+                    paint);
+            canvas.drawLine(w - inset - arm, h - inset, w - inset,
+                    h - inset, paint);
+            canvas.drawLine(w - inset, h - inset - arm, w - inset,
+                    h - inset, paint);
+            paint.clearShadowLayer();
+            paint.setAlpha(255);
+            // Centre patch: pale border + faint fill.
+            final float pw = dp(74), ph = dp(52);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x1AFFF6E0);
+            canvas.drawRoundRect(w / 2f - pw / 2f, h / 2f - ph / 2f,
+                    w / 2f + pw / 2f, h / 2f + ph / 2f, dp(4), dp(4),
+                    paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(1.5f));
+            paint.setColor(0xBFFFF0D2);
+            canvas.drawRoundRect(w / 2f - pw / 2f, h / 2f - ph / 2f,
+                    w / 2f + pw / 2f, h / 2f + ph / 2f, dp(4), dp(4),
+                    paint);
+            // Bubble ring at centre (level line passes through it).
+            paint.setStrokeWidth(dp(2));
+            paint.setColor(wf);
+            paint.setShadowLayer(dp(3), 0f, 0f, wf);
+            canvas.drawCircle(w / 2f, h / 2f, dp(5.5f), paint);
+            paint.clearShadowLayer();
+            paint.setStrokeCap(Paint.Cap.BUTT);
+        }
+
         // --- level line (flat levelLine colour, centre dot, angle badge) ---
         // Phase 6: green while the roll is level (see LEVEL_OK_COLOR);
         // the line and the dot share this colour, so one change covers
@@ -391,7 +444,9 @@ public class CameraOverlayView extends View {
             // ~60% opacity, the active line's width, never green.
             paint.setColor(theme instanceof TactileTheme
                     && ((TactileTheme) theme).console2001
-                    ? 0x99FFB000 : 0x99FFFFFF);
+                    ? (((TactileTheme) theme).retroWayfinding()
+                            & 0x00FFFFFF) | 0x99000000
+                    : 0x99FFFFFF);
             paint.setStrokeWidth(dp(1.5f));
             paint.setStyle(Paint.Style.STROKE);
             if (orientationBucket == 90 || orientationBucket == 270) {
@@ -456,7 +511,8 @@ public class CameraOverlayView extends View {
                         ? (theme != null ? theme.primary : 0xFF4CAF50)
                         : focusState == FOCUS_FAILED
                                 ? 0xFFE57373
-                                : console ? TactileTheme.CONSOLE_AMBER
+                                : console ? ((TactileTheme) theme)
+                                        .retroWayfinding()
                                         : 0xFFFFFFFF;
                 final float half = dp(32) * scale;
                 // Clamp the centre so the brackets never draw

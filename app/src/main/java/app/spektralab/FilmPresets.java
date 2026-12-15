@@ -12,16 +12,14 @@ import java.util.Map;
 /**
  * The film presets the camera page can switch between (Phase 2).
  *
- * <p>Every stock id here is a real film profile in the upstream engine repo
- * (engine/resources/profiles at 445e314, verified 2026-12-09): all 22 film
- * profiles, not a 6-item shortlist -- the camera is meant to use every
- * built-in engine-1 film, the same list the home strip draws from. The 6
- * print/paper profiles in that directory (Crystal Archive, Ektacolor Edge,
- * Endura Premier, Portra Endura, Supra Endura, Ultra Endura) are not films
- * and are not listed; the paper stays the same Portra Endura print stock
- * for all of them in this phase. Engine 1 only: a fotu: stock would be
- * rejected by FilmRenderService, so none is listed (the Fotufilm render
- * path is still to be wired).
+ * <p>Since the 1.7.8fv migration the list is catalogue-driven: every
+ * film in assets/resources/stock_catalog.json (125 stocks) with its
+ * declared targetPrint (slides declare none and start on PAPER_SCAN),
+ * plus the two legacy print stocks the camera has always offered as
+ * films (2383/2393, which the catalogue files under prints). The
+ * hard-coded 22 below remain only as the no-catalogue fallback, so a
+ * missing asset degrades to the old shelf instead of an empty one.
+ * Engine 1 only: fotu: stocks live in FotuFilm's own catalogue.
  */
 public final class FilmPresets {
 
@@ -69,13 +67,23 @@ public final class FilmPresets {
     private FilmPresets() {
     }
 
+    /** Catalogue presets once ensureCatalog has run; null before. */
+    private static volatile List<Preset> presetsCache = null;
+
     public static List<Preset> all() {
-        return PRESETS;
+        final List<Preset> cached = presetsCache;
+        return cached != null ? cached : PRESETS;
+    }
+
+    /** All engine-1 films the camera can shoot, catalogue order. */
+    public static List<Preset> all(Context ctx) {
+        ensureCatalog(ctx);
+        return all();
     }
 
     public static Preset byFilm(String filmStock) {
         if (filmStock != null) {
-            for (Preset p : PRESETS) {
+            for (Preset p : all()) {
                 if (p.filmStock.equals(filmStock)) return p;
             }
         }
@@ -84,12 +92,13 @@ public final class FilmPresets {
 
     /** The preset after the given one, wrapping around to the first. */
     public static Preset nextAfter(String filmStock) {
-        for (int i = 0; i < PRESETS.size(); i++) {
-            if (PRESETS.get(i).filmStock.equals(filmStock)) {
-                return PRESETS.get((i + 1) % PRESETS.size());
+        final List<Preset> list = all();
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).filmStock.equals(filmStock)) {
+                return list.get((i + 1) % list.size());
             }
         }
-        return PRESETS.get(0);
+        return list.get(0);
     }
 
     // ------------------------------------------------------------------
@@ -239,6 +248,7 @@ public final class FilmPresets {
             if (catalogLoaded) return;
             catalogLoaded = true;
             final List<Paper> papers = new ArrayList<>();
+            final List<Preset> presets = new ArrayList<>();
             final Map<String, String> declared = new HashMap<>();
             final Map<String, String> types = new HashMap<>();
             try {
@@ -273,6 +283,8 @@ public final class FilmPresets {
                         types.put(id, o.optString("type", ""));
                         final String target = o.optString("targetPrint", "");
                         if (!target.isEmpty()) declared.put(id, target);
+                        presets.add(new Preset(o.optString("name", id), id,
+                                target.isEmpty() ? PAPER_SCAN : target));
                     }
                 }
             } catch (Throwable ignored) {
@@ -321,6 +333,14 @@ public final class FilmPresets {
                 declared.put("kodak_vision3_500t", "kodak_2383");
                 declared.put("kodak_verita_200d", "kodak_2383");
                 declared.put("cinestill_800t", "kodak_2383");
+            }
+            if (!presets.isEmpty()) {
+                // Legacy: 2383/2393 are prints in the catalogue, but the
+                // camera has offered them as films since Phase 2 and
+                // stored selections may name them; keep them shootable.
+                presets.add(new Preset("2383", "kodak_2383", DEFAULT_PAPER));
+                presets.add(new Preset("2393", "kodak_2393", DEFAULT_PAPER));
+                presetsCache = Collections.unmodifiableList(presets);
             }
             papersCache = Collections.unmodifiableList(papers);
             declaredCache = declared;

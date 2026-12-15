@@ -225,6 +225,43 @@ public class CameraActivity extends Activity {
      *  the settings entry and a fresh request. */
     private View permissionPanel;
     private LinearLayout deckView;
+    // Retro-hardware layout (Console 2001 / Cream Console): extra
+    // chrome around the same controls, shown only on those presets.
+    private LinearLayout mainColView;
+    private LinearLayout wordmarkBar;
+    private TextView wordmarkText;
+    private TextView wordmarkTag;
+    private View wordmarkLed;
+    private LinearLayout controlsPlate;
+    private LinearLayout controlsLabels;
+    private LinearLayout evPlate;
+    private LinearLayout evRowView;
+    private LinearLayout evBadgeView;
+    private LinearLayout evMainCol;
+    private LinearLayout evScaleRow;
+    private TextView evMinusButton;
+    private TextView evPlusButton;
+    private LinearLayout focalPlate;
+    private LinearLayout zoomRowView;
+    private LinearLayout deckPlate;
+    private LinearLayout deckLabels;
+    private TextView deckCountLabel;
+    private TextView deckShutterLabel;
+    private TextView deckFilmLabel;
+    private TextView hudMm;
+    private TextView hudCount;
+    private TextView hudIso;
+    private TextView hudSpeed;
+    private final java.util.List<TextView> engravedLabels =
+            new java.util.ArrayList<>();
+    private boolean retroLayout;
+    private int lastInsetTop;
+    private int lastInsetBottom;
+    /** Ratio of the main-lens segment (ratio labels are relative to
+     *  it); 1 until the zoom table resolves. */
+    private float zoomMainRatio = 1f;
+    /** Main lens aperture from characteristics, 0 when unknown. */
+    private float lensAperture;
     private boolean resumed = false;
     /** Settings-sheet controls, kept so syncSettingsSheet can update
      *  them without rebuilding the sheet. */
@@ -775,6 +812,7 @@ public class CameraActivity extends Activity {
         rootView = root;
 
         final LinearLayout mainCol = new LinearLayout(this);
+        mainColView = mainCol;
         mainCol.setOrientation(LinearLayout.VERTICAL);
         mainCol.setPadding(dp(14), 0, dp(14), dp(18));
         root.addView(mainCol, new FrameLayout.LayoutParams(-1, -1));
@@ -786,11 +824,55 @@ public class CameraActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             final int top = insets.getSystemWindowInsetTop();
             final int bottom = insets.getSystemWindowInsetBottom();
-            mainCol.setPadding(dp(14), top, dp(14), dp(18) + bottom);
+            lastInsetTop = top;
+            lastInsetBottom = bottom;
+            applyMainColPadding();
             return insets;
         });
 
+        // --- retro wordmark bar (Console 2001 / Cream Console only;
+        // GONE on every other skin, so their layout is untouched) ---
+        wordmarkBar = new LinearLayout(this);
+        wordmarkBar.setOrientation(LinearLayout.HORIZONTAL);
+        wordmarkBar.setGravity(Gravity.CENTER_VERTICAL);
+        wordmarkBar.setPadding(dp(12), 0, dp(12), 0);
+        wordmarkBar.setVisibility(View.GONE);
+        wordmarkText = new TextView(this);
+        wordmarkText.setTextSize(17);
+        wordmarkText.setTypeface(android.graphics.Typeface.create(
+                "sans-serif-black", android.graphics.Typeface.BOLD));
+        wordmarkText.setLetterSpacing(0.04f);
+        wordmarkBar.addView(wordmarkText,
+                new LinearLayout.LayoutParams(-2, -2));
+        final View wmSpacer = new View(this);
+        wordmarkBar.addView(wmSpacer,
+                new LinearLayout.LayoutParams(0, 1, 1f));
+        wordmarkTag = new TextView(this);
+        wordmarkTag.setTextSize(9.5f);
+        wordmarkTag.setGravity(Gravity.RIGHT);
+        wordmarkTag.setLetterSpacing(0.22f);
+        wordmarkTag.setLineSpacing(0f, 1.5f);
+        wordmarkBar.addView(wordmarkTag,
+                new LinearLayout.LayoutParams(-2, -2));
+        wordmarkLed = new View(this);
+        final LinearLayout.LayoutParams ledLp =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+        ledLp.leftMargin = dp(10);
+        wordmarkBar.addView(wordmarkLed, ledLp);
+        mainCol.addView(wordmarkBar,
+                new LinearLayout.LayoutParams(-1, dp(48)));
+
         // --- top bar: flash slider | engine switch | gear button ---
+        // Wrapped in the controls plate: plain (no bg/padding) on
+        // other skins, a beveled inner plate + engraved labels on
+        // the retro presets.
+        controlsPlate = new LinearLayout(this);
+        controlsPlate.setOrientation(LinearLayout.VERTICAL);
+        controlsPlate.setClipChildren(false);
+        final LinearLayout.LayoutParams controlsPlateLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        controlsPlateLp.bottomMargin = dp(10);
+        mainCol.addView(controlsPlate, controlsPlateLp);
         final LinearLayout topBar = new LinearLayout(this);
         topBarView = topBar;
         topBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -801,8 +883,23 @@ public class CameraActivity extends Activity {
         topBar.setClipChildren(false);
         final LinearLayout.LayoutParams topLp =
                 new LinearLayout.LayoutParams(-1, dp(36));
-        topLp.bottomMargin = dp(10);
-        mainCol.addView(topBar, topLp);
+        controlsPlate.addView(topBar, topLp);
+        controlsLabels = new LinearLayout(this);
+        controlsLabels.setOrientation(LinearLayout.HORIZONTAL);
+        controlsLabels.setVisibility(View.GONE);
+        final LinearLayout.LayoutParams ctlLabelLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        ctlLabelLp.topMargin = dp(4);
+        controlsPlate.addView(controlsLabels, ctlLabelLp);
+        controlsLabels.addView(engravedLabel("闪光灯"),
+                new LinearLayout.LayoutParams(dp(58), -2));
+        final LinearLayout.LayoutParams engLabelLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        engLabelLp.leftMargin = dp(8);
+        engLabelLp.rightMargin = dp(8);
+        controlsLabels.addView(engravedLabel("渲染引擎"), engLabelLp);
+        controlsLabels.addView(engravedLabel("设置"),
+                new LinearLayout.LayoutParams(dp(44), -2));
 
         // Phase 6 (D3): low-storage strip -- hidden unless free space
         // drops below the banner threshold; refreshRollUi() keeps it
@@ -940,6 +1037,37 @@ public class CameraActivity extends Activity {
         flashView.setAlpha(0f);
         screen.addView(flashView, new FrameLayout.LayoutParams(-1, -1));
 
+        // Retro HUD corners (wayfinding mono, real state; GONE on
+        // other skins): mm / count / ISO / speed+aperture.
+        hudMm = hudText();
+        final FrameLayout.LayoutParams hudMmLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.TOP | Gravity.LEFT);
+        hudMmLp.leftMargin = dp(11);
+        hudMmLp.topMargin = dp(8);
+        screen.addView(hudMm, hudMmLp);
+        hudCount = hudText();
+        final FrameLayout.LayoutParams hudCountLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.TOP | Gravity.RIGHT);
+        hudCountLp.rightMargin = dp(11);
+        hudCountLp.topMargin = dp(8);
+        screen.addView(hudCount, hudCountLp);
+        hudIso = hudText();
+        final FrameLayout.LayoutParams hudIsoLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.BOTTOM | Gravity.LEFT);
+        hudIsoLp.leftMargin = dp(11);
+        hudIsoLp.bottomMargin = dp(8);
+        screen.addView(hudIso, hudIsoLp);
+        hudSpeed = hudText();
+        final FrameLayout.LayoutParams hudSpeedLp =
+                new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.BOTTOM | Gravity.RIGHT);
+        hudSpeedLp.rightMargin = dp(11);
+        hudSpeedLp.bottomMargin = dp(8);
+        screen.addView(hudSpeed, hudSpeedLp);
+
         // Tap-to-focus: the screen (which fills the housing exactly)
         // claims taps; the overlay and the preview underneath never
         // consume touches, so every tap in the viewfinder arrives here.
@@ -947,14 +1075,19 @@ public class CameraActivity extends Activity {
 
         finderHousing.post(() -> layoutHousing());
 
-        // --- EV row: stylized EV badge + tick dial (prototype) ---
+        // --- EV row: stylized EV badge + tick dial (prototype).
+        // Retro presets: plate with -/+ step buttons, engraved
+        // scale, knurled wheel and LED readout (same EvDialView). ---
+        evPlate = new LinearLayout(this);
+        evPlate.setOrientation(LinearLayout.VERTICAL);
         final LinearLayout evRow = new LinearLayout(this);
+        evRowView = evRow;
         evRow.setOrientation(LinearLayout.HORIZONTAL);
         evRow.setGravity(Gravity.CENTER_VERTICAL);
         final LinearLayout.LayoutParams evRowLp =
                 new LinearLayout.LayoutParams(-1, dp(38));
-        evRowLp.topMargin = dp(10);
         final LinearLayout evBadge = new LinearLayout(this);
+        evBadgeView = evBadge;
         evBadge.setOrientation(LinearLayout.HORIZONTAL);
         evBadge.setGravity(Gravity.CENTER_VERTICAL);
         final LinearLayout.LayoutParams evBadgeLp =
@@ -979,21 +1112,54 @@ public class CameraActivity extends Activity {
         evReadoutLp.leftMargin = dp(4);
         evBadge.addView(evReadout, evReadoutLp);
         evRow.addView(evBadge, evBadgeLp);
+        evMinusButton = retroStepButton("−", -1);
+        evRow.addView(evMinusButton,
+                new LinearLayout.LayoutParams(dp(38), dp(40)));
+        evMainCol = new LinearLayout(this);
+        evMainCol.setOrientation(LinearLayout.VERTICAL);
+        evScaleRow = new LinearLayout(this);
+        evScaleRow.setOrientation(LinearLayout.HORIZONTAL);
+        evScaleRow.setVisibility(View.GONE);
+        for (String tick : new String[]{"−2", "−1", "EV", "+1", "+2"}) {
+            final TextView t = engravedLabel(tick);
+            t.setTextSize(9.5f);
+            evScaleRow.addView(t,
+                    new LinearLayout.LayoutParams(0, -2, 1f));
+        }
+        final LinearLayout.LayoutParams scaleLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        scaleLp.bottomMargin = dp(3);
+        evMainCol.addView(evScaleRow, scaleLp);
         evDial = new EvDialView(this);
         evDial.setTheme(theme);
         evDial.setSteps(CameraSettings.EV_STEPS);
         evDial.setOnValueChangeListener((i, v) -> setEv(v));
         final LinearLayout.LayoutParams evDialLp =
-                new LinearLayout.LayoutParams(0, dp(36), 1f);
-        evDialLp.leftMargin = dp(10);
-        evRow.addView(evDial, evDialLp);
-        mainCol.addView(evRow, evRowLp);
+                new LinearLayout.LayoutParams(-1, dp(36));
+        evMainCol.addView(evDial, evDialLp);
+        final LinearLayout.LayoutParams evMainLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        evMainLp.leftMargin = dp(10);
+        evRow.addView(evMainCol, evMainLp);
+        evPlusButton = retroStepButton("+", 1);
+        final LinearLayout.LayoutParams evPlusLp =
+                new LinearLayout.LayoutParams(dp(38), dp(40));
+        evPlusLp.leftMargin = dp(8);
+        evRow.addView(evPlusButton, evPlusLp);
+        evPlate.addView(evRow, evRowLp);
+        final LinearLayout.LayoutParams evPlateLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        evPlateLp.topMargin = dp(10);
+        mainCol.addView(evPlate, evPlateLp);
 
         // --- zoom row: 30dp segmented ratios + shutter-speed button
         // (prototype: the strip takes the free width, the button sits
         // on the same row at the same 30dp height; tapping it cycles
         // the speeds instead of opening a second-level strip). ---
+        focalPlate = new LinearLayout(this);
+        focalPlate.setOrientation(LinearLayout.VERTICAL);
         final LinearLayout zoomRow = new LinearLayout(this);
+        zoomRowView = zoomRow;
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_VERTICAL);
         zoomSwitch = new M3SegmentedView(this);
@@ -1051,8 +1217,11 @@ public class CameraActivity extends Activity {
         zoomRow.addView(focusButton, focusLp);
         final LinearLayout.LayoutParams zoomRowLp =
                 new LinearLayout.LayoutParams(-1, dp(30));
-        zoomRowLp.topMargin = dp(8);
-        mainCol.addView(zoomRow, zoomRowLp);
+        focalPlate.addView(zoomRow, zoomRowLp);
+        final LinearLayout.LayoutParams focalPlateLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        focalPlateLp.topMargin = dp(8);
+        mainCol.addView(focalPlate, focalPlateLp);
 
         // --- manual-focus row: tick slider + distance, only in MF ---
         mfRow = new LinearLayout(this);
@@ -1080,6 +1249,9 @@ public class CameraActivity extends Activity {
         mainCol.addView(mfRow, mfRowLp);
 
         // --- bottom deck: preview window | shutter | film window ---
+        deckPlate = new LinearLayout(this);
+        deckPlate.setOrientation(LinearLayout.VERTICAL);
+        deckPlate.setClipChildren(false);
         deckView = new LinearLayout(this);
         deckView.setOrientation(LinearLayout.HORIZONTAL);
         deckView.setGravity(Gravity.CENTER_VERTICAL);
@@ -1123,8 +1295,30 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(dp(86), dp(62)));
         final LinearLayout.LayoutParams deckLp =
                 new LinearLayout.LayoutParams(-1, dp(68));
-        deckLp.topMargin = dp(10);
-        mainCol.addView(deckView, deckLp);
+        deckPlate.addView(deckView, deckLp);
+        deckLabels = new LinearLayout(this);
+        deckLabels.setOrientation(LinearLayout.HORIZONTAL);
+        deckLabels.setVisibility(View.GONE);
+        final LinearLayout.LayoutParams deckLabelLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        deckLabelLp.topMargin = dp(4);
+        deckPlate.addView(deckLabels, deckLabelLp);
+        deckCountLabel = engravedLabel("");
+        deckLabels.addView(deckCountLabel,
+                new LinearLayout.LayoutParams(dp(86), -2));
+        deckShutterLabel = engravedLabel("快门");
+        final LinearLayout.LayoutParams shutterLabelLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+        shutterLabelLp.leftMargin = dp(10);
+        shutterLabelLp.rightMargin = dp(10);
+        deckLabels.addView(deckShutterLabel, shutterLabelLp);
+        deckFilmLabel = engravedLabel("胶片抽屉");
+        deckLabels.addView(deckFilmLabel,
+                new LinearLayout.LayoutParams(dp(86), -2));
+        final LinearLayout.LayoutParams deckPlateLp =
+                new LinearLayout.LayoutParams(-1, -2);
+        deckPlateLp.topMargin = dp(10);
+        mainCol.addView(deckPlate, deckPlateLp);
 
         // --- sheets (empty until first opened) ---
         settingsSheet = new M3SheetView(this);
@@ -1150,6 +1344,9 @@ public class CameraActivity extends Activity {
         root.requestApplyInsets();
         // App-wide typography: Newsreader for every Latin/digit label.
         AppFonts.applyTo(root);
+        // Retro chrome keeps its own faces (wordmark black, HUD/LED
+        // mono), which the walk above just overwrote; re-apply.
+        if (theme.console2001) retintPage();
         buildPermissionPanel(root);
         setContentView(root);
     }
@@ -1291,10 +1488,17 @@ public class CameraActivity extends Activity {
         if (finderHousing == null) return;
         final int w = finderHousing.getWidth();
         if (w <= 0) return;
-        final float pad = dp(5) * 2f;
+        final float pad = finderHousing.getPaddingLeft()
+                + finderHousing.getPaddingRight();
         final float aw = displayedPreviewWidth();
         final float ah = displayedPreviewHeight();
-        final int h = (int) ((w - pad) * ah / aw + pad);
+        int h = (int) ((w - pad) * ah / aw + pad);
+        // Short screens: cap at the container so the housing never
+        // overlaps the plates below (the deck stays reachable).
+        if (housingContainer != null
+                && housingContainer.getHeight() > 0) {
+            h = Math.min(h, housingContainer.getHeight());
+        }
         final FrameLayout.LayoutParams lp =
                 (FrameLayout.LayoutParams) finderHousing.getLayoutParams();
         if (lp.height != h) {
@@ -1402,6 +1606,7 @@ public class CameraActivity extends Activity {
                     + (info == null ? "" : info.name.toUpperCase(
                             java.util.Locale.US)));
         }
+        refreshRetroHud();
         if (!realisticMode) {
             if (!rendering && shutterView != null) shutterView.setEnabled(true);
             loadLastThumbnail();
@@ -1512,7 +1717,7 @@ public class CameraActivity extends Activity {
                     fotuStocks == null ? new ArrayList<FotuFilm.Stock>()
                             : fotuStocks);
         }
-        return FilmBoxArt.presetsToInfos(FilmPresets.all());
+        return FilmBoxArt.presetsToInfos(FilmPresets.all(this));
     }
 
     /** The box for a stock id: the active engine's list first, then a
@@ -2026,7 +2231,12 @@ public class CameraActivity extends Activity {
         // Zoom segmented: labels from the resolved lenses, selection from
         // the stored ratio.
         if (zoomSwitch != null) {
-            zoomSwitch.setLabels(zoomLabels);
+            if (retroLayout) {
+                zoomSwitch.setFocalStyle(true, zoomLabels);
+                zoomSwitch.setLabels(zoomRatioLabels());
+            } else {
+                zoomSwitch.setLabels(zoomLabels);
+            }
             int at = -1;
             // Phase 6: search the clamped value, not the raw stored one.
             // A legacy stored ratio the table no longer has (clipped
@@ -2045,6 +2255,7 @@ public class CameraActivity extends Activity {
             shutterSpeedButton.setText(shutterSpeedText());
             shutterSpeedButton.setAlpha(manualSensor ? 1f : 0.45f);
         }
+        refreshRetroHud();
         // Focus: the AF/MF toggle + the MF slider row (hidden when the
         // current lens cannot focus manually).
         syncFocusControls();
@@ -2463,29 +2674,359 @@ public class CameraActivity extends Activity {
      *  custom colour picker also calls it, so a saved custom colour
      *  shows on the page at once while the settings sheet stays open
      *  for the next colour. */
+
+    /** Engraved plate label (retro presets): 9sp bold, wide tracking,
+     *  centred; colour/shadow set in retintPage. */
+    private TextView engravedLabel(String text) {
+        final TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(9);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        t.setGravity(Gravity.CENTER);
+        t.setLetterSpacing(0.2f);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        engravedLabels.add(t);
+        return t;
+    }
+
+    /** Retro HUD corner text: mono bold wayfinding with glow. */
+    private TextView hudText() {
+        final TextView t = new TextView(this);
+        t.setTextSize(12.5f);
+        t.setTypeface(android.graphics.Typeface.MONOSPACE,
+                android.graphics.Typeface.BOLD);
+        t.setLetterSpacing(0.06f);
+        t.setVisibility(View.GONE);
+        return t;
+    }
+
+    /** EV step button (-/+): metal plate button, sinks on press via
+     *  the pressed-state background swap in retintPage. Hidden until
+     *  a retro preset shows it. */
+    private TextView retroStepButton(String text, final int dir) {
+        final TextView b = new TextView(this);
+        b.setText(text);
+        b.setTextSize(17);
+        b.setTypeface(null, android.graphics.Typeface.BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setVisibility(View.GONE);
+        b.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            stepEv(dir);
+        });
+        return b;
+    }
+
+    /** Step EV one dial step in {@code dir} through the same setEv
+     *  path the wheel drag uses (clamps, metering, preview). */
+    private void stepEv(int dir) {
+        if (CameraSettings.isManual(this)) return;
+        final float[] steps = CameraSettings.EV_STEPS;
+        final float cur = CameraSettings.getEv(this);
+        int at = 0;
+        float best = Float.MAX_VALUE;
+        for (int i = 0; i < steps.length; i++) {
+            final float d = Math.abs(steps[i] - cur);
+            if (d < best) {
+                best = d;
+                at = i;
+            }
+        }
+        final int next = Math.max(0, Math.min(steps.length - 1, at + dir));
+        if (next == at) return;
+        setEv(steps[next]);
+        if (evDial != null) evDial.setValue(steps[next]);
+    }
+
+    private void applyMainColPadding() {
+        if (mainColView == null) return;
+        if (retroLayout) {
+            mainColView.setPadding(dp(20), lastInsetTop + dp(8), dp(20),
+                    dp(16) + lastInsetBottom);
+        } else {
+            mainColView.setPadding(dp(14), lastInsetTop, dp(14),
+                    dp(18) + lastInsetBottom);
+        }
+    }
+
+    private Console2001Drawable retroDrawable(int kind, float radiusDp) {
+        return new Console2001Drawable(this, kind, radiusDp, false,
+                Console2001Drawable.variantOf(theme));
+    }
+
+    private void setPlate(LinearLayout plate, boolean retro) {
+        if (plate == null) return;
+        if (retro) {
+            plate.setBackground(retroDrawable(
+                    Console2001Drawable.PLATE_INNER, 12f));
+            plate.setPadding(dp(10), dp(9), dp(10), dp(9));
+        } else {
+            plate.setBackground(null);
+            plate.setPadding(0, 0, 0, 0);
+        }
+    }
+
+    private static void setLp(View v, int w, int h) {
+        final LinearLayout.LayoutParams lp =
+                (LinearLayout.LayoutParams) v.getLayoutParams();
+        if (lp == null) return;
+        lp.width = w;
+        lp.height = h;
+        v.setLayoutParams(lp);
+    }
+
+    /** Switch the page chrome between the retro-hardware layout
+     *  (Console 2001 / Cream Console: wordmark bar, plates, engraved
+     *  labels, HUD) and the standard tactile layout. The same control
+     *  views and listeners serve both; only sizes, visibility and
+     *  plate backgrounds change, so toggling skins live never loses
+     *  camera state. */
+    private void applyRetroLayout(boolean retro) {
+        retroLayout = retro;
+        applyMainColPadding();
+        if (wordmarkBar != null) {
+            wordmarkBar.setVisibility(retro ? View.VISIBLE : View.GONE);
+            if (retro) {
+                wordmarkBar.setBackground(retroDrawable(
+                        Console2001Drawable.TOPBAR, 10f));
+                final android.text.SpannableString wm =
+                        new android.text.SpannableString("SPEKTRALAB");
+                wm.setSpan(new android.text.style.ForegroundColorSpan(
+                        theme.retroWayfinding()), 7, 10,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                wordmarkText.setTypeface(
+                        android.graphics.Typeface.create(
+                                "sans-serif-black",
+                                android.graphics.Typeface.BOLD));
+                wordmarkText.setText(wm);
+                wordmarkText.setTextColor(theme.retroPale());
+                wordmarkText.setShadowLayer(dp(1.5f), dp(1.5f), dp(1.5f),
+                        theme.creamConsole ? 0xFF7A3A10 : 0xFF232C5C);
+                wordmarkTag.setText(theme.creamConsole
+                        ? "CREAM\nCONSOLE" : "CONSOLE-2001\nSKIN");
+                wordmarkTag.setTextColor(theme.creamConsole
+                        ? 0xFFE8C9A3 : 0xFF9FB0E8);
+                final GradientDrawable led = new GradientDrawable();
+                led.setShape(GradientDrawable.OVAL);
+                led.setColor(theme.retroWayfinding());
+                wordmarkLed.setBackground(led);
+            }
+        }
+        setPlate(controlsPlate, retro);
+        setPlate(evPlate, retro);
+        setPlate(focalPlate, retro);
+        setPlate(deckPlate, retro);
+        if (controlsLabels != null) {
+            controlsLabels.setVisibility(retro ? View.VISIBLE : View.GONE);
+        }
+        if (deckLabels != null) {
+            deckLabels.setVisibility(retro ? View.VISIBLE : View.GONE);
+        }
+        // Plate margins: retro plates stack with 10dp gaps; standard
+        // layout keeps the exact original row margins.
+        if (controlsPlate != null) {
+            final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
+                    controlsPlate.getLayoutParams();
+            lp.topMargin = retro ? dp(10) : 0;
+            lp.bottomMargin = retro ? 0 : dp(10);
+            controlsPlate.setLayoutParams(lp);
+        }
+        if (housingContainer != null) {
+            final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
+                    housingContainer.getLayoutParams();
+            lp.topMargin = retro ? dp(10) : 0;
+            housingContainer.setLayoutParams(lp);
+        }
+        if (focalPlate != null) {
+            final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
+                    focalPlate.getLayoutParams();
+            lp.topMargin = retro ? dp(10) : dp(8);
+            focalPlate.setLayoutParams(lp);
+        }
+        // Controls row sizes.
+        if (topBarView != null) setLp(topBarView, -1, dp(retro ? 34 : 36));
+        if (flashSlider != null) {
+            setLp(flashSlider, dp(retro ? 58 : 78), dp(retro ? 34 : 36));
+        }
+        if (engineSwitch != null) {
+            setLp(engineSwitch, 0, dp(retro ? 34 : 36));
+        }
+        if (settingsButton != null) {
+            setLp(settingsButton, dp(retro ? 44 : 36),
+                    dp(retro ? 34 : 36));
+        }
+        // EV row: badge <-> step buttons + scale + LED readout slot.
+        if (evBadgeView != null) {
+            evBadgeView.setVisibility(retro ? View.GONE : View.VISIBLE);
+        }
+        if (evMinusButton != null) {
+            evMinusButton.setVisibility(retro ? View.VISIBLE : View.GONE);
+        }
+        if (evPlusButton != null) {
+            evPlusButton.setVisibility(retro ? View.VISIBLE : View.GONE);
+        }
+        if (evScaleRow != null) {
+            evScaleRow.setVisibility(retro ? View.VISIBLE : View.GONE);
+        }
+        if (evRowView != null) setLp(evRowView, -1, dp(retro ? 42 : 38));
+        if (evDial != null) setLp(evDial, -1, dp(retro ? 24 : 36));
+        if (evMainCol != null) {
+            final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
+                    evMainCol.getLayoutParams();
+            lp.leftMargin = dp(retro ? 8 : 10);
+            evMainCol.setLayoutParams(lp);
+        }
+        if (evReadout != null && evRowView != null && evBadgeView != null) {
+            final android.view.ViewParent parent = evReadout.getParent();
+            if (retro && parent == evBadgeView) {
+                evBadgeView.removeView(evReadout);
+                final LinearLayout.LayoutParams lp =
+                        new LinearLayout.LayoutParams(dp(76), dp(40));
+                lp.leftMargin = dp(8);
+                evRowView.addView(evReadout, lp);
+                evReadout.setGravity(Gravity.CENTER);
+                evReadout.setTextSize(14);
+                evReadout.setTypeface(android.graphics.Typeface.MONOSPACE,
+                        android.graphics.Typeface.BOLD);
+            } else if (!retro && parent == evRowView) {
+                evRowView.removeView(evReadout);
+                final LinearLayout.LayoutParams lp =
+                        new LinearLayout.LayoutParams(-2, -2);
+                lp.leftMargin = dp(4);
+                evBadgeView.addView(evReadout, lp);
+                evReadout.setGravity(Gravity.NO_GRAVITY);
+                evReadout.setTextSize(12);
+                evReadout.setTypeface(null,
+                        android.graphics.Typeface.BOLD);
+                AppFonts.applyTo(evReadout);
+            }
+        }
+        // Focal row.
+        if (zoomRowView != null) setLp(zoomRowView, -1, dp(retro ? 42 : 30));
+        if (zoomSwitch != null) {
+            setLp(zoomSwitch, 0, dp(retro ? 42 : 30));
+            zoomSwitch.setFocalStyle(retro, retro ? zoomLabels : null);
+            if (retro) {
+                zoomSwitch.setLabels(zoomRatioLabels());
+            } else {
+                zoomSwitch.setLabels(zoomLabels);
+            }
+        }
+        if (shutterSpeedButton != null) {
+            setLp(shutterSpeedButton, retro ? dp(72) : -2,
+                    dp(retro ? 42 : 30));
+            shutterSpeedButton.setTextSize(retro ? 14 : 11);
+            shutterSpeedButton.setTypeface(retro
+                    ? android.graphics.Typeface.MONOSPACE
+                    : null, android.graphics.Typeface.BOLD);
+            if (!retro) AppFonts.applyTo(shutterSpeedButton);
+        }
+        if (focusButton != null) {
+            setLp(focusButton, retro ? dp(44) : -2, dp(retro ? 42 : 30));
+        }
+        // Deck.
+        if (deckView != null) setLp(deckView, -1, dp(retro ? 78 : 68));
+        if (previewWindow != null) {
+            setLp(previewWindow, dp(retro ? 86 : 62), dp(retro ? 42 : 62));
+        }
+        if (shutterView != null) setLp(shutterView, 0, dp(retro ? 78 : 64));
+        if (filmWindow != null) {
+            setLp(filmWindow, dp(86), dp(retro ? 42 : 62));
+        }
+        // HUD + badge: retro HUD replaces the film badge.
+        final int hudVis = retro ? View.VISIBLE : View.GONE;
+        if (hudMm != null) hudMm.setVisibility(hudVis);
+        if (hudCount != null) hudCount.setVisibility(hudVis);
+        if (hudIso != null) hudIso.setVisibility(hudVis);
+        if (hudSpeed != null) hudSpeed.setVisibility(hudVis);
+        if (vfBadge != null) {
+            vfBadge.setVisibility(retro ? View.GONE : View.VISIBLE);
+        }
+        for (TextView label : engravedLabels) {
+            label.setTextColor(theme.retroEngraved());
+            label.setShadowLayer(1f, 0f, 1f, 0x8CFFFFFF);
+        }
+        refreshRetroHud();
+    }
+
+    /** Ratio labels relative to the main lens ("0.6×", "1×", "2×",
+     *  "3×") for the retro focal buttons; mm stays the sub-label. */
+    private String[] zoomRatioLabels() {
+        final String[] out = new String[zoomRatios.length];
+        final float main = zoomMainRatio > 0f ? zoomMainRatio : 1f;
+        for (int i = 0; i < zoomRatios.length; i++) {
+            final float r = zoomRatios[i] / main;
+            out[i] = (Math.abs(r - Math.round(r)) < 0.05f
+                    ? String.valueOf(Math.round(r))
+                    : String.format(java.util.Locale.US, "%.1f", r))
+                    + "×";
+        }
+        return out;
+    }
+
+    /** Retro HUD + deck labels from real state. No-op off retro. */
+    private void refreshRetroHud() {
+        if (!retroLayout) return;
+        final int sel = zoomSwitch != null ? zoomSwitch.getSelected() : -1;
+        if (hudMm != null) {
+            hudMm.setText(sel >= 0 && sel < zoomLabels.length
+                    ? zoomLabels[sel] : "");
+        }
+        final String film = realisticMode && currentRoll != null
+                ? currentRoll.filmStock : selectedFilm;
+        final FilmBoxArt.FilmInfo info = filmInfoFor(film);
+        if (deckCountLabel != null) {
+            deckCountLabel.setText(info == null ? ""
+                    : info.name.toUpperCase(java.util.Locale.US));
+        }
+        if (hudCount != null) {
+            hudCount.setText(realisticMode && currentRoll != null
+                    ? String.valueOf(currentRoll.currentCount) : "");
+        }
+        if (deckShutterLabel != null) {
+            final boolean full = realisticMode && currentRoll != null
+                    && FilmRollStore.STATUS_READY_TO_DEVELOP
+                            .equals(currentRoll.status);
+            deckShutterLabel.setText(full ? "满卷 · 去冲洗" : "快门");
+        }
+        if (hudIso != null) {
+            hudIso.setText(lastMeteredIso > 0
+                    ? "ISO " + lastMeteredIso : "ISO --");
+        }
+        if (hudSpeed != null) {
+            final String speed = shutterSpeedText();
+            hudSpeed.setText(lensAperture > 0f
+                    ? speed + " · f/" + String.format(
+                            java.util.Locale.US, "%.1f", lensAperture)
+                    : speed);
+        }
+        final int wf = theme.retroWayfinding();
+        for (TextView hud : new TextView[]{hudMm, hudCount, hudIso,
+                hudSpeed}) {
+            if (hud == null) continue;
+            hud.setTypeface(android.graphics.Typeface.MONOSPACE,
+                    android.graphics.Typeface.BOLD);
+            hud.setTextColor(wf);
+            hud.setShadowLayer(dp(4f), 0f, 0f, wf);
+        }
+    }
+
     private void retintPage() {
         theme = TactileTheme.load(this);
         if (rootView != null) {
             if (theme.console2001) {
-                // Beveled brushed-metal chassis plate as the page body.
-                rootView.setBackground(new Console2001Drawable(this,
-                        Console2001Drawable.CHASSIS, 0f));
+                // The whole page is the beveled phone plate with
+                // corner screws (prototype .phone).
+                rootView.setBackground(retroDrawable(
+                        Console2001Drawable.PLATE, 26f));
             } else {
                 rootView.setBackgroundColor(theme.surface);
             }
         }
         applySystemBars();
-        if (topBarView != null) {
-            // Console 2001 top status bar: carbon-black halftone
-            // behind the existing controls (no control moves; the
-            // metal flash/engine/gear plates sit on it). The
-            // prototype's wordmark strip has no room here without
-            // shifting the layout, so the bar itself carries it.
-            topBarView.setBackground(theme.console2001
-                    ? new Console2001Drawable(this,
-                            Console2001Drawable.CARBON, 12f)
-                    : null);
-        }
+        applyRetroLayout(theme.console2001);
         if (flashSlider != null) flashSlider.setTheme(theme);
         if (engineSwitch != null) engineSwitch.setTheme(theme);
         if (settingsButton != null) settingsButton.setTheme(theme);
@@ -2494,9 +3035,12 @@ public class CameraActivity extends Activity {
             housingBg.setColor(theme.surfaceContainer);
             housingBg.setCornerRadius(dp(22));
             if (theme.console2001) {
-                // Carbon bezel with corner screws around the screen.
+                // Carbon / brown bezel with corner screws, 14dp
+                // radius and 7dp padding per the prototype.
                 finderHousing.setBackground(new Console2001Drawable(
-                        this, Console2001Drawable.CARBON, 22f, true));
+                        this, Console2001Drawable.CARBON, 14f, true,
+                        Console2001Drawable.variantOf(theme)));
+                finderHousing.setPadding(dp(7), dp(7), dp(7), dp(7));
             } else if (theme.panelPattern) {
                 // Pop: halftone dots over the panel. The dots are a
                 // print texture, so they sit above the solid panel
@@ -2509,6 +3053,10 @@ public class CameraActivity extends Activity {
             } else {
                 finderHousing.setBackground(housingBg);
             }
+            if (!theme.console2001) {
+                finderHousing.setPadding(dp(5), dp(5), dp(5), dp(5));
+            }
+            finderHousing.post(() -> layoutHousing());
         }
         if (evDial != null) evDial.setTheme(theme);
         if (evLabelView != null) {
@@ -2527,9 +3075,9 @@ public class CameraActivity extends Activity {
         if (shutterSpeedButton != null) {
             shutterSpeedButton.setTextColor(theme.onSurface);
             if (theme.console2001) {
-                shutterSpeedButton.setBackground(
-                        new Console2001Drawable(this,
-                                Console2001Drawable.METAL, 10f));
+                shutterSpeedButton.setBackground(retroDrawable(
+                        Console2001Drawable.METAL, 8f));
+                shutterSpeedButton.setTextColor(theme.retroEngraved());
             } else {
                 final GradientDrawable speedBg = new GradientDrawable();
                 speedBg.setColor(theme.surfaceContainer);
@@ -2543,6 +3091,13 @@ public class CameraActivity extends Activity {
         if (previewWindow != null) previewWindow.setTheme(theme);
         if (shutterView != null) shutterView.setTheme(theme);
         if (filmWindow != null) filmWindow.setTheme(theme);
+        for (TextView step : new TextView[]{evMinusButton, evPlusButton}) {
+            if (step == null) continue;
+            step.setBackground(retroDrawable(
+                    Console2001Drawable.METAL, 8f));
+            step.setTextColor(theme.retroEngraved());
+        }
+        refreshRetroHud();
     }
 
     /** A numeric readout: on Console 2001 a carbon LED window with
@@ -2550,12 +3105,12 @@ public class CameraActivity extends Activity {
      *  text it always was (background and padding fully restored). */
     private void retintLedReadout(TextView tv) {
         if (theme.console2001) {
-            tv.setBackground(new Console2001Drawable(this,
-                    Console2001Drawable.CARBON, 6f));
-            tv.setTextColor(TactileTheme.CONSOLE_AMBER);
+            tv.setBackground(retroDrawable(
+                    Console2001Drawable.CARBON, 7f));
+            tv.setTextColor(theme.retroWayfinding());
             tv.setPadding(dp(7), dp(2), dp(7), dp(2));
             tv.setShadowLayer(dp(4f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    theme.retroWayfinding());
         } else {
             tv.setBackground(null);
             tv.setTextColor(theme.onSurfaceVariant);
@@ -2569,11 +3124,11 @@ public class CameraActivity extends Activity {
     private void retintViewfinderPill(TextView pill) {
         if (pill == null) return;
         if (theme.console2001) {
-            pill.setBackground(new Console2001Drawable(this,
+            pill.setBackground(retroDrawable(
                     Console2001Drawable.CARBON, 6f));
-            pill.setTextColor(TactileTheme.CONSOLE_AMBER);
+            pill.setTextColor(theme.retroWayfinding());
             pill.setShadowLayer(dp(4f), 0f, 0f,
-                    TactileTheme.CONSOLE_AMBER);
+                    theme.retroWayfinding());
         } else {
             final GradientDrawable bg = new GradientDrawable();
             bg.setColor(0x9418181C);
@@ -4283,6 +4838,7 @@ public class CameraActivity extends Activity {
                     // exactly ([widest, 1, 2, 3] against ref).
                     final float mainEquiv = mainFocal != null
                             ? mainFocal.floatValue() : ref;
+                    zoomMainRatio = mainEquiv / ref;
                     final java.util.ArrayList<Float> targets =
                             new java.util.ArrayList<>();
                     float widest = Float.MAX_VALUE;
@@ -4977,6 +5533,10 @@ public class CameraActivity extends Activity {
             final Float minFocus = c.get(
                     CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
             if (minFocus != null) minFocusDistance = minFocus.floatValue();
+            final float[] apertures = c.get(
+                    CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES);
+            lensAperture = apertures != null && apertures.length > 0
+                    ? apertures[0] : 0f;
         } catch (Throwable ignored) {
             // Caps stay null/false; the buttons hide themselves.
         }
@@ -5619,7 +6179,16 @@ public class CameraActivity extends Activity {
                                 result.get(CaptureResult.SENSOR_SENSITIVITY);
                         final Long meteredExposure =
                                 result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                        if (meteredIso != null) lastMeteredIso = meteredIso;
+                        if (meteredIso != null
+                                && meteredIso.intValue()
+                                        != lastMeteredIso) {
+                            lastMeteredIso = meteredIso;
+                            if (retroLayout) {
+                                mainHandler.post(
+                                        CameraActivity.this
+                                                ::refreshRetroHud);
+                            }
+                        }
                         if (meteredExposure != null) {
                             lastMeteredExposureNs = meteredExposure;
                         }
@@ -5769,15 +6338,15 @@ public class CameraActivity extends Activity {
         focusButton.setVisibility(mfSupported ? View.VISIBLE : View.GONE);
         focusButton.setText(isMf ? "MF" : "AF");
         if (theme.console2001) {
-            // MF selected = carbon plate + amber text; AF = metal.
-            focusButton.setBackground(new Console2001Drawable(this,
-                    isMf ? Console2001Drawable.CARBON
-                            : Console2001Drawable.METAL, 10f));
+            // MF selected = selected fill; AF = metal.
+            focusButton.setBackground(retroDrawable(
+                    isMf ? Console2001Drawable.SELECTED
+                            : Console2001Drawable.METAL, 8f));
             focusButton.setTextColor(isMf
-                    ? TactileTheme.CONSOLE_AMBER : theme.onSurface);
+                    ? theme.retroSelectedText() : theme.retroEngraved());
             if (isMf) {
                 focusButton.setShadowLayer(dp(4f), 0f, 0f,
-                        TactileTheme.CONSOLE_AMBER);
+                        theme.retroWayfinding());
             } else {
                 focusButton.setShadowLayer(0f, 0f, 0f, 0);
             }

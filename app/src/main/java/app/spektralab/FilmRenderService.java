@@ -272,7 +272,9 @@ public final class FilmRenderService {
         synchronized (ENSURE_LOCK) {
             if (sharedEngine != null) return;
             SpektraLabEngine.setEnv("SPEKTRAFILM_STORAGE_LIMIT", "0");
-            SpektraLabEngine.setEnv("SPK_BAND_ROWS", "512");
+            app.spektralab.compat.Compat.applyGraphicsEnv();
+            SpektraLabEngine.setEnv("SPK_BAND_ROWS",
+                    Integer.toString(app.spektralab.compat.Compat.graphics().bandRows));
             SpektraLabEngine.setEnv("SPK_BAND_CAP", "0");
             SpektraLabEngine.setEnv("SPK_SCRATCH_DIR",
                     context.getCacheDir().getAbsolutePath());
@@ -333,53 +335,115 @@ public final class FilmRenderService {
     }
 
     /**
-     * Stage the engine's `resources` asset tree into filesDir/resources,
-     * versioned by versionCode -- mirrors MainActivity.getResourcesDir(),
-     * which is the canonical copy. The directory survives process death
-     * (it is app storage, not process state), so after a restore the
-     * marker usually already matches and this returns immediately; the
-     * copy only runs on a fresh install or a stale/corrupt tree.
+     * The engine's unpacked `resources` tree. Since 1.7.8fv the assets
+     * ship packed (pack-core.lz) and AssetPack owns the unpack into
+     * filesDir/pack-core; this service must read the same tree
+     * MainActivity.getResourcesDir() hands the engine, never stage a
+     * second copy.
+     *
+     * <p>pack-core deliberately excludes resources/vulkan: the 67
+     * SPIR-V modules stay loose assets and are mirrored next to the
+     * unpacked tree. MainActivity repaints that mirror in
+     * getResourcesDir(), but an engine created here (develop scan
+     * after process death, before MainActivity ever ran) needs the
+     * shaders too, so this path mirrors them itself, count-checked
+     * the same way: a stale or partial mirror is rebuilt, never
+     * trusted by marker alone.
      */
     private static String stageResources(Context context) throws IOException {
-        final File dir = new File(context.getFilesDir(), "resources");
-        final File marker = new File(dir, ".bundle");
-        final String want = bundleVersion(context);
-        if (marker.isFile() && want.equals(readSmallFile(marker))) {
-            return dir.getAbsolutePath();
-        }
-        synchronized (ENSURE_LOCK) {
-            if (marker.isFile() && want.equals(readSmallFile(marker))) {
-                return dir.getAbsolutePath();
-            }
-            deleteTree(dir);
-            copyAssetTree(context.getAssets(), "resources", dir);
-            try (java.io.FileWriter fw = new java.io.FileWriter(marker)) {
-                fw.write(want);
-            }
-        }
-        return dir.getAbsolutePath();
+        final File pack = app.spektralab.engine.AssetPack.ensure(context, "core");
+        final File resources = new File(pack, "resources");
+        mirrorVulkanShaders(context, resources);
+        cleanupOrphanTrees(context);
+        return resources.getAbsolutePath();
     }
 
-    /** Recursively copy one asset subtree into a directory. */
-    private static void copyAssetTree(AssetManager assets, String assetPath,
-                                      File outDir) throws IOException {
-        final String[] children = assets.list(assetPath);
-        if (children == null || children.length == 0) {
-            // A leaf file (assets.list returns empty for files).
-            final File parent = outDir.getParentFile();
-            if (parent != null && !parent.exists()) parent.mkdirs();
-            try (InputStream in = assets.open(assetPath);
-                 OutputStream out = new FileOutputStream(outDir)) {
-                final byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            return;
+    /** Copy assets/resources/vulkan/*.spv into the unpacked tree when
+     *  the mirror's .spv count differs from the asset count. Staged
+     *  then swapped by rename, mirroring MainActivity's repaint, so a
+     *  killed copy never leaves a half-written shader set in place. */
+    private static void mirrorVulkanShaders(Context context, File resources)
+            throws IOException {
+        final AssetManager assets = context.getAssets();
+        final String[] names = assets.list("resources/vulkan");
+        if (names == null || names.length == 0) {
+            throw new IOException("assets/resources/vulkan 为空，无法镜像 SPIR-V。");
         }
-        if (!outDir.exists()) outDir.mkdirs();
-        for (String child : children) {
-            copyAssetTree(assets, assetPath + "/" + child,
-                    new File(outDir, child));
+        int want = 0;
+        for (String n : names) if (n.endsWith(".spv")) ++want;
+        final File vulkan = new File(resources, "vulkan");
+        int have = 0;
+        final String[] existing = vulkan.list();
+        if (existing != null) {
+            for (String n : existing) if (n.endsWith(".spv")) ++have;
+        }
+        if (have == want) return;
+        final File staging = new File(resources, "vulkan.staging");
+        final File old = new File(resources, "vulkan.old");
+        deleteTreeQuietly(staging);
+        deleteTreeQuietly(old);
+        if (!staging.mkdirs() && !staging.isDirectory()) {
+            throw new IOException("无法创建 SPIR-V 镜像目录。");
+        }
+        final byte[] buf = new byte[64 * 1024];
+        for (String n : names) {
+            if (!n.endsWith(".spv")) continue;
+            try (InputStream in = assets.open("resources/vulkan/" + n);
+                 OutputStream out = new FileOutputStream(new File(staging, n))) {
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            }
+        }
+        if (vulkan.exists() && !vulkan.renameTo(old)) deleteTreeQuietly(vulkan);
+        if (!staging.renameTo(vulkan)) {
+            if (old.exists()) old.renameTo(vulkan);
+            throw new IOException("SPIR-V 镜像切换失败。");
+        }
+        deleteTreeQuietly(old);
+    }
+
+    private static void deleteTreeQuietly(File f) {
+        if (f == null || !f.exists()) return;
+        final File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTreeQuietly(k);
+        // Best-effort: a survivor is retried on the next stage.
+        f.delete();
+    }
+
+    /**
+     * One-time cleanup of the pre-1.7.8fv unpack trees. The 1.7.4t fork
+     * staged filesDir/resources (marker `.bundle`) and filesDir/fotufilm
+     * (marker `.unpacked-<versionCode>-e`); 1.7.8fv reads
+     * filesDir/pack-core and filesDir/pack-fotu instead, so the old
+     * trees (~80 MB) are orphans after the upgrade. Only a directory
+     * carrying the old marker is deleted, and only once the pack tree
+     * exists, so a failed unpack never costs the fallback copy.
+     * Best-effort: a delete that fails just leaves the orphan for the
+     * next launch to retry.
+     */
+    private static volatile boolean orphanCleanupDone = false;
+
+    private static void cleanupOrphanTrees(Context context) {
+        if (orphanCleanupDone) return;
+        orphanCleanupDone = true;
+        try {
+            final File files = context.getFilesDir();
+            final File oldResources = new File(files, "resources");
+            if (new File(oldResources, ".bundle").isFile()) {
+                deleteTree(oldResources);
+            }
+            final File oldFotu = new File(files, "fotufilm");
+            final String[] kids = oldFotu.list();
+            if (kids != null) {
+                for (String kid : kids) {
+                    if (kid.startsWith(".unpacked-")) {
+                        deleteTree(oldFotu);
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Orphan cleanup is housekeeping, never a render prerequisite.
         }
     }
 
@@ -392,25 +456,6 @@ public final class FilmRenderService {
             }
         }
         f.delete();
-    }
-
-    private static String readSmallFile(File f) {
-        try (InputStream in = new FileInputStream(f)) {
-            final byte[] buf = new byte[64];
-            final int n = in.read(buf);
-            return n <= 0 ? "" : new String(buf, 0, n, "UTF-8");
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    private static String bundleVersion(Context context) {
-        try {
-            return String.valueOf(context.getPackageManager()
-                    .getPackageInfo(context.getPackageName(), 0).versionCode);
-        } catch (Throwable ignored) {
-            return "0";
-        }
     }
 
     // ------------------------------------------------------------------ serial gate
@@ -611,21 +656,16 @@ public final class FilmRenderService {
                 "SpektraLab_" + System.currentTimeMillis() + ".jpg");
     }
 
-    /** MainActivity.ensureFotuRoot, verbatim except for the version key:
-     *  the unpack is keyed by versionCode + "-e" there, and the same key
-     *  here, so one install unpacks once and both callers share the tree.
-     *  Called only while the process render gate is held (see
-     * {@link #tryClaimRender}), so no second lock is needed. */
+    /** The Fotufilm cfg tree: filesDir/pack-fotu/fotufilm, unpacked by
+     *  AssetPack -- the same root MainActivity.ensureFotuRoot() returns,
+     *  so camera/develop renders read the identical skeletons the
+     *  editor does. Called only while the process render gate is held
+     *  (see {@link #tryClaimRender}); AssetPack serialises its own
+     *  unpack internally. */
     private static String ensureFotuRoot(Context context) throws IOException {
-        final File dir = new File(context.getFilesDir(), "fotufilm");
-        final String version;
-        try {
-            version = String.valueOf(context.getPackageManager()
-                    .getPackageInfo(context.getPackageName(), 0).versionCode) + "-e";
-        } catch (Throwable t) {
-            throw new IOException("读不到应用版本号：" + t.getMessage(), t);
-        }
-        return FotuFilm.unpack(context, dir, version).getAbsolutePath();
+        final File pack = app.spektralab.engine.AssetPack.ensure(context, "fotu");
+        cleanupOrphanTrees(context);
+        return new File(pack, "fotufilm").getAbsolutePath();
     }
 
     /** MainActivity.fotuTableCache, verbatim: the Halide table cache under
