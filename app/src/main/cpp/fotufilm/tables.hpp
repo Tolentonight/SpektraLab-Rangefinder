@@ -22,6 +22,7 @@
 #include "negative_viewing.hpp"
 #include "film_direct.hpp"
 #include "screen.hpp"
+#include "par.hpp"
 
 #include <algorithm>
 #include <array>
@@ -115,7 +116,7 @@ inline bool build_film_impl(const film::Spectra &stock, const paper::Stock &pape
         range[size_t(c)] = stock.curves[size_t(c)].d_max() - d_min[size_t(c)];
     }
     out.assign(kCells * 4, 0.0f);
-    for (size_t cell = 0; cell < kCells; ++cell) {
+    par::cells(kCells, 99, [&](size_t cell) {
         float p[3];
         cell_point(cell, p);
         std::array<float, 3> density = {d_min[0] + p[0] * range[0],
@@ -133,7 +134,7 @@ inline bool build_film_impl(const film::Spectra &stock, const paper::Stock &pape
                                                    / std::max(mid_energy[size_t(c)], 1e-12f));
         }
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     return true;
 }
 
@@ -164,14 +165,14 @@ inline bool build_screen(const film::Spectra &stock, screen_ref::Style style, fl
     const float range = curve.d_max() - curve.d_min;
     const screen_ref::Receiver receiver(stock, style, grade);
     out.assign(kCells * 4, 0.0f);
-    for (size_t cell = 0; cell < kCells; ++cell) {
+    par::cells(kCells, 99, [&](size_t cell) {
         float p[3];
         cell_point(cell, p);
         const screen_ref::V3 density = {p[0] * range, p[1] * range, p[2] * range};
         const screen_ref::V3 rgb = receiver(density);
         for (int c = 0; c < 3; ++c) out[cell * 4 + size_t(c)] = rgb[size_t(c)];
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     (void)error;
     return true;
 }
@@ -194,7 +195,7 @@ inline bool build_film_direct(const film::Spectra &stock, std::vector<float> &ou
         range[size_t(c)] = stock.curves[size_t(c)].d_max() - d_min[size_t(c)];
     }
     out.assign(kCells * 4, 0.0f);
-    for (size_t cell = 0; cell < kCells; ++cell) {
+    par::cells(kCells, 99, [&](size_t cell) {
         float p[3];
         cell_point(cell, p);
         const reversal::V3 density = {d_min[0] + p[0] * range[0],
@@ -205,7 +206,7 @@ inline bool build_film_direct(const film::Spectra &stock, std::vector<float> &ou
             out[cell * 4 + size_t(c)] = std::max(rgb[size_t(c)], 0.0f) * balance[c];
         }
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     return true;
 }
 
@@ -215,7 +216,7 @@ inline bool build_film_direct(const film::Spectra &stock, std::vector<float> &ou
 inline bool build_paper(const paper::Stock &paper_stock, bool use_unmix,
                         std::vector<float> &out, const char *&error,
                         const spectral::Spd *viewing_override = nullptr,
-                        bool monochrome = false) {
+                        bool monochrome = false, bool colour_negative = false) {
     // The lamp the finished positive is read under. A reflection print defaults to the D50
     // judging booth; a release print to the filtered 5400 K xenon of a calibrated projector.
     const spectral::Spd d50 = viewing_override ? *viewing_override
@@ -231,8 +232,39 @@ inline bool build_paper(const paper::Stock &paper_stock, bool use_unmix,
         ranges[size_t(c)] = cc.d_max() - cc.d_min;
     }
     receiver::Unmix unmix(paper_stock.spectra.analytical_dyes);
+    // **A colour release print is judged against its LAD grey** (#354). The viewer's white is
+    // the LAD patch as the viewing light shows it, not the bare lamp: the gross Status A aims
+    // are unequal and the dyes are not flat, so adapting to the lamp made every normally
+    // exposed grey read blue (b* -4.7 at mid-grey for Vision3 250D on 2383). The developed
+    // dyes are untouched; clear film then stands warmer than grey, and `gain` keeps its
+    // brightest channel on display white. Black-and-white, projected transparencies,
+    // reflection papers and scans keep the bare lamp.
+    receiver::V3 adapted_white{};
+    const receiver::V3 *adapted = nullptr;
+    float gain = 1.0f;
+    if (paper_stock.is_projected() && colour_negative &&
+        (paper_stock.lad_status_a[0] != 0.0f || paper_stock.lad_status_a[1] != 0.0f ||
+         paper_stock.lad_status_a[2] != 0.0f)) {
+        receiver::V3 patch{};
+        for (int c = 0; c < 3; ++c) {
+            patch[size_t(c)] = paper_stock.lad_status_a[c] - paper_stock.curves[size_t(c)].d_min;
+        }
+        const receiver::V3 amounts = unmix.amounts_for(patch);
+        spectral::Spd transmitted{};
+        for (int i = 0; i < spectral_grid::kCount; ++i) {
+            const float d = amounts[0] * paper_stock.spectra.analytical_dyes[0][size_t(i)]
+                          + amounts[1] * paper_stock.spectra.analytical_dyes[1][size_t(i)]
+                          + amounts[2] * paper_stock.spectra.analytical_dyes[2][size_t(i)];
+            transmitted[size_t(i)] = std::pow(10.0f, -d) * d50[size_t(i)];
+        }
+        adapted_white = receiver::xyz_of(transmitted.data());
+        const receiver::V3 zero = receiver::transmission_rgb(
+            {0.0f, 0.0f, 0.0f}, paper_stock.spectra.analytical_dyes, d50, &adapted_white);
+        const float peak = std::max(zero[0], std::max(zero[1], zero[2]));
+        if (peak > 1e-6f) { gain = 1.0f / peak; adapted = &adapted_white; }
+    }
     out.assign(kCells * 4, 0.0f);
-    for (size_t cell = 0; cell < kCells; ++cell) {
+    par::cells(kCells, 99, [&](size_t cell) {
         float p[3];
         cell_point(cell, p);
         const receiver::V3 density = {p[0] * ranges[0], p[1] * ranges[1], p[2] * ranges[2]};
@@ -242,19 +274,20 @@ inline bool build_paper(const paper::Stock &paper_stock, bool use_unmix,
             // forced neutral, so the sheet is read as its measured dye set with the density taken
             // directly -- there is no colour unmix to do. The colour path's analytic dyes and
             // inverse would invent a chroma the frame never had.
-            rgb = receiver::transmission_rgb(density, paper_stock.spectra.dyes, d50);
+            rgb = receiver::transmission_rgb(density, paper_stock.spectra.dyes, d50, adapted);
         } else if (use_unmix) {
             const receiver::V3 amounts = unmix.amounts_for(density);
-            rgb = receiver::transmission_rgb(amounts, paper_stock.spectra.analytical_dyes, d50);
+            rgb = receiver::transmission_rgb(amounts, paper_stock.spectra.analytical_dyes, d50,
+                                             adapted);
         } else {
             rgb = receiver::transmission_rgb(
                 {std::pow(10.0f, -density[0]), std::pow(10.0f, -density[1]),
                  std::pow(10.0f, -density[2])},
-                paper_stock.spectra.analytical_dyes, d50);
+                paper_stock.spectra.analytical_dyes, d50, adapted);
         }
-        for (int c = 0; c < 3; ++c) out[cell * 4 + size_t(c)] = rgb[size_t(c)];
+        for (int c = 0; c < 3; ++c) out[cell * 4 + size_t(c)] = rgb[size_t(c)] * gain;
         out[cell * 4 + 3] = 1.0f;
-    }
+        });
     (void)error;
     return true;
 }

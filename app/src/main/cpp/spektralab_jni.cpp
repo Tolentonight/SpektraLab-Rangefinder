@@ -10,6 +10,7 @@
  * GPLv3. Bridges app.spektralab.engine.SpektraLabEngine (Kotlin) to spk_engine.h C ABI.
  */
 #include <jni.h>
+#include <csetjmp>
 #include <exception>
 #include <new>
 #include <unwind.h>
@@ -17,6 +18,8 @@
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <cerrno>
+#include <sys/mman.h>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -32,17 +35,24 @@
 #include <string>
 #include <mutex>
 #include <vector>
+#include <thread>
+#include <atomic>
 
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/bitmap.h>
 #include "lrglow.hpp"
+#include "glow_scratch.hpp"
+// The glow's device path (`pipeline/glow_gpu.cpp`, 1.7.6i) is not wired in: it
+// is arithmetically exact but 2-4x slower than the host on this hardware. See
+// that file's header for the measurements.
 #include "ultrahdr.hpp"
 #endif
 
 #include "spektrafilm/spk_engine.h"
 #include "io/image_writer.hpp"
 #include "export_metadata.hpp"
+#include "print_frame.hpp"
 #include "view_adjust.hpp"
 
 #define JNI(ret, name) extern "C" JNIEXPORT ret JNICALL \
@@ -128,6 +138,16 @@ JNI(jstring, nativeDeviceProfile)(JNIEnv* env, jclass, jlong engineHandle) {
     return env->NewStringUTF(spk_device_profile(engine));
 }
 
+// What the driver *supports*: extension watchlist, core feature flags, subgroup
+// shape, compute limits. Read once, cached for the engine's lifetime, and
+// shipped with a bug report -- `deviceProfile` says how big a frame may be,
+// this says which code paths are legal. Both are plain ASCII JSON.
+JNI(jstring, nativeDeviceCaps)(JNIEnv* env, jclass, jlong engineHandle) {
+    spk_engine* engine = reinterpret_cast<spk_engine*>(engineHandle);
+    if (!engine) return env->NewStringUTF("{}");
+    return env->NewStringUTF(spk_device_caps(engine));
+}
+
 // Does this driver enforce the range it reports? The app asks once, before its
 // first import, with the plane size it wants; the engine walks 2x/4x/8x the
 // reported value and answers with what actually landed. See `spk_probe_canary`.
@@ -147,9 +167,17 @@ JNI(jint, nativeErrorCode)(JNIEnv* env, jclass, jstring message) {
 }
 
 JNI(jlong, nativeTrimPool)(JNIEnv*, jclass, jlong engineHandle) {
+    // **Never let this one abort.** Trimming is best-effort (every caller
+    // ignores its result), so a throw from the engine is answered with 0
+    // rather than crossing the JNI frame as `std::terminate`. SL-261211-6E39
+    // was exactly this call on a freed engine.
     spk_engine* e = reinterpret_cast<spk_engine*>(engineHandle);
     if (!e) return 0;
-    return jlong(spk_trim_pool(e));
+    try {
+        return jlong(spk_trim_pool(e));
+    } catch (...) {
+        return 0;
+    }
 }
 
 // Both return `spk_status` rather than throwing: a session with nowhere to
@@ -304,6 +332,31 @@ JNI(jint, nativeInstallCrashHandler)(JNIEnv* env, jclass, jstring path) {
     return bad ? 4 : 0;
 }
 
+// **A crash handler needs a stack of its own on every thread that can crash.**
+// `sigaltstack` is per-thread, and `nativeInstallCrashHandler` arms only the
+// thread that calls it (the main one). A fault on a render or an export thread
+// then either has to unwind on the stack it just exhausted -- the frames are
+// lost -- or the process dies with nothing written at all, which is what the
+// reports that end at `render:end` look like. 64 KB is four times what the
+// 48-frame unwind needs. The block is deliberately never freed: threads that
+// are armed are long-lived (one per render, export or import job), and
+// `malloc`-ing it per thread costs less than tracking it.
+JNI(void, nativeArmCrashStack)(JNIEnv*, jclass) {
+    static thread_local void* mine = nullptr;
+    if (mine) return;
+    void* block = std::calloc(1, 64 * 1024);
+    if (!block) return;
+    stack_t ss{};
+    ss.ss_sp = block;
+    ss.ss_size = 64 * 1024;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, nullptr) != 0) {
+        std::free(block);
+        return;
+    }
+    mine = block;
+}
+
 JNI(jlong, nativeCreateEngine)(JNIEnv* env, jclass, jstring resourcesDir) {
     const char* dir = env->GetStringUTFChars(resourcesDir, nullptr);
     if (!dir) { throw_runtime(env, "resourcesDir is null"); return 0; }
@@ -396,6 +449,142 @@ JNI(void, nativeFillRow)(JNIEnv* env, jclass, jlong addr, jlong pixelOffset,
     env->ReleasePrimitiveArrayCritical(argb, src, JNI_ABORT);
 }
 
+namespace {
+struct BitmapRgbRows {
+    const uint8_t* pixels;
+    AndroidBitmapInfo info;
+};
+int expand_bitmap_rows(void* context, uint32_t first, uint32_t rows, float* out) {
+    const auto& b = *static_cast<const BitmapRgbRows*>(context);
+    for (uint32_t y = first; y < first + rows; ++y) {
+        const uint8_t* q = b.pixels + size_t(y) * b.info.stride;
+        for (uint32_t x = 0; x < b.info.width; ++x, q += 4, out += 3) {
+            out[0] = float(q[0]) / 255.f;
+            out[1] = float(q[1]) / 255.f;
+            out[2] = float(q[2]) / 255.f;
+        }
+    }
+    return 1;
+}
+} // namespace
+
+JNI(jboolean, fillOpaqueBitmap)(JNIEnv* env, jclass, jlong address, jobject bmp, jint width, jint height) {
+    AndroidBitmapInfo b{};
+    if (!bmp || !address || width < 1 || height < 1 ||
+        AndroidBitmap_getInfo(env, bmp, &b) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        b.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || b.width != uint32_t(width) ||
+        b.height != uint32_t(height) || uint64_t(b.width)*4 > b.stride) return JNI_FALSE;
+    void* px = nullptr;
+    if (AndroidBitmap_lockPixels(env, bmp, &px) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    // **Rows in parallel.** Every output row depends on exactly one input row,
+    // and the conversion is `byte / 255` per channel, so splitting the frame by
+    // row bands changes no value: each band writes its own slice of the
+    // destination and reads nothing another band writes. The pass is bound by
+    // memory, not by arithmetic -- 16 B/px read and written, 716 MB at 45 MP --
+    // and four threads reach the bandwidth the single one could not.
+    BitmapRgbRows ctx{static_cast<const uint8_t*>(px), b};
+    if (px) {
+        float* dst = reinterpret_cast<float*>(address);
+        const uint32_t h = b.height;
+        unsigned nt = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        if (uint64_t(b.width) * h < 4'000'000ull) nt = 1;
+        if (nt <= 1 || h < nt * 16u) {
+            expand_bitmap_rows(&ctx, 0, h, dst);
+        } else {
+            const uint32_t band = (h + nt - 1u) / nt;
+            std::vector<std::thread> pool;
+            pool.reserve(nt);
+            for (uint32_t y = band; y < h; y += band) {
+                const uint32_t rows = std::min(band, h - y);
+                pool.emplace_back(expand_bitmap_rows, &ctx, y, rows,
+                                  dst + uint64_t(y) * b.width * 3u);
+            }
+            expand_bitmap_rows(&ctx, 0, std::min(band, h), dst);
+            for (std::thread& t : pool) t.join();
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bmp);
+    return px ? JNI_TRUE : JNI_FALSE;
+}
+
+JNI(jlong, nativeOpenOpaqueBitmap)(JNIEnv* env, jclass, jlong engineHandle, jobject bmp) {
+    auto* engine = reinterpret_cast<spk_engine*>(engineHandle);
+    AndroidBitmapInfo b{};
+    if (!engine || !bmp || AndroidBitmap_getInfo(env, bmp, &b) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        b.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || !b.width || !b.height ||
+        uint64_t(b.width) * 4 > b.stride) {
+        throw_runtime(env, "invalid bitmap for SPK row upload");
+        return 0;
+    }
+    void* px = nullptr;
+    if (AndroidBitmap_lockPixels(env, bmp, &px) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        throw_runtime(env, "could not lock bitmap pixels for SPK row upload");
+        return 0;
+    }
+    // Lock stays valid for the synchronous row callbacks, even on failure.
+    struct Unlock {
+        JNIEnv* env; jobject bmp;
+        ~Unlock() { AndroidBitmap_unlockPixels(env, bmp); }
+    } unlock{env, bmp};
+    if (!px) { throw_runtime(env, "bitmap has no pixels"); return 0; }
+    BitmapRgbRows ctx{static_cast<const uint8_t*>(px), b};
+    try {
+        auto* session = spk_open_rgb_rows(engine, b.width, b.height, expand_bitmap_rows, &ctx);
+        if (!session) throw_runtime(env, "spk_open_rgb_rows failed: %s", spk_last_error(engine));
+        return reinterpret_cast<jlong>(session);
+    } SPK_GUARD(env, "spk_open_rgb_rows")
+}
+
+namespace {
+struct JavaJpegRows {
+    JNIEnv* env;
+    jobject reader;
+    jmethodID read;
+    uint32_t width;
+    static int pull(void* data, uint32_t first, uint32_t rows, float* out) {
+        const auto& j = *static_cast<const JavaJpegRows*>(data);
+        auto arr = static_cast<jintArray>(j.env->CallObjectMethod(j.reader, j.read, jint(first), jint(rows)));
+        if (j.env->ExceptionCheck() || !arr) return 0;
+        const size_t n = size_t(j.width) * rows;
+        if (size_t(j.env->GetArrayLength(arr)) < n) { j.env->DeleteLocalRef(arr); return 0; }
+        auto* px = static_cast<jint*>(j.env->GetPrimitiveArrayCritical(arr, nullptr));
+        if (px) {
+            for (size_t i = 0; i < n; ++i, out += 3) {
+                out[0] = float((px[i] >> 16) & 255) / 255.f;
+                out[1] = float((px[i] >> 8) & 255) / 255.f;
+                out[2] = float(px[i] & 255) / 255.f;
+            }
+            j.env->ReleasePrimitiveArrayCritical(arr, px, JNI_ABORT);
+        }
+        j.env->DeleteLocalRef(arr);
+        return px ? 1 : 0;
+    }
+};
+} // namespace
+
+JNI(jlong, nativeOpenJpegRows)(JNIEnv* env, jclass, jlong engine, jint w, jint h, jobject reader) {
+    if (!engine || !reader || w <= 0 || h <= 0) {
+        throw_runtime(env, "invalid original JPEG row input"); return 0;
+    }
+    const jclass cls = env->GetObjectClass(reader);
+    if (!cls) return 0;
+    const jmethodID read = env->GetMethodID(cls, "readRows", "(II)[I");
+    env->DeleteLocalRef(cls);
+    if (!read) return 0;
+    auto* e = reinterpret_cast<spk_engine*>(engine);
+    JavaJpegRows ctx{env, reader, read, uint32_t(w)};
+    try {
+        auto* session = spk_open_export_rgb_rows(e, uint32_t(w), uint32_t(h), JavaJpegRows::pull, &ctx);
+        if (!session && !env->ExceptionCheck())
+            throw_runtime(env, "SPK original JPEG open failed: %s", spk_last_error(e));
+        return reinterpret_cast<jlong>(session);
+    } SPK_GUARD(env, "SPK original JPEG row decode")
+}
+
+JNI(void, nativeMarkOneShotExport)(JNIEnv*, jclass, jlong handle) {
+    spk_set_one_shot(reinterpret_cast<spk_session*>(handle), 1);
+}
+
 JNI(jlong, nativeOpenSession)(JNIEnv* env, jclass, jlong engineHandle,
     jlong pixelsAddr, jint width, jint height, jint channels, jlong pixelsBytes) {
     spk_engine* engine = reinterpret_cast<spk_engine*>(engineHandle);
@@ -466,6 +655,30 @@ JNI(jstring, nativeStageSnapshot)(JNIEnv* env, jclass, jlong sessionHandle) {
     return env->NewStringUTF(buf);
 }
 
+/**
+ * The renderer's own counters, for the island.
+ *
+ * `progressTick()` was declared on the Java session the day the engine grew
+ * the atomics, and never implemented here -- so every call threw
+ * `UnsatisfiedLinkError`, the Java wrapper's `catch (Throwable)` swallowed it,
+ * and the island's poll would have read null forever. Same struct, same lock
+ * discipline as `spk_stage_snapshot`: no allocation inside the engine, no
+ * session lock, callable from any thread while a render runs.
+ */
+JNI(jintArray, nativeProgressTick)(JNIEnv* env, jclass, jlong sessionHandle) {
+    spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
+    if (!session) return nullptr;
+    spk_progress_tick t{};
+    if (!spk_progress_tick_read(session, &t)) return nullptr;
+    const jint v[6] = {
+            jint(t.fired), jint(t.total), jint(t.band), jint(t.bands),
+            jint(t.cancelled), jint(t.done)};
+    jintArray out = env->NewIntArray(6);
+    if (!out) return nullptr;
+    env->SetIntArrayRegion(out, 0, 6, v);
+    return out;
+}
+
 // **RFC-023's solver, which the app never called.** `spk_scene_latitude`
 // measures the paper's own boundaries (a neutral ramp through the real print)
 // and the scene's robust extremes, then solves the knee and the room that land
@@ -495,14 +708,20 @@ JNI(jstring, nativeSceneLatitude)(JNIEnv* env, jclass, jlong sessionHandle, jstr
 }
 
 JNI(jstring, nativeProgressJson)(JNIEnv* env, jclass, jlong sessionHandle) {
-    spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
-    if (!session) return nullptr;
-    char* json = nullptr;
-    spk_status st = spk_progress(session, nullptr, &json);
-    if (st != SPK_OK || !json) return nullptr;
-    jstring out = env->NewStringUTF(json);
-    spk_string_free(json);
-    return out;
+    // **Guarded.** `spk_progress` serialises the node-timing map, so it
+    // allocates; an exception crossing back into the VM is an abort, and this
+    // one runs on the render thread immediately after every full render --
+    // exactly where the device reports die with no stack.
+    try {
+        spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
+        if (!session) return nullptr;
+        char* json = nullptr;
+        spk_status st = spk_progress(session, nullptr, &json);
+        if (st != SPK_OK || !json) return nullptr;
+        jstring out = env->NewStringUTF(json);
+        spk_string_free(json);
+        return out;
+    } SPK_GUARD(env, "spk_progress")
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -625,15 +844,19 @@ JNI(jstring, nativeCapabilities)(JNIEnv* env, jclass, jlong engineHandle) {
 // answers it with the layout's own numbers, so a report can carry them.
 // ---------------------------------------------------------------------------
 JNI(jstring, nativeOverscanGeometry)(JNIEnv* env, jclass, jlong sessionHandle) {
-    spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
-    if (!session) return env->NewStringUTF("{\"valid\":false}");
-    char* json = nullptr;
-    if (spk_overscan_geometry(session, &json) != SPK_OK || !json) {
-        return env->NewStringUTF("{\"valid\":false}");
-    }
-    jstring out = env->NewStringUTF(json);
-    spk_string_free(json);
-    return out;
+    // Same window as `nativeProgressJson`: called on the render thread right
+    // after `renderEnd`, and it builds a JSON string.
+    try {
+        spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
+        if (!session) return env->NewStringUTF("{\"valid\":false}");
+        char* json = nullptr;
+        if (spk_overscan_geometry(session, &json) != SPK_OK || !json) {
+            return env->NewStringUTF("{\"valid\":false}");
+        }
+        jstring out = env->NewStringUTF(json);
+        spk_string_free(json);
+        return out;
+    } SPK_GUARD(env, "spk_overscan_geometry")
 }
 
 JNI(jstring, nativeGetBuildInfo)(JNIEnv* env, jclass) {
@@ -650,6 +873,20 @@ JNI(jstring, nativeGetBuildInfo)(JNIEnv* env, jclass) {
 // ---------------------------------------------------------------------------
 static spk_result g_result{};
 static bool g_result_valid = false;
+
+// **Which live frame the UI is still waiting for.**
+//
+// The renderer runs on `live-preview` while the parameter it was told to draw
+// may already be several sliders old. `nativeBeginLiveGeneration` is called from
+// the frame *before* it renders; the two copy paths below check the number
+// again before they spend the view-layer pass, and return 0 when it has moved.
+// That is the whole native side of "latest wins": the frame is abandoned at a
+// stage boundary instead of being painted and then thrown away -- and it costs
+// the frame that superseded it nothing, because the work simply stops.
+//
+// It is a `uint32_t` rather than a big structure on purpose: one store and one
+// load, no lock, callable from the UI thread while the renderer is inside a node.
+static std::atomic<uint32_t> g_live_generation{0u};
 
 // **The source frame is linear; a screen is not.**
 //
@@ -680,13 +917,104 @@ static std::mutex g_glow_mutex;
 static lrglow::Params g_glow;
 static bool g_glow_on = false;
 
+// ── the glow, on the way to a file ─────────────────────────────────────────
+//
+// The canvas runs this pass in Java at 8 bits, because a screen is 8 bits.
+// **A file must not be a different picture**, so the same kernel runs here on
+// the finished export frame -- in place, streamed a row at a time, which is
+// what makes a 200 MP export cost one row of float scratch instead of 2.4 GB
+// of it.
+//
+// `linear` means the buffer holds light (DNG, linear TIFF). The pass is
+// defined on sRGB-encoded values, so rows are encoded on the way in and
+// decoded on the way out: that is what "apply it in display space" means for a
+// master that has to stay linear on disk.
+namespace {
+
+inline float glow_srgb_encode(float v) {
+    if (v <= 0.f) return 0.f;
+    if (v >= 1.f) return 1.f;
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+}
+
+inline float glow_srgb_decode(float v) {
+    if (v <= 0.f) return 0.f;
+    if (v >= 1.f) return 1.f;
+    return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+struct GlowRows {
+    uint16_t* px;
+    int w, h, stride;
+    bool linear;
+};
+
+void glow_read_row(void* user, int y, float* rgb) {
+    auto* g = static_cast<GlowRows*>(user);
+    const uint16_t* row = g->px + size_t(y) * size_t(g->stride) * 4u;
+    for (int x = 0; x < g->w; ++x) {
+        float r = row[size_t(x) * 4 + 0] * (1.f / 65535.f);
+        float gg = row[size_t(x) * 4 + 1] * (1.f / 65535.f);
+        float b = row[size_t(x) * 4 + 2] * (1.f / 65535.f);
+        if (g->linear) { r = glow_srgb_encode(r); gg = glow_srgb_encode(gg); b = glow_srgb_encode(b); }
+        rgb[size_t(x) * 3 + 0] = r;
+        rgb[size_t(x) * 3 + 1] = gg;
+        rgb[size_t(x) * 3 + 2] = b;
+    }
+}
+
+void glow_write_row(void* user, int y, const float* rgb) {
+    auto* g = static_cast<GlowRows*>(user);
+    uint16_t* row = g->px + size_t(y) * size_t(g->stride) * 4u;
+    for (int x = 0; x < g->w; ++x) {
+        float r = rgb[size_t(x) * 3 + 0], gg = rgb[size_t(x) * 3 + 1], b = rgb[size_t(x) * 3 + 2];
+        if (g->linear) { r = glow_srgb_decode(r); gg = glow_srgb_decode(gg); b = glow_srgb_decode(b); }
+        r = std::clamp(r, 0.f, 1.f);
+        gg = std::clamp(gg, 0.f, 1.f);
+        b = std::clamp(b, 0.f, 1.f);
+        row[size_t(x) * 4 + 0] = uint16_t(r * 65535.f + 0.5f);
+        row[size_t(x) * 4 + 1] = uint16_t(gg * 65535.f + 0.5f);
+        row[size_t(x) * 4 + 2] = uint16_t(b * 65535.f + 0.5f);
+        row[size_t(x) * 4 + 3] = 65535;   // opaque, as every writer expects
+    }
+}
+
+}  // namespace
+
+/// The glow on a finished export frame, in place. True when the pass ran.
+///
+/// **The switch is the switch**: off means nothing happens, on means every
+/// writer carries it. No per-format exception, no second knob.
+static bool glow_export(spk_result& r, bool linear) {
+    lrglow::Params p;
+    {
+        std::lock_guard<std::mutex> lk(g_glow_mutex);
+        if (!g_glow_on || g_glow.amount <= 0.f) return false;
+        p = g_glow;
+    }
+    if (!r.rgba16 || !r.width || !r.height) return false;
+    GlowRows g{const_cast<uint16_t*>(r.rgba16), int(r.width), int(r.height),
+               int(r.row_stride_px ? r.row_stride_px : r.width), linear};
+    try {
+        lrglow::applyExportRows(g.w, g.h, p, &g, glow_read_row, glow_write_row);
+        return true;
+    } catch (const std::exception& e) {
+        LOGE("glow export: %s", e.what());
+        return false;
+    } catch (...) {
+        LOGE("glow export: unknown failure");
+        return false;
+    }
+}
+
 JNI(void, nativeSetViewAdjust)(JNIEnv* env, jclass, jdoubleArray values) {
     std::lock_guard<std::mutex> lk(g_adjust_mutex);
     g_adjust = spk_adjust::ViewAdjust{};
     if (!values) return;
     const jsize n = env->GetArrayLength(values);
-    double v[66] = {0};
-    env->GetDoubleArrayRegion(values, 0, std::min<jsize>(n, 66), v);
+    double v[69] = {0};
+    env->GetDoubleArrayRegion(values, 0, std::min<jsize>(n, 69), v);
+    if (n >= 69) std::copy(v + 66, v + 69, g_adjust.neutral_gain);
     g_adjust.vibrance = n >= 25 ? v[24] : 0.0;
     g_adjust.temperature = v[0];
     g_adjust.tint = v[1];
@@ -904,6 +1232,11 @@ static const uint8_t* srgb_display_lut() {
 // parameter step); what it saves is the whole film side -- 200 ms of an
 // 800-pixel drag frame against 32 ms. The engine itself drops the cache when a
 // shoot-layer field changes, so this flag can never reprint a stale negative.
+// Announced by the request that is about to render. See `g_live_generation`.
+JNI(void, beginLiveGeneration)(JNIEnv*, jclass) {
+    g_live_generation.fetch_add(1u, std::memory_order_relaxed);
+}
+
 JNI(jintArray, nativeRenderBegin)(JNIEnv* env, jclass, jlong sessionHandle, jstring tier,
                                   jboolean reprint) {
     spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
@@ -1019,8 +1352,63 @@ static double curve_lookup(const std::vector<float>& c, double x) {
     return (x1 > x0) ? y0 + (y1 - y0) * (x - x0) / (x1 - x0) : y0;
 }
 
+// **Rows of a per-pixel pass are independent, so they can run in parallel.**
+//
+// The tone layer below (ProPhoto -> sRGB, an S-curve, a saturation lerp, two LUT
+// reads) is a pure function of one pixel, and each row writes its own slice of
+// the destination. Measured on a 3.1 MP frame: 450 ms serial against 74 ms on
+// eight threads, and the pixels are identical because every expression, and the
+// order it is evaluated in, is unchanged.
+//
+// `rows` is the caller's own row count, so a banded caller parallelises its band
+// and nothing else.
+template <typename Fn>
+static void for_each_row(uint32_t rows, Fn fn) {
+    // A kill switch, because a pixel difference here would otherwise need a
+    // rebuild to bisect: `SPK_NO_ROWTHREADS=1` restores the serial loop.
+    static const bool serial = []() {
+        const char* v = std::getenv("SPK_NO_ROWTHREADS");
+        return v && v[0] == '1';
+    }();
+    unsigned hw = serial ? 1u : std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    // Below ~64 rows the thread hand-off costs more than the loop.
+    uint32_t want = 1;
+    if (rows >= 64u) {
+        want = std::min<uint32_t>(std::min<unsigned>(hw, 8u), rows / 32u);
+        if (want < 1) want = 1;
+    }
+    if (want <= 1 || rows < 32u) {
+        for (uint32_t y = 0; y < rows; ++y) fn(y);
+        return;
+    }
+    std::atomic<uint32_t> next{0};
+    std::vector<std::thread> pool;
+    pool.reserve(want - 1);
+    for (uint32_t t = 1; t < want; ++t) {
+        pool.emplace_back([&]() {
+            for (;;) {
+                const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
+                if (y >= rows) return;
+                fn(y);
+            }
+        });
+    }
+    for (;;) {
+        const uint32_t y = next.fetch_add(1, std::memory_order_relaxed);
+        if (y >= rows) break;
+        fn(y);
+    }
+    for (auto& th : pool) th.join();
+}
+
 JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffset, jint rowCount) {
     if (!g_result_valid) { throw_runtime(env, "no rendered result"); return -1; }
+    // **Last exit before the expensive half.** Everything above was GPU; the
+    // view layer below is a CPU pass over every pixel (8-30 ms on a 1080-wide
+    // frame) and the frame it would produce is one the caller has already
+    // replaced. `0` is the documented "abandoned" answer.
+    const uint32_t was_generation = g_live_generation.load(std::memory_order_relaxed);
     const uint32_t w = g_result.width;
     const uint32_t h = g_result.height;
     if (rowOffset < 0 || rowCount <= 0 || uint32_t(rowOffset) >= h) return 0;
@@ -1076,10 +1464,19 @@ JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffse
                     line[x] = jint(0xFF000000u) | (jint(r) << 16) | (jint(g) << 8) | jint(b);
                 }
             });
+        if (g_live_generation.load(std::memory_order_relaxed) != was_generation) return 0;
         env->SetIntArrayRegion(dst, 0, jsize(tmp.size()), tmp.data());
         return jint(rows * w);
     }
-    for (uint32_t y = 0; y < rows; ++y) {
+    // **Row parallel.** Three branches below, all of them per pixel; splitting
+    // on rows changes nothing they compute. This is the tone layer that runs on
+    // every import and every 原图 view, and on the live path it was a visible
+    // slice of a 200 ms drag frame.
+    // **Build the two lazily filled tables on this thread first.** Both are
+    // idempotent, but two workers racing their `ready` flag is still a race.
+    (void) srgb_display_lut();
+    (void) lift8(0);
+    for_each_row(rows, [&](uint32_t y) {
         const uint16_t* src = px + size_t(rowOffset + y) * g_result.row_stride_px * 4;
         jint* line = tmp.data() + size_t(y) * w;
         if (!g_result_is_source && !adj.neutral()) {
@@ -1210,7 +1607,11 @@ JNI(jint, nativeCopyArgbRange)(JNIEnv* env, jclass, jintArray dst, jint rowOffse
                         | (jint(b >> 8));
             }
         }
-    }
+    });
+    // **Abandoned mid-pass.** The generation moved while the view layer was
+    // running: the frame was drawn for a parameter set the finger has already
+    // left, so its pixels are never handed to Java at all.
+    if (g_live_generation.load(std::memory_order_relaxed) != was_generation) return 0;
     env->SetIntArrayRegion(dst, 0, jsize(tmp.size()), tmp.data());
     return jint(rows * w);
 }
@@ -1653,13 +2054,105 @@ static std::string now_exif_datetime() {
 
 // `curve` non-null also fills `gainOut` with the gain map for exactly the
 // pixels the primary carries (glow included), so the two can never disagree.
+// **The writer is two halves and they cost nothing alike.** `render_ms` stops at
+// the end of `spk_render`, so a 20 MP export that spends 95 s in the encoder and
+// its glow reports "render 9.7 s" and looks like a fast render that vanished.
+// These two numbers split it: glow is the whole-frame float pass, encode is
+// libjpeg walking the rows.
+static double g_last_glow_ms = 0.0;
+static double g_last_encode_ms = 0.0;
+
+// One immutable capture record per Java export worker, not shared with a
+// different photo or with the preview. JPEG geometry is filled by the encoder.
+static thread_local std::vector<uint8_t> export_capture_app1;
+
+static bool size_exif(std::vector<uint8_t>& p, uint32_t w, uint32_t h) {
+    if (p.size() < 22 || p.size() > 65533 || std::memcmp(p.data(), "Exif\0\0II*\0", 10) != 0) return false;
+    uint8_t* const t = p.data() + 6;
+    const size_t size = p.size() - 6;
+    const auto u16 = [&](size_t at) { return spk_export::exif_u16(t + at, true); };
+    const auto u32 = [&](size_t at) { return spk_export::exif_u32(t + at, true); };
+    const auto count = [&](size_t at) -> unsigned {
+        if (at < 8 || at > size - 6) return 0;
+        const unsigned n = u16(at);
+        return n <= (size - at - 6) / 12 ? n : 0;
+    };
+    const size_t root = u32(4);
+    size_t exif = 0;
+    for (unsigned i = 0, n = count(root); i < n; ++i) {
+        const size_t at = root + 2 + 12 * i;
+        if (u16(at) == 0x8769 && u16(at + 2) == 4 && u32(at + 4) == 1) exif = u32(at + 8);
+    }
+    unsigned seen = 0;
+    for (unsigned i = 0, n = count(exif); i < n; ++i) {
+        const size_t at = exif + 2 + 12 * i;
+        const unsigned tag = u16(at);
+        if ((tag == 0xa002 || tag == 0xa003) && u16(at + 2) == 4 && u32(at + 4) == 1) {
+            const uint32_t v = tag == 0xa002 ? w : h;
+            for (unsigned j = 0; j < 4; ++j) t[at + 8 + j] = uint8_t(v >> (8 * j));
+            seen |= tag == 0xa002 ? 1 : 2;
+        }
+    }
+    return seen == 3;
+}
+
+static std::vector<uint8_t> jpeg_export_exif(uint32_t w, uint32_t h, const spk_export::SourceExif& legacy) {
+    if (!export_capture_app1.empty()) {
+        auto payload = export_capture_app1;
+        if (!size_exif(payload, w, h)) throw std::logic_error("invalid export capture Exif layout");
+        return payload;
+    }
+    return spk_export::build_exif_app1(export_software(), now_exif_datetime(), w, h, legacy);
+}
+
+JNI(jboolean, nativeSetExportCapture)(JNIEnv* env, jclass, jbyteArray block) {
+    export_capture_app1.clear();
+    if (!block) return JNI_TRUE;
+    const jsize n = env->GetArrayLength(block);
+    if (n < 26 || n > 65537) return JNI_FALSE;
+    jbyte head[4];
+    env->GetByteArrayRegion(block, 0, 4, head);
+    if (env->ExceptionCheck() || uint8_t(head[0]) != 0xff || uint8_t(head[1]) != 0xe1
+        || (unsigned(uint8_t(head[2])) * 256 + uint8_t(head[3])) != unsigned(n - 2)) return JNI_FALSE;
+    try {
+        std::vector<uint8_t> payload(size_t(n - 4));
+        env->GetByteArrayRegion(block, 4, n - 4, reinterpret_cast<jbyte*>(payload.data()));
+        if (env->ExceptionCheck() || !size_exif(payload, 1, 1)) return JNI_FALSE;
+        export_capture_app1.swap(payload);
+        return JNI_TRUE;
+    } SPK_GUARD(env, "set export capture")
+}
+
 static bool write_jpeg_file(const char* path, const spk_result& r, int quality,
                             const spk_export::SourceExif& source = {},
                             const spk_uhdr::GainCurve* curve = nullptr,
-                            std::vector<uint8_t>* gainOut = nullptr) {
+                            std::vector<uint8_t>* gainOut = nullptr,
+                            spk_session* stage_session = nullptr) {
     const uint32_t w = r.width, h = r.height;
     const uint32_t stride = r.row_stride_px ? r.row_stride_px : r.width;
     if (!r.rgba16 || !w || !h) return false;
+    // Whole-frame optical kernel, exact pixels. Large RGB and convolution
+    // planes are preallocated unlinked file mappings, never an image-size cap.
+    const auto t_glow0 = std::chrono::steady_clock::now();
+    lrglow::scratch::Scope glow_scratch(path);
+    lrglow::scratch::Plane glowBuf;
+    lrglow::Params gp;
+    bool useGlow;
+    { std::lock_guard<std::mutex> lk(g_glow_mutex); gp = g_glow; useGlow = g_glow_on && gp.amount > 0.f; }
+    if (useGlow) {
+        spk_export_stage(stage_session, "export.glow");
+        glowBuf = lrglow::scratch::Plane(size_t(w) * h * 3);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint16_t* src = r.rgba16 + size_t(y) * stride * 4;
+            float* dst = glowBuf.data() + size_t(y) * w * 3;
+            for (uint32_t x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    dst[size_t(x) * 3 + c] = float(src[size_t(x) * 4 + c]) * (1.f / 65535.f);
+        }
+        lrglow::apply(glowBuf.data(), int(w), int(h), gp);
+    }
+    g_last_glow_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_glow0).count();
     FILE* f = std::fopen(path, "wb");
     if (!f) return false;
     jpeg_compress_struct cinfo{};
@@ -1686,42 +2179,14 @@ static bool write_jpeg_file(const char* path, const spk_result& r, int quality,
     // a JPEG is sRGB only because every reader guesses so, and it has no date,
     // no software and no dimensions in its metadata at all.
     {
-        const std::vector<uint8_t> exif = spk_export::build_exif_app1(export_software(),
-                                                          now_exif_datetime(), w, h, source);
+        const std::vector<uint8_t> exif = jpeg_export_exif(w, h, source);
         if (!exif.empty())
             jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif.data(), unsigned(exif.size()));
         std::vector<uint8_t> icc;
         if (load_srgb_profile(icc)) spk_export::write_icc_marker(&cinfo, icc);
     }
-    // **Glow, once, before the writer starts.** The pass needs the whole frame
-    // and the writer walks it a row at a time, so the glowed 8-bit result is
-    // built here and the loop below reads from it. A JPEG is 8-bit already, so
-    // this costs no precision the file would have kept.
-    std::vector<float> glowBuf;
-    bool useGlow = false;
-    {
-        lrglow::Params gp;
-        bool on = false;
-        { std::lock_guard<std::mutex> lk(g_glow_mutex); on = g_glow_on; gp = g_glow; }
-        if (on && gp.amount > 0.f) {
-            try {
-                glowBuf.resize(size_t(w) * h * 3);
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint16_t* src = r.rgba16 + size_t(y) * stride * 4;
-                    float* dst = &glowBuf[size_t(y) * w * 3];
-                    for (uint32_t x = 0; x < w; ++x) {
-                        for (int c = 0; c < 3; ++c)
-                            dst[size_t(x) * 3 + c] = float(src[size_t(x) * 4 + c]) * (1.f / 65535.f);
-                    }
-                }
-                lrglow::apply(glowBuf.data(), int(w), int(h), gp);
-                useGlow = true;
-            } catch (...) {
-                glowBuf.clear();
-                useGlow = false;
-            }
-        }
-    }
+    const auto t_enc0 = std::chrono::steady_clock::now();
+    spk_export_stage(stage_session, "export.jpeg_scanlines");
     std::vector<uint8_t> row(size_t(w) * 3);
     std::vector<uint8_t> gainRow;      // one row of the map, when asked for
     std::vector<uint8_t> gainPlane;    // the whole map, 1 B a pixel
@@ -1774,6 +2239,8 @@ static bool write_jpeg_file(const char* path, const spk_result& r, int quality,
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
     std::fclose(f);
+    g_last_encode_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_enc0).count();
     if (!gainPlane.empty()) {
         // 92 is above the usual for a map, and it is a *gradient* of log2 gain:
         // the artefacts a coarse quantiser leaves in a smooth ramp are visible
@@ -1793,7 +2260,7 @@ static bool write_jpeg_file(const char* path, const spk_result& r, int quality,
 // and nothing in that path is ours: not the segment order, not the colour
 // profile that has to survive it. Metadata belongs with the encoder that knows
 // what it wrote.
-static spk_export::SourceExif g_export_exif;
+static thread_local spk_export::SourceExif g_export_exif;
 
 static std::string jni_string(JNIEnv* env, jstring value) {
     if (!value) return std::string();
@@ -1864,6 +2331,40 @@ JNI(void, nativeSetExportGps)(JNIEnv* env, jclass, jstring line) {
     if (f.size() > 5) g_export_exif.gps_date = f[5];
 }
 
+// **The same APP1 the first engine writes, for a file it did not encode.**
+//
+// `ffc_encode` carries the source camera's record through, and that is the one
+// difference left between a still this app develops with the second engine and
+// one it develops with the first. Measured on the same frame: the host's block
+// is ~986 bytes of the camera's own big-endian make/model/exposure record, the
+// engine's is ~120 bytes of little-endian fact -- who wrote this, when, sRGB,
+// how many pixels. One of the two is read as a motion photo by every album and
+// messenger tested and the other is not, so the second engine now writes the
+// first engine's block instead of the camera's.
+//
+// **Living here is the point.** Rebuilding it in Java would be a second
+// implementation of the same segment, free to drift in byte order, tag order or
+// a rounding rule the day either side changes. One builder, one output.
+JNI(jbyteArray, nativeBuildExifSegment)(JNIEnv* env, jclass, jint width, jint height) {
+    const std::vector<uint8_t> payload = spk_export::build_exif_app1(
+            export_software(), now_exif_datetime(),
+            uint32_t(width < 0 ? 0 : width), uint32_t(height < 0 ? 0 : height), g_export_exif);
+    if (payload.empty() || payload.size() + 2 > 0xFFFFu) return nullptr;
+    const size_t total = payload.size() + 2;   // the length field counts itself
+    std::vector<uint8_t> seg(4);
+    seg[0] = 0xFF;
+    seg[1] = 0xE1;
+    seg[2] = uint8_t((total >> 8) & 0xFF);
+    seg[3] = uint8_t(total & 0xFF);
+    seg.insert(seg.end(), payload.begin(), payload.end());
+    jbyteArray out = env->NewByteArray(jsize(seg.size()));
+    if (!out) return nullptr;
+    env->SetByteArrayRegion(out, 0, jsize(seg.size()),
+                            reinterpret_cast<const jbyte*>(seg.data()));
+    return out;
+}
+
+
 // **What the source JPEG's own APP1 says, as seven fields.**
 //
 // Returned rather than stashed: the caller merges it with whatever the platform
@@ -1885,6 +2386,207 @@ JNI(jstring, nativeReadJpegExif)(JNIEnv* env, jclass, jbyteArray head) {
     std::string joined = parsed.make + '\x01' + parsed.model + '\x01' + parsed.datetime
                        + '\x01' + numbers;
     return env->NewStringUTF(joined.c_str());
+}
+
+namespace {
+// An unlinked cache file, not GPU-visible memory. Reuse the existing canvas,
+// grading, diagnostics and JPEG code through a *file-backed* mapping after the
+// engine has retired the last float result. This is not an anonymous malloc
+// for another frame, and it is not a claim that the OS keeps no pages resident.
+class ExportRgba16Spool {
+    int fd_ = -1;
+    void* mapped_ = MAP_FAILED;
+    uint32_t width_ = 0, height_ = 0, next_ = 0;
+    size_t written_ = 0, synced_ = 0;
+    const char* failure_ = nullptr;
+    int syserr_ = 0;
+
+    bool fail(const char* what, int err = 0) noexcept {
+        failure_ = what;
+        syserr_ = err;
+        return false;
+    }
+    bool sync() noexcept {
+        if (synced_ == written_) return true;
+        int rc;
+        do { rc = ::fdatasync(fd_); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) return fail("sync RGBA16 export scratch", errno);
+        // Best effort only: after syncing, these pages are clean and the
+        // kernel can also reclaim them itself. Limit dirty cache even at 200 MP.
+        (void)::posix_fadvise(fd_, off_t(synced_), off_t(written_ - synced_), POSIX_FADV_DONTNEED);
+        synced_ = written_;
+        return true;
+    }
+    bool write(uint32_t w, uint32_t h, uint32_t y, uint32_t rows,
+               const uint16_t* pixels) noexcept {
+        if (!y && !next_) { width_ = w; height_ = h; }
+        if (fd_ < 0 || !pixels || !w || !h || !rows || w != width_ || h != height_ ||
+            y != next_ || y >= h || rows > h - y ||
+            uint64_t(w) * h > uint64_t(INT64_MAX) / 8 || size_t(h) > SIZE_MAX / 8 / w)
+            return fail("invalid RGBA16 export scratch row range");
+        const auto* p = reinterpret_cast<const unsigned char*>(pixels);
+        for (size_t left = size_t(w) * rows * 8u; left;) {
+            const ssize_t n = ::pwrite(fd_, p, left, off_t(written_));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return fail("write RGBA16 export scratch", n < 0 ? errno : EIO);
+            written_ += size_t(n);
+            p += n;
+            left -= size_t(n);
+        }
+        next_ += rows;
+        return written_ - synced_ < (64u << 20) || sync();
+    }
+
+public:
+    ExportRgba16Spool() = default;
+    ExportRgba16Spool(const ExportRgba16Spool&) = delete;
+    ExportRgba16Spool& operator=(const ExportRgba16Spool&) = delete;
+    ~ExportRgba16Spool() {
+        if (mapped_ != MAP_FAILED) ::munmap(mapped_, written_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    bool open() {
+        const char* dir = std::getenv("SPK_SCRATCH_DIR");
+        if (!dir || !*dir) return fail("no RGBA16 export scratch directory");
+#ifdef O_TMPFILE
+        fd_ = ::open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0) return true;
+#endif
+        std::string path = std::string(dir) + "/spk-export-XXXXXX";
+        fd_ = ::mkstemp(path.data());
+        if (fd_ < 0) return fail("create RGBA16 export scratch", errno);
+        // No named file survives a killed export, even if it is gigabytes.
+        if (::unlink(path.c_str()) != 0) return fail("unlink RGBA16 export scratch", errno);
+        if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) != 0) return fail("set RGBA16 scratch close-on-exec", errno);
+        return true;
+    }
+    static int sink(void* self, uint32_t w, uint32_t h, uint32_t y, uint32_t rows,
+                    const uint16_t* pixels) noexcept {
+        return static_cast<ExportRgba16Spool*>(self)->write(w, h, y, rows, pixels);
+    }
+    bool map(spk_result& result) noexcept {
+        if (width_ != result.width || height_ != result.height || next_ != height_ ||
+            !written_ || written_ != size_t(width_) * height_ * 8u ||
+            result.row_stride_px != width_ || result.texture || result.rgba16)
+            return fail("incomplete RGBA16 export scratch");
+        if (!sync()) return false;
+        mapped_ = ::mmap(nullptr, written_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (mapped_ == MAP_FAILED) return fail("map RGBA16 export scratch", errno);
+        result.rgba16 = static_cast<const uint16_t*>(mapped_); // borrowed; texture stays null
+        return true;
+    }
+    const char* failure() const noexcept { return failure_; }
+    const char* reason() const noexcept { return syserr_ ? std::strerror(syserr_) : ""; }
+    size_t bytes() const noexcept { return written_; }
+};
+}  // namespace
+
+// **One border compositor for both engines.**
+//
+// `print_frame.cpp` is fotufilm's 1:1 port of the official PrintFrame
+// compositor: it places the formed picture on a material (a film strip, a
+// paper sheet, a carrier's rebate, a slide mount, a posting canvas) and never
+// resamples or recolours the photograph. The seven gauges the Vulkan engine
+// never had -- Super 35, 16 mm, Super 8, 4x5, and the three Instax cuts -- are
+// exactly the ones it draws, so this is what lets a frame rendered here carry
+// the same border the second engine draws from the same table.
+//
+// The request is set per export (exports are single-flight) and cleared by the
+// caller; off is the default and is byte-for-byte the old path.
+namespace {
+struct PfRequest {
+    bool on = false;
+    std::string kind = "none", gauge = "135", stock;
+    int frames = 1;
+    float margin = 3.0f;
+    bool shows_print = true;
+    bool medium_back = false;
+};
+std::mutex g_pf_mutex;
+PfRequest g_pf;
+}  // namespace
+
+JNI(void, nativeSetPrintFrame)(JNIEnv* env, jclass, jstring kind, jstring gauge,
+                               jint frames, jfloat margin, jboolean shows_print,
+                               jstring stock, jboolean medium_back) {
+    std::lock_guard<std::mutex> lk(g_pf_mutex);
+    g_pf = PfRequest{};
+    if (!kind) return;
+    const char* k = env->GetStringUTFChars(kind, nullptr);
+    if (k) { g_pf.kind = k; env->ReleaseStringUTFChars(kind, k); }
+    g_pf.on = !g_pf.kind.empty() && g_pf.kind != "none";
+    if (gauge) {
+        const char* g = env->GetStringUTFChars(gauge, nullptr);
+        if (g) { g_pf.gauge = g; env->ReleaseStringUTFChars(gauge, g); }
+    }
+    if (stock) {
+        const char* st = env->GetStringUTFChars(stock, nullptr);
+        if (st) { g_pf.stock = st; env->ReleaseStringUTFChars(stock, st); }
+    }
+    g_pf.frames = frames > 0 ? frames : 1;
+    g_pf.margin = margin;
+    g_pf.shows_print = shows_print != 0;
+    g_pf.medium_back = medium_back != 0;
+}
+
+// **The same compositor, for the canvas.** The preview has only a Bitmap; the
+// export has an RGBA16 plane. Both end in `print_frame`, so the canvas shows the
+// border the file will carry. `sizeOut` receives {w, h} of the composed canvas.
+JNI(jintArray, nativeComposeArgb)(JNIEnv* env, jclass, jobject bmp, jstring kind, jstring gauge,
+                                  jint frames, jfloat margin, jboolean shows_print, jstring stock,
+                                  jintArray sizeOut) {
+    if (!bmp || !kind || !sizeOut) return nullptr;
+    const char* k = env->GetStringUTFChars(kind, nullptr);
+    if (!k) return nullptr;
+    std::string kindS = k;
+    env->ReleaseStringUTFChars(kind, k);
+    if (kindS.empty() || kindS == "none") return nullptr;
+    std::string gaugeS = "135", stockS;
+    if (gauge) { const char* g = env->GetStringUTFChars(gauge, nullptr); if (g) { gaugeS = g; env->ReleaseStringUTFChars(gauge, g); } }
+    if (stock) { const char* st = env->GetStringUTFChars(stock, nullptr); if (st) { stockS = st; env->ReleaseStringUTFChars(stock, st); } }
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bmp, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || !info.width || !info.height) return nullptr;
+    void* px = nullptr;
+    if (AndroidBitmap_lockPixels(env, bmp, &px) != ANDROID_BITMAP_RESULT_SUCCESS || !px) return nullptr;
+    const uint32_t w = info.width, h = info.height;
+    std::vector<uint8_t> rgb8(size_t(w) * h * 3);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = static_cast<const uint8_t*>(px) + size_t(y) * info.stride;
+        uint8_t* dst = rgb8.data() + size_t(y) * w * 3;
+        for (uint32_t x = 0; x < w; ++x, row += 4) {
+            dst[x * 3 + 0] = row[0];
+            dst[x * 3 + 1] = row[1];
+            dst[x * 3 + 2] = row[2];
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bmp);
+    print_frame::Request pf;
+    pf.kind = print_frame::kind_from_id(kindS);
+    if (pf.kind == print_frame::Kind::None) return nullptr;
+    pf.gauge = gaugeS;
+    pf.frames = frames > 0 ? frames : 1;
+    pf.margin_mm = margin;
+    pf.stock = stockS;
+    pf.shows_print = shows_print != 0;
+    print_frame::Layout pl;
+    std::string err;
+    if (!print_frame::layout(pf, int(w), int(h), pl, err) || pl.canvas_w <= 0 || pl.canvas_h <= 0)
+        return nullptr;
+    std::vector<uint8_t> composed;
+    print_frame::compose(pf, pl, rgb8.data(), int(w), int(h), composed);
+    const size_t n = size_t(pl.canvas_w) * pl.canvas_h;
+    if (composed.size() < n * 3) return nullptr;
+    jintArray out = env->NewIntArray(jsize(n));
+    if (!out) return nullptr;
+    std::vector<jint> argb(n, 0xFF000000);
+    for (size_t i = 0; i < n; ++i)
+        argb[i] = jint(0xFF000000u | (uint32_t(composed[i * 3 + 0]) << 16)
+                       | (uint32_t(composed[i * 3 + 1]) << 8) | uint32_t(composed[i * 3 + 2]));
+    env->SetIntArrayRegion(out, 0, jsize(n), argb.data());
+    const jint dims[2] = {jint(pl.canvas_w), jint(pl.canvas_h)};
+    env->SetIntArrayRegion(sizeOut, 0, 2, dims);
+    return out;
 }
 
 JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
@@ -1910,23 +2612,55 @@ JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
         const char* tt = env->GetStringUTFChars(tier, nullptr);
         if (tt) { tier_cstr = tt; env->ReleaseStringUTFChars(tier, tt); }
     }
+    ExportRgba16Spool spool;
     spk_result result{};
     spk_status st = SPK_OK;
+    struct FreeResult {
+        spk_result* r;
+        ~FreeResult() { spk_result_free(r); }
+    } hold{&result};
+    // **The RGBA16 result is banded by default.** Packed and read back one
+    // band at a time into an unlinked scratch file, the export never holds a
+    // whole-frame RGBA16 allocation beside the print's working set: measured
+    // at 50 MP, the pool is 260 MiB instead of 742 before the encoder starts,
+    // and the JPEG is byte for byte the same picture. The whole-buffer form is
+    // still what runs when there is no scratch directory -- the banded path is
+    // an optimisation and must not be the reason an export fails.
+    // `SPK_EXPORT_OUTPUT_BANDS=0` forces it, which is how the A/B is run.
+    const char* bands = std::getenv("SPK_EXPORT_OUTPUT_BANDS");
+    const bool want_bands = !(bands && std::strcmp(bands, "0") == 0);
+    bool use_spool = false;
     try {
-        st = spk_render(session, tier_cstr.c_str(), &result);
-    } SPK_GUARD(env, "spk_render")
+        if (want_bands) {
+            use_spool = spool.open();
+            if (!use_spool)
+                prog_line(progPath, "rgba16-band-spool unavailable (%s %s); whole-buffer result",
+                          spool.failure() ? spool.failure() : "open failed", spool.reason());
+        }
+        if (use_spool) {
+            st = spk_render_export_rows(session, tier_cstr.c_str(), ExportRgba16Spool::sink,
+                                        &spool, &result);
+            if (st == SPK_OK) {
+                spk_export_stage(session, "export.map_rgba16");
+                if (!spool.map(result)) st = SPK_ERR_IO;
+                else prog_line(progPath, "rgba16-band-spool bytes=%zu", spool.bytes());
+            }
+        } else {
+            st = spk_render_export(session, tier_cstr.c_str(), &result);
+        }
+    } SPK_GUARD(env, "spk_render_export")
     if (st != SPK_OK) {
-        prog_line(progPath, "render-failed status=%d err=%s", int(st),
-                  spk_last_error(nullptr) ? spk_last_error(nullptr) : "unknown");
-        spk_result_free(&result);
-        char msg[256];
-        std::snprintf(msg, sizeof msg, "full render failed (%d): %s", int(st),
-                      spk_last_error(nullptr) ? spk_last_error(nullptr) : "unknown");
-        throw_runtime(env, msg);
+        const char* why = spool.failure() ? spool.failure() : spk_last_error(nullptr);
+        prog_line(progPath, "render-failed status=%d err=%s %s", int(st), why ? why : "unknown",
+                  spool.reason());
+        throw_runtime(env, "full render failed (%d): %s %s", int(st), why ? why : "unknown",
+                      spool.reason());
         return nullptr;
     }
+    spk_export_stage(session, "export.view_grade");
     trim_to_canvas(session, result, progPath);
     grade_result(result);
+    glow_export(result, false);
     log_edge_profile(result, progPath);
     log_content_profile(result, progPath);
     prog_line(progPath, "rendered %ux%u render_ms=%.0f", result.width, result.height,
@@ -1960,7 +2694,71 @@ JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
     }
     const int stripe_permille = row_stripe_permille(result);
     prog_line(progPath, "rows %d permille", stripe_permille);
-    const bool ok = write_jpeg_file(outPath.c_str(), result, int(quality), g_export_exif);
+    bool ok = false;
+    try {
+        // **The border goes on after the picture is formed.** Everything that
+        // makes the image -- film, paper, view grade, glow -- has run by now;
+        // the compositor only places this frame on its material and draws that
+        // material around it. `framed_result` is a shallow copy so the spool's
+        // own pointer still reaches `spk_result_free`.
+        std::vector<uint16_t> framed_rgba16;
+        spk_result framed_result = result;
+        {
+            PfRequest req;
+            { std::lock_guard<std::mutex> lk(g_pf_mutex); req = g_pf; }
+            if (req.on && req.kind != "none" && result.rgba16 && result.width && result.height) {
+                const uint32_t fw = result.width, fh = result.height;
+                const uint32_t stride = result.row_stride_px ? result.row_stride_px : fw;
+                std::vector<uint8_t> rgb8(size_t(fw) * fh * 3);
+                for (uint32_t y = 0; y < fh; ++y) {
+                    const uint16_t* row = result.rgba16 + size_t(y) * stride * 4;
+                    uint8_t* dst = rgb8.data() + size_t(y) * fw * 3;
+                    for (uint32_t x = 0; x < fw; ++x) {
+                        dst[x * 3 + 0] = uint8_t(row[x * 4 + 0] >> 8);
+                        dst[x * 3 + 1] = uint8_t(row[x * 4 + 1] >> 8);
+                        dst[x * 3 + 2] = uint8_t(row[x * 4 + 2] >> 8);
+                    }
+                }
+                print_frame::Request pf;
+                pf.kind = print_frame::kind_from_id(req.kind);
+                pf.gauge = req.gauge;
+                pf.frames = req.frames;
+                pf.margin_mm = req.margin;
+                pf.stock = req.stock;
+                pf.shows_print = req.shows_print;
+                pf.medium_format_back = req.medium_back;
+                print_frame::Layout pl;
+                std::string pf_error;
+                if (pf.kind != print_frame::Kind::None &&
+                    print_frame::layout(pf, int(fw), int(fh), pl, pf_error)) {
+                    std::vector<uint8_t> composed;
+                    print_frame::compose(pf, pl, rgb8.data(), int(fw), int(fh), composed);
+                    const size_t n = size_t(pl.canvas_w) * pl.canvas_h;
+                    if (pl.canvas_w > 0 && pl.canvas_h > 0 && composed.size() >= n * 3) {
+                        framed_rgba16.resize(n * 4);
+                        for (size_t i = 0; i < n; ++i) {
+                            framed_rgba16[i * 4 + 0] = uint16_t(composed[i * 3 + 0]) * 257u;
+                            framed_rgba16[i * 4 + 1] = uint16_t(composed[i * 3 + 1]) * 257u;
+                            framed_rgba16[i * 4 + 2] = uint16_t(composed[i * 3 + 2]) * 257u;
+                            framed_rgba16[i * 4 + 3] = 0xFFFFu;
+                        }
+                        framed_result.width = uint32_t(pl.canvas_w);
+                        framed_result.height = uint32_t(pl.canvas_h);
+                        framed_result.row_stride_px = uint32_t(pl.canvas_w);
+                        framed_result.rgba16 = framed_rgba16.data();
+                        prog_line(progPath, "print-frame %s %dx%d -> %dx%d",
+                                  req.kind.c_str(), fw, fh, pl.canvas_w, pl.canvas_h);
+                    } else {
+                        prog_line(progPath, "print-frame compose gave %zu bytes", composed.size());
+                    }
+                } else {
+                    prog_line(progPath, "print-frame refused: %s", pf_error.c_str());
+                }
+            }
+        }
+        ok = write_jpeg_file(outPath.c_str(), framed_result, int(quality), g_export_exif,
+                             nullptr, nullptr, session);
+    } SPK_GUARD(env, "write_jpeg_file")
     const double total_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     spk_result_free(&result);
@@ -1969,7 +2767,9 @@ JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
         throw_runtime(env, "JPEG encode failed");
         return nullptr;
     }
-    prog_line(progPath, "done total_ms=%.0f", total_ms);
+    spk_export_stage(session, "export.jpeg_done");
+    prog_line(progPath, "done total_ms=%.0f glow_ms=%.0f encode_ms=%.0f",
+              total_ms, g_last_glow_ms, g_last_encode_ms);
 
     // **What the pipeline itself read and multiplied by.** `getParams` is the
     // session's copy; these two come from the object that ran `print_output`.
@@ -1985,8 +2785,9 @@ JNI(jintArray, nativeExportJpeg)(JNIEnv* env, jclass, jlong sessionHandle,
     jint v[8] = { w, h, jint(render_ms), jint(total_ms), jint(mean16),
                   jint(dbg_pe * 1000.0), jint(dbg_gain * 1000.0), jint(stripe_permille) };
     env->SetIntArrayRegion(arr, 0, 8, v);
-    LOGI("export %dx%d render=%.1fms total=%.1fms mean16=%.0f pe=%.4f gain=%.4f rows=%d",
-         w, h, render_ms, total_ms, mean16, dbg_pe, dbg_gain, stripe_permille);
+    LOGI("export %dx%d render=%.1fms total=%.1fms glow=%.1fms encode=%.1fms mean16=%.0f pe=%.4f gain=%.4f rows=%d",
+         w, h, render_ms, total_ms, g_last_glow_ms, g_last_encode_ms, mean16, dbg_pe, dbg_gain,
+         stripe_permille);
     return arr;
 }
 
@@ -2025,7 +2826,8 @@ static bool spit_file(const std::string& path, const std::vector<uint8_t>& bytes
 // back, falls back to the plain JPEG -- a file that opens is better than an
 // error, and the reply says which one was written.
 JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
-                                     jstring path, jint quality, jint stripRows, jstring tier) {
+                                     jstring path, jint quality, jint stripRows, jstring tier,
+                                     jboolean perPixel, jfloat gainFloor) {
     spk_session* session = reinterpret_cast<spk_session*>(sessionHandle);
     if (!session) { throw_runtime(env, "session is null"); return nullptr; }
     const char* p = env->GetStringUTFChars(path, nullptr);
@@ -2037,6 +2839,12 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
     const std::string progPath = outPath + ".prog";
     std::remove(progPath.c_str());
     prog_line(progPath, "begin (ultra hdr)");
+    // **Per-pixel map: the rendition before the clamp.** A one-dimensional curve
+    // can only describe a medium; the headroom a slide's HDR scan lifts lives in
+    // the values above 1.0, and `materialise` writes those as 65535. Ask for them
+    // before the render; the copy below bands them out afterwards.
+    const bool per_pixel = perPixel && gainFloor >= 0.0f;
+    if (per_pixel) spk_keep_float_result(session, 1);
     const auto t0 = std::chrono::steady_clock::now();
     std::string tier_cstr = "full";
     if (tier) {
@@ -2060,6 +2868,7 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
     }
     trim_to_canvas(session, result, progPath);
     grade_result(result);
+    glow_export(result, false);
     log_edge_profile(result, progPath);
     log_content_profile(result, progPath);
     const double render_ms =
@@ -2109,8 +2918,102 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
 
     const std::string basePath = outPath + ".sdr";
     std::vector<uint8_t> gainJpeg;
-    const bool wrote = write_jpeg_file(basePath.c_str(), result, int(quality), g_export_exif,
-                                       haveCurve ? &curve : nullptr, &gainJpeg);
+    // **The per-pixel map.** Each pixel's gain is how far the rendition went past
+    // the file: `g = max(0, log2(max(r,g,b)))`, one value for all three channels,
+    // so the lift can never tint anything. The floor (the viewing condition) is
+    // the map's minimum, exactly as it is on the curve path.
+    if (per_pixel) {
+        const double lo = double(gainFloor);
+        // **The curve is the HDR.** A print on paper never exceeds its own
+        // white: `max(r,g,b) <= 1` on every pixel, so a per-pixel term alone is
+        // identically zero and the file carried a gain map of nothing
+        // (`per-pixel map: floor 0.000  peak 0.000` -- the 1.7.5l build).
+        // What actually lifts a paper print is its own shoulder, which is the
+        // very curve the screen draws with. So the map is `gain_row_local`'s
+        // codes, the same function `nativeHdrPreview` runs, and only what the
+        // rendition went past 1.0 is added on top (a slide's HDR scan is the
+        // one medium that has any).
+        const uint16_t* px16 = reinterpret_cast<const uint16_t*>(result.rgba16);
+        const uint32_t stp16 = result.row_stride_px ? result.row_stride_px : result.width;
+        std::vector<uint8_t> map(size_t(w) * size_t(h), 0);
+        double spanCurve = 0.0, extra = 0.0;
+        bool readOk = true;
+        if (haveCurve && px16) {
+            spanCurve = curve.log2Headroom - curve.gainMin;
+            spk_uhdr::LocalTone tone;
+            const bool haveTone = spk_uhdr::build_local_tone(px16, stp16, w, h, 2.0, tone);
+            std::vector<uint8_t> rgb8(size_t(w) * 3);
+            for (int y = 0; y < h; ++y) {
+                const uint16_t* row = px16 + size_t(y) * stp16 * 4;
+                for (int x = 0; x < w; ++x) {
+                    rgb8[size_t(x) * 3 + 0] = uint8_t(row[size_t(x) * 4 + 0] >> 8);
+                    rgb8[size_t(x) * 3 + 1] = uint8_t(row[size_t(x) * 4 + 1] >> 8);
+                    rgb8[size_t(x) * 3 + 2] = uint8_t(row[size_t(x) * 4 + 2] >> 8);
+                }
+                spk_uhdr::gain_row_local(curve, rgb8.data(), uint32_t(w), tone,
+                                         uint32_t(y), &map[size_t(y) * size_t(w)]);
+            }
+            (void)haveTone;
+        }
+        {
+            std::vector<float> band(size_t(w) * 256 * 3);
+            for (int y = 0; y < h && readOk; y += 256) {
+                const int n = std::min(256, h - y);
+                if (spk_copy_float_range(session, band.data(), uint32_t(y), uint32_t(n)) != SPK_OK) {
+                    readOk = false;
+                    prog_line(progPath, "float band %d failed: %s", y,
+                              spk_last_error(nullptr) ? spk_last_error(nullptr) : "?");
+                    break;
+                }
+                for (int i = 0; i < n * w; ++i) {
+                    const float* q = &band[size_t(i) * 3];
+                    const double m = std::max({double(q[0]), double(q[1]), double(q[2])});
+                    if (m > 1.0) extra = std::max(extra, std::log2(m));
+                }
+            }
+        }
+        if (readOk && (haveCurve || extra > 0.0)) {
+            const double hi = lo + spanCurve + extra;
+            if (extra > 0.0) {
+                std::vector<uint8_t> wider(size_t(w) * size_t(h), 0);
+                std::vector<float> band(size_t(w) * 256 * 3);
+                for (int y = 0; y < h && readOk; y += 256) {
+                    const int n = std::min(256, h - y);
+                    if (spk_copy_float_range(session, band.data(), uint32_t(y), uint32_t(n)) != SPK_OK) {
+                        readOk = false;
+                        break;
+                    }
+                    for (int i = 0; i < n * w; ++i) {
+                        const float* q = &band[size_t(i) * 3];
+                        const double m = std::max({double(q[0]), double(q[1]), double(q[2])});
+                        const double e = m > 1.0 ? std::log2(m) : 0.0;
+                        const double g = lo + spanCurve * (double(map[size_t(y) * size_t(w) + size_t(i)]) / 255.0) + e;
+                        const double t = hi > lo ? (g - lo) / (hi - lo) : 0.0;
+                        wider[size_t(y) * size_t(w) + size_t(i)] =
+                                uint8_t(std::clamp(t, 0.0, 1.0) * 255.0 + 0.5);
+                    }
+                }
+                map.swap(wider);
+            }
+            curve = spk_uhdr::GainCurve{};
+            curve.gainMin = lo;
+            curve.log2Headroom = hi;
+            curve.headroom = std::pow(2.0, hi);
+            haveCurve = spk_uhdr::encode_gray_jpeg(map.data(), w, h, 92, gainJpeg);
+            prog_line(progPath, "per-pixel map: floor %.3f  curve %.3f  above-1 %.3f  peak %.3f (%zu bytes)",
+                      lo, spanCurve, extra, hi, gainJpeg.size());
+        } else {
+            haveCurve = false;
+            prog_line(progPath, "per-pixel map: nothing to encode (curve %.3f, above-1 %.3f)",
+                      spanCurve, extra);
+        }
+        spk_keep_float_result(session, 0);
+    }
+    bool wrote = false;
+    try {
+        wrote = write_jpeg_file(basePath.c_str(), result, int(quality), g_export_exif,
+                                       (haveCurve && !per_pixel) ? &curve : nullptr, &gainJpeg);
+    } SPK_GUARD(env, "write JPEG base layer")
     spk_result_free(&result);
     if (!wrote) {
         std::remove(basePath.c_str());
@@ -2169,6 +3072,90 @@ JNI(jintArray, nativeExportUltraHdr)(JNIEnv* env, jclass, jlong sessionHandle,
     LOGI("ultra hdr %dx%d render=%.1fms total=%.1fms mean16=%.0f gainmap=%d stops=%.3f",
          w, h, render_ms, total_ms, mean16, mapWritten, curve.log2Headroom);
     return arr;
+}
+
+// Fotufilm has already written the finished Display P3 still, including EXIF
+// and ICC. Read original-size rows for the gain map only. The existing Ultra
+// HDR assembler copies the primary compressed scan unchanged.
+namespace {
+class GainJpegReader {
+    struct Error { jpeg_error_mgr base; jmp_buf jump; } error_{};
+    jpeg_decompress_struct dec_{};
+    std::FILE* in_ = nullptr;
+    static void fail(j_common_ptr c) { longjmp(reinterpret_cast<Error*>(c->err)->jump, 1); }
+public:
+    ~GainJpegReader() {
+        if (dec_.mem) jpeg_destroy_decompress(&dec_);
+        if (in_) std::fclose(in_);
+    }
+    bool begin(const char* path, uint32_t& w, uint32_t& h) {
+        in_ = std::fopen(path, "rb");
+        if (!in_) return false;
+        dec_.err = jpeg_std_error(&error_.base);
+        error_.base.error_exit = fail;
+        if (setjmp(error_.jump)) return false;
+        jpeg_create_decompress(&dec_);
+        jpeg_stdio_src(&dec_, in_);
+        if (jpeg_read_header(&dec_, TRUE) != JPEG_HEADER_OK) return false;
+        dec_.out_color_space = JCS_EXT_RGBA;
+        w = dec_.image_width; h = dec_.image_height;
+        return w && h;
+    }
+    bool read(uint8_t* dest, uint32_t w, uint32_t h) {
+        if (setjmp(error_.jump)) return false;
+        if (!jpeg_start_decompress(&dec_) || dec_.output_width != w || dec_.output_height != h
+            || dec_.output_components != 4) return false;
+        while (dec_.output_scanline < h) {
+            JSAMPROW row = dest + size_t(dec_.output_scanline) * w * 4;
+            if (jpeg_read_scanlines(&dec_, &row, 1) != 1) return false;
+        }
+        return jpeg_finish_decompress(&dec_) && error_.base.num_warnings == 0;
+    }
+};
+}
+
+JNI(jintArray, nativeWrapUltraHdr)(JNIEnv* env, jclass, jstring primary, jstring path, jfloatArray table) {
+    try {
+        const std::string src = jni_string(env, primary), out = jni_string(env, path);
+        constexpr int n = spk_uhdr::GainCurve::N;
+        if (src.empty() || out.empty() || src == out || !table || env->GetArrayLength(table) != n + 2)
+            throw std::invalid_argument("invalid Ultra HDR paths or curve");
+        jfloat values[n+2];
+        env->GetFloatArrayRegion(table, 0, n+2, values);
+        if (env->ExceptionCheck()) return nullptr;
+        spk_uhdr::GainCurve curve;
+        for (float v : values) if (!std::isfinite(v)) throw std::invalid_argument("non-finite Ultra HDR curve");
+        curve.gainMin = values[n];
+        curve.log2Headroom = values[n+1];
+        if (curve.log2Headroom <= curve.gainMin || curve.log2Headroom > 12 || curve.gainMin < 0)
+            throw std::invalid_argument("invalid Ultra HDR gain range");
+        std::copy(values, values+n, curve.log2Gain);
+        curve.valid = true;
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> codes, map;
+        {
+            GainJpegReader reader;
+            if (!reader.begin(src.c_str(), w, h)) throw std::runtime_error("could not read primary JPEG");
+            lrglow::scratch::Scope scratch(out);
+            // Large RGBA scratch goes on disk, the same preallocated mapping
+            // used by full-size glow. No preview substitute or pixel limit.
+            lrglow::scratch::Plane pixels(size_t(w) * h);
+            auto* rgba = reinterpret_cast<uint8_t*>(pixels.data());
+            if (!reader.read(rgba, w, h)) throw std::runtime_error("could not decode primary JPEG rows");
+            if (!spk_uhdr::gain_codes_rgba8(curve, rgba, w*4, w, h, 2.0, codes))
+                throw std::runtime_error("could not generate Ultra HDR gain codes");
+        }
+        if (!spk_uhdr::encode_gray_jpeg(codes.data(), int(w), int(h), 92, map))
+            throw std::runtime_error("could not encode Ultra HDR gain JPEG");
+        std::string why;
+        size_t count = 0;
+        if (!spk_uhdr::assemble_files(src.c_str(), map, curve, out.c_str(), why, &count))
+            throw std::runtime_error(why);
+        const jint valuesOut[2] = {1, jint(std::min(count, size_t(INT32_MAX)))};
+        jintArray result = env->NewIntArray(2);
+        if (result) env->SetIntArrayRegion(result, 0, 2, valuesOut);
+        return result;
+    } SPK_GUARD(env, "wrap Ultra HDR")
 }
 
 // ---- the screen's HDR copy ------------------------------------------------
@@ -2288,7 +3275,7 @@ JNI(jfloatArray, nativeGainCurve)(JNIEnv* env, jclass, jlong sessionHandle, jflo
 // (`ANDROID_BITMAP_FORMAT_RGBA_F16` = 9). Returns 1 on success, a negative
 // number naming the step that refused -- never throws into the UI thread.
 JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
-                            jfloatArray curveArr, jfloat weight) {
+                            jfloatArray curveArr, jfloat weight, jfloatArray statsOut) {
     if (!src || !dst || !curveArr) return -1;
     if (env->GetArrayLength(curveArr) != spk_uhdr::GainCurve::N + 2) return -2;
     AndroidBitmapInfo si{}, di{};
@@ -2324,6 +3311,18 @@ JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
     std::vector<uint8_t> codes;
     const bool haveCodes = spk_uhdr::gain_codes_rgba8(
         curve, static_cast<const uint8_t*>(sp), si.stride, si.width, si.height, 2.0, codes);
+    // **What the copy is worth, in one number.** A gain map that only holds the
+    // medium's curve can still come back flat (a paper with no shoulder in this
+    // session); a flat copy and a broken one look exactly alike on the glass.
+    double maxLift = 1.0;
+    if (haveCodes) {
+        const double span = curve.log2Headroom - curve.gainMin;
+        for (size_t i = 0; i < codes.size(); ++i) {
+            const double g = curve.gainMin + span * (double(codes[i]) / 255.0);
+            const double l = std::exp2(g * double(wt));
+            if (l > maxLift) maxLift = l;
+        }
+    }
     for (uint32_t y = 0; y < si.height; ++y) {
         const uint8_t* srow = static_cast<const uint8_t*>(sp) + size_t(y) * si.stride;
         uint16_t* drow = reinterpret_cast<uint16_t*>(
@@ -2336,6 +3335,10 @@ JNI(jint, nativeHdrPreview)(JNIEnv* env, jclass, jobject src, jobject dst,
     }
     AndroidBitmap_unlockPixels(env, dst);
     AndroidBitmap_unlockPixels(env, src);
+    if (statsOut && env->GetArrayLength(statsOut) >= 1) {
+        jfloat v = jfloat(maxLift);
+        env->SetFloatArrayRegion(statsOut, 0, 1, &v);
+    }
     return 1;
 }
 
@@ -2386,6 +3389,7 @@ static jintArray export_tiff_impl(JNIEnv* env, spk_session* session, jstring pat
     }
     trim_to_canvas(session, result, progPath);
     grade_result(result);
+    glow_export(result, linear);
     log_edge_profile(result, progPath);
     log_content_profile(result, progPath);
     const double render_ms =
@@ -2466,6 +3470,7 @@ JNI(jintArray, nativeExportDng)(JNIEnv* env, jclass, jlong sessionHandle, jstrin
     }
     trim_to_canvas(session, result, progPath);
     grade_result(result);
+    glow_export(result, true);
     log_edge_profile(result, progPath);
     log_content_profile(result, progPath);
     const double render_ms =
@@ -2663,11 +3668,14 @@ JNI(jboolean, nativeWriteBitmapJpeg)(JNIEnv* env, jclass, jobject bitmap, jstrin
     r.height = h;
     r.row_stride_px = w;
     const std::string out = jni_string(env, path);
-    if (!write_jpeg_file(out.c_str(), r, int(quality), g_export_exif)) {
+    try {
+        if (write_jpeg_file(out.c_str(), r, int(quality), g_export_exif)) return JNI_TRUE;
         throw_runtime(env, "bitmap: cannot write %s", out.c_str());
-        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        std::remove(out.c_str());
+        throw_runtime(env, "bitmap JPEG: %s", e.what());
     }
-    return JNI_TRUE;
+    return JNI_FALSE;
 }
 
 // Style names for the UI (index == the `style` argument above).

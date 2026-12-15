@@ -255,6 +255,10 @@ struct Group {
     std::vector<Op> ops;
     double exposure[3] = {0, 0, 0};   // raw exposure at full coverage, per layer
     double blur_mm = 0.0;
+    // **A date is user content, not a rebate speck.** The 5 mm floor and the
+    // sub-900 px text gate exist to keep the manufacturer's marks from turning
+    // into a ruler; they dropped the requested date whole on a live preview.
+    bool is_date = false;
 };
 
 // Seven segments, a b c d e f g, as the data back's LCD: glyph units, digit
@@ -648,8 +652,8 @@ bool layout(Ctx& ctx, uint32_t frame_w, uint32_t frame_h, OverscanLayout& OL,
         // kernel, which is the check that cannot go stale.
         (void)plane_bytes;
         const bool over_binding = false;
-        const bool over_heap = heap_budget > 0 && pool_peak > heap_budget;
-        const bool over_cap = canvas_px > kCanvasPixelCap;
+        const bool over_heap = !ctx.disk_scene && heap_budget > 0 && pool_peak > heap_budget;
+        const bool over_cap = canvas_px > (ctx.disk_scene ? uint64_t(INT32_MAX) / 4u : kCanvasPixelCap);
         if (over_binding || over_heap || over_cap) {
             char cap_note[96];
             std::snprintf(cap_note, sizeof cap_note,
@@ -734,7 +738,14 @@ bool layout(Ctx& ctx, uint32_t frame_w, uint32_t frame_h, OverscanLayout& OL,
 
     // --- light colours, through this film's own sensitivity ----------------
     const std::string& ref = ctx.reference_illuminant;
-    const double rear[3] = {1.0, 1.0, 0.0}, front[3] = {1.0, 1.0, 1.0};
+    const double front[3] = {1.0, 1.0, 1.0};
+    // The date back's lamp, as the three layers see it (`Ctx::di.ink`, filled
+    // from the host's `--rdateink`). Default `{1, 1, 0}` is the amber of the
+    // physical back and renders exactly as before; an all-zero triplet is a
+    // caller bug and would erase the date, so it falls back to that default.
+    const double* ink = ctx.di.ink;
+    const double kRearDefault[3] = {1.0, 1.0, 0.0};
+    const double* rear = (ink[0] + ink[1] + ink[2]) > 1e-6 ? ink : kRearDefault;
     const double* edge_t = edge_look_for(ctx.stock).layer;   // the maker's edge printer
     light_weights(ctx, 2800.0, false, front, L.fog_rgb);
     light_weights(ctx, 2700.0, true, rear, L.date_rgb);
@@ -997,7 +1008,8 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
         // same treatment the name got in 1.6.2m applies here: draw it, thicken
         // it, and let the two tiers agree. The full tier is past both
         // thresholds either way, so exports stay bit-exact.
-        if (legible_px(L) < kNoTextCanvasPx && xmax - xmin < small && ymax - ymin < small) return false;
+        if (!g.is_date && legible_px(L) < kNoTextCanvasPx
+                && xmax - xmin < small && ymax - ymin < small) return false;
     }
     // **A light face at a third of its size is a comb, not a word.**
     //
@@ -1098,7 +1110,7 @@ bool rasterise(const OverscanLayout& L, const Group& g, std::vector<float>& cov,
         // of the same frame at 115 px). Every one of those is the wordmark
         // and the frame number, 53 px and 101 px of type on a canvas that
         // is read at a third of its size.
-        if (op.kind == Op::Text && legible_px(L) < kNoTextCanvasPx) continue;
+        if (op.kind == Op::Text && !g.is_date && legible_px(L) < kNoTextCanvasPx) continue;
         imprint::Contours paths;
         if (op.kind == Op::Poly) {
             paths.emplace_back();
@@ -2236,13 +2248,19 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
     const std::string data_text = data_style ? d.text : d.data_text;
     if (date_text.empty() && data_text.empty()) return;
     const std::string fmt = L.valid ? L.format : (o.format == "135_half" ? std::string("135_half") : std::string("135"));
-    const bool is135 = fmt == "135" || fmt == "135_half";
+    // **XPan is a 135 gate.** `135_xpan` was in neither list, so the guard
+    // below (`!is135 && !is120 -> return`) dropped its date on the floor --
+    // measured 2026-12-12, the whole `[date]` group was never built for it
+    // (`SPK_DATE_TRACE` showed only the edge-print groups) and the export
+    // came back with no date at all.
+    const bool is135 = fmt == "135" || fmt == "135_half" || fmt == "135_xpan";
     // **All seven 120 gates.** 6x12 and 6x17 were in neither list, so a
     // date on those rebates was dropped on the floor by the guard below.
     const bool is120 = fmt == "120_645" || fmt == "120_6x6" || fmt == "120_6x7"
             || fmt == "120_6x8" || fmt == "120_6x9" || fmt == "120_6x12" || fmt == "120_6x17";
     if (!is135 && !is120) return;
     Group g;
+    g.is_date = true;
     const double e = kMidGrey * std::pow(2.0, d.exposure_ev);
     for (int c = 0; c < 3; ++c) g.exposure[c] = L.date_rgb[c] * e;
     g.blur_mm = 0.015;
@@ -2395,6 +2413,10 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
         const double s_lo = 0.5 * w + 0.2;
         const double s_hi = std::max(s_lo, s_span - 0.5 * w - 0.2);
         const double s0 = std::clamp(gs + (d.inset_x - 3.0), s_lo, s_hi);
+        // **Inside the gate's across span, on purpose.** The clean film beside
+        // a 135 gate is perforated: a date out there lands on a sprocket hole
+        // (clear) or the DX code (printed) and reads as if it had not drawn.
+        // The 120 margin above is the branch with real film beside the picture.
         const double base_t = gt + 0.5 * gh + 0.5 * w;
         const double across = date_upper ? (d.inset_y - 2.4) : -(d.inset_y - 2.4);
         const double t_lo = gt + 0.5 * w + 0.5;
@@ -2428,7 +2450,7 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
         // whenever there was no rebate, so every portrait shot got a face
         // turned 90 degrees. `SPK_DATE_ROT=1` brings it back so the artefact can
         // be reproduced and measured against the reports.
-        const bool turned = false;
+        const bool turned = L.vertical;
         double fs = gs, ft = gt, fw = gw, fh = gh;
         if (!L.valid) {
             fs = 0.0; ft = 0.0;
@@ -2444,7 +2466,34 @@ void imprint_groups(const OverscanLayout& L, const Ctx& ctx, double frame_w_mm, 
         draw(date_text, d.style, h, [&](double x, double y, double& ss, double& tt) {
             const double sf = s0 + x, tf = base - y;
             if (!turned) { ss = sf; tt = tf; }
-            else { ss = fh - tf; tt = sf; }       // picture x = across - t, y = s
+            else {
+                // **The face is upright, not mirrored.** On a vertical layout
+                // the canvas's x is the film's across axis and its y the along
+                // axis, so the face's own x has to run right (t falling) and
+                // its own y up (s falling). The old branch added `y` to `s`,
+                // which mirrors the face: measured 2026-12-14 on a portrait
+                // 120_6x9 rebate every glyph correlated 0.93-0.98 with the
+                // *flipped* landscape face and 0.32-0.47 with the upright one
+                // -- "SL-261214-165B，这个日期水印是不是反了". It also anchored
+                // both top and bottom corners at the film's far end, and keyed
+                // the across edge on `is_120`, so `br` landed bottom-*left*
+                // and `tr` / `tl` fell off the frame's bottom edge.
+                //
+                // Larger `t` is the canvas's left and larger `s` its bottom
+                // (the quarter turn above), so the gate's own ends name the
+                // insets exactly as the horizontal branch does: `inset_x`
+                // from the picture's left / right, `inset_y` from its
+                // top / bottom.
+                double s_base = bottom ? (gs + gw) - d.inset_y : gs + d.inset_y + h;
+                const double s_lo = gs + h + 0.1, s_hi = std::max(s_lo, gs + gw - 0.1);
+                s_base = std::clamp(s_base, s_lo, s_hi);
+                double t_start = right ? gt + d.inset_x + w : gt + gh - d.inset_x;
+                const double t_wide = gt + w + 0.1, t_edge = std::max(gt + 0.1, gt + gh - 0.1);
+                t_start = t_wide <= t_edge ? std::clamp(t_start, t_wide, t_edge)
+                                           : std::clamp(t_start, gt + 0.1, t_edge);
+                ss = s_base - y;
+                tt = t_start - x;
+            }
         });
     }
     if (g.ops.empty()) return;
@@ -2551,6 +2600,42 @@ std::vector<Mask> masks(Ctx& ctx, const OverscanLayout& OL, std::string& error) 
         const Group& g = groups[gi];
         Mask m;
         if (!rasterise(OL, g, m.cov, m.x0, m.y0, m.w, m.h)) continue;
+        for (const Op& op : g.ops) {
+            ++ctx.marks.ops;
+            if (op.kind == Op::Text) ++ctx.marks.text;
+        }
+        if (ctx.marks.box[2] <= ctx.marks.box[0]) {
+            ctx.marks.box[0] = m.x0; ctx.marks.box[1] = m.y0;
+            ctx.marks.box[2] = m.x0 + m.w; ctx.marks.box[3] = m.y0 + m.h;
+        } else {
+            ctx.marks.box[0] = std::min(ctx.marks.box[0], m.x0);
+            ctx.marks.box[1] = std::min(ctx.marks.box[1], m.y0);
+            ctx.marks.box[2] = std::max(ctx.marks.box[2], m.x0 + m.w);
+            ctx.marks.box[3] = std::max(ctx.marks.box[3], m.y0 + m.h);
+        }
+        m.exposure[0] = g.exposure[0];
+        m.exposure[1] = g.exposure[1];
+        m.exposure[2] = g.exposure[2];
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+// **The date on a bare frame.** `masks()` refuses an invalid layout because a
+// rebate without one is a bug; a frame that asked only for the date is the one
+// legal case. `imprint_groups` already has the in-frame branch for `L.valid ==
+// false` (the engine's `date_only` path uses it), so this is the same
+// rasteriser with that guard lifted.
+std::vector<Mask> masks_date_only(Ctx& ctx, const OverscanLayout& L, std::string& error) {
+    (void)error;
+    std::vector<Mask> out;
+    ctx.marks = Ctx::Marks{};
+    std::vector<Group> groups;
+    imprint_groups(L, ctx, ctx.frame_w_mm, ctx.frame_h_mm, groups);
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const Group& g = groups[gi];
+        Mask m;
+        if (!rasterise(L, g, m.cov, m.x0, m.y0, m.w, m.h)) continue;
         for (const Op& op : g.ops) {
             ++ctx.marks.ops;
             if (op.kind == Op::Text) ++ctx.marks.text;

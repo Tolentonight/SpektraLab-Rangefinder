@@ -15,6 +15,7 @@
 #include <vector>
 #include <mutex>
 #include <unordered_map>
+#include <chrono>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -22,6 +23,7 @@
 
 #include "spektrafilm/spk_engine.h"
 #include <libraw/libraw.h>
+#include <dlfcn.h>
 
 #include "io/raw_decoder.hpp"
 #include "export_metadata.hpp"
@@ -37,6 +39,22 @@
 #define LOGI(...) fprintf(stderr, __VA_ARGS__)
 #define LOGE(...) fprintf(stderr, __VA_ARGS__)
 #endif
+
+// **Which LibRaw is actually loaded.**
+//
+// `version=` in a crash report is the *uploader's* build: a 1.7.8eg crash that
+// is uploaded after the phone updates reads as 1.7.8eh, and 1.7.8eg's LibRaw is
+// the one with OpenMP statically linked in (`__kmp*` frames, crashes at
+// `import:opening`). The build stamp cannot separate them either, because the
+// two fixes did not relink the engine. The OpenMP runtime being present is the
+// one fact that cannot be misread, so it is reported with the version.
+JNI(jstring, nativeRawLibInfo)(JNIEnv* env, jclass) {
+    char buf[160];
+    const bool omp = dlsym(RTLD_DEFAULT, "__kmpc_critical_with_hint") != nullptr
+                  || dlsym(RTLD_DEFAULT, "__kmp_acquire_queuing_lock") != nullptr;
+    std::snprintf(buf, sizeof buf, "%s omp=%d", libraw_version(), omp ? 1 : 0);
+    return env->NewStringUTF(buf);
+}
 
 static void throw_status(JNIEnv* env, spk_status st) {
     if (st == SPK_OK) return;
@@ -89,6 +107,25 @@ static void throw_runtime(JNIEnv* env, const char* fmt, ...) {
 static spk::io::RawDecodeCache g_raw_cache;
 static std::mutex g_raw_cache_mutex;
 
+// **The two decode-time stages the Java side has always been able to set.**
+// `CaptureSharpenParams` / `DenoiseParams` have been parameters of
+// `RawDecodeCache::decode` since the deconvolution landed, but nothing ever
+// handed them in: `SpektraLabEngine.setCaptureSharpen()` / `setDenoise()` are
+// declared native and had no implementation, so every import logged
+// `UnsatisfiedLinkError` and both controls did nothing at all. Strength 0 is
+// the structural bypass, which is also the default, so an app that never
+// touches them decodes exactly as before.
+static std::mutex g_pre_mutex;
+static spk::io::CaptureSharpenParams g_capture_sharpen;   // strength 0 = bypass
+static spk::io::DenoiseParams g_denoise;                  // strength 0 = bypass
+
+/** A copy for this decode; the mutex is only held long enough to copy two PODs. */
+static void decode_pre_params(spk::io::CaptureSharpenParams* cs, spk::io::DenoiseParams* dn) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    *cs = g_capture_sharpen;
+    *dn = g_denoise;
+}
+
 // **A big allocation inside the engine throws, and nothing caught it.**
 //
 // `std::vector` running out of memory raises `std::bad_alloc`; it escaped
@@ -116,6 +153,35 @@ JNI(void, nativeClearRawCache)(JNIEnv*, jclass) {
     g_raw_cache.clear();
 }
 
+// **Changing either one invalidates the kept file.** `RawDecodeCache` reuses an
+// unpacked frame keyed on the path, its mtime and the decode cap -- these two
+// stages are not in that key, so without the clear below a control moved after
+// the first decode would return the already-decoded (unsharpened) pixels.
+JNI(void, nativeSetCaptureSharpen)(JNIEnv*, jclass, jfloat strength, jfloat radius, jfloat threshold) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    const double s0 = g_capture_sharpen.strength, r0 = g_capture_sharpen.radius;
+    const double t0 = g_capture_sharpen.threshold;
+    g_capture_sharpen.strength = std::max(0.0, double(strength));
+    g_capture_sharpen.radius = std::max(0.0, double(radius));
+    g_capture_sharpen.threshold = double(threshold);
+    if (s0 != g_capture_sharpen.strength || r0 != g_capture_sharpen.radius
+            || t0 != g_capture_sharpen.threshold) {
+        std::lock_guard<std::mutex> cache(g_raw_cache_mutex);
+        g_raw_cache.clear();
+    }
+}
+
+JNI(void, nativeSetDenoise)(JNIEnv*, jclass, jfloat strength, jfloat luma) {
+    std::lock_guard<std::mutex> lock(g_pre_mutex);
+    const double s0 = g_denoise.strength, l0 = g_denoise.luma;
+    g_denoise.strength = std::max(0.0, double(strength));
+    g_denoise.luma = double(luma);
+    if (s0 != g_denoise.strength || l0 != g_denoise.luma) {
+        std::lock_guard<std::mutex> cache(g_raw_cache_mutex);
+        g_raw_cache.clear();
+    }
+}
+
 static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
                           jstring paramsJson, jint maxPixels, jint maxLongEdge,
                           const std::array<float, 4>* user_mul) {
@@ -130,17 +196,31 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
     spk::io::DecodedRaw raw;
     std::string error;
     spk::io::RawDecodeThreadScope scope;
+    // **Where an import's second and a half goes.** `SPK_RAW_TRACE=1` prints
+    // the decode (unpack + demosaic + the float conversion) separately from
+    // the upload `spk_open` does, because the two have nothing in common: one
+    // is LibRaw on the CPU, the other is a 12 B/px transfer to the device.
+    const auto t_decode0 = std::chrono::steady_clock::now();
+    const char* raw_trace_env = std::getenv("SPK_RAW_TRACE");
+    const bool trace_raw = raw_trace_env && *raw_trace_env == '1';
     
     // maxPixels is a decode-time hint as well: a frame more than four times
     // the budget is decoded at half size, which is a quarter of the memory
     // and still more pixels than the session will keep.
     bool ok;
     {
+        spk::io::CaptureSharpenParams cs{};
+        spk::io::DenoiseParams dn{};
+        decode_pre_params(&cs, &dn);
         std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
         ok = g_raw_cache.decode(path, user_mul, raw, error,
-                                size_t(maxPixels > 0 ? maxPixels : 0));
+                                size_t(maxPixels > 0 ? maxPixels : 0),
+                                cs.strength > 0.0 ? &cs : nullptr,
+                                dn.strength > 0.0 ? &dn : nullptr);
     }
     env->ReleaseStringUTFChars(filePath, path);
+    const double decode_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_decode0).count();
     
     if (!ok) {
         std::string msg = "RAW decode failed: " + error;
@@ -220,9 +300,19 @@ static jlong open_raw_impl(JNIEnv* env, jlong engineHandle, jstring filePath,
     
     char* open_json = nullptr;
     spk_session* session = nullptr;
+    const auto t_open0 = std::chrono::steady_clock::now();
     try {
         session = spk_open(engine, &img, params, &open_json);
     } SPK_GUARD(env, "spk_open")
+    if (trace_raw)
+        std::fprintf(stderr,
+                     "[raw-open] decode=%.0f ms (unpack %.0f / process %.0f / convert %.0f)"
+                     " open=%.0f ms %ux%u (%zu MB float)\n",
+                     decode_ms, raw.timings.unpack_ms, raw.timings.process_ms,
+                     raw.timings.convert_ms,
+                     std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_open0).count(),
+                     raw.width, raw.height, raw.rgb.size() * sizeof(float) >> 20);
     
     if (paramsJson) env->ReleaseStringUTFChars(paramsJson, params);
     if (open_json) spk_string_free(open_json);
@@ -319,6 +409,111 @@ JNI(jlong, nativeOpenRawSessionTuned)(JNIEnv* env, jclass, jlong engineHandle, j
     std::array<float, 4> channels{};
     env->GetFloatArrayRegion(mul, 0, 4, channels.data());
     return open_raw_impl(env, engineHandle, filePath, paramsJson, maxPixels, maxLongEdge, &channels);
+}
+
+// **The file's own size, through the row pipeline.**
+//
+// `spk_open` cannot take this frame whole: a source plane is 12 B/px and a
+// canvas past `SPK_MAX_CANVAS_PIXELS` (84 MP) is refused outright, so a 102 MP
+// Hasselblad 3FR has nowhere to land -- the export fell back to the imported
+// size and wrote 25 MP while the sheet said 102. `spk_open_export_rgb_rows` is
+// the path the 201 MP JPEG export already runs: it pulls rows, spills them into
+// disk-backed planes, and that ceiling does not apply. LibRaw leaves the whole
+// frame in one float buffer, so a RAW can feed the very same reader.
+//
+// The numbers are `spk_image`'s own -- LibRaw's linear working space -- which is
+// exactly what `applyParamsTo` declares for a RAW (`ProPhoto RGB`, no CCTF
+// decoding). Nothing is converted here, and nothing may be: a transfer applied
+// twice would be a different photograph.
+namespace {
+struct RawRgbRows {
+    const float* data;
+    uint32_t width;
+    // `spk_open_export_rgb_rows` reads every row once, during the call, and
+    // does not retain this context. Measured against the JPEG reader above,
+    // which has the same contract.
+    static int pull(void* context, uint32_t first_row, uint32_t rows, float* out) {
+        const auto& c = *static_cast<const RawRgbRows*>(context);
+        const size_t stride = size_t(c.width) * 3u;
+        std::memcpy(out, c.data + size_t(first_row) * stride,
+                    size_t(rows) * stride * sizeof(float));
+        return 1;
+    }
+};
+}  // namespace
+
+JNI(jlong, nativeOpenRawRows)(JNIEnv* env, jclass, jlong engineHandle, jstring filePath,
+                              jint maxPixels, jintArray outDims) {
+    auto* engine = reinterpret_cast<spk_engine*>(engineHandle);
+    if (!engine) { throw_runtime(env, "engine is null"); return 0; }
+    const char* path = env->GetStringUTFChars(filePath, nullptr);
+    if (!path) { throw_runtime(env, "filePath is null"); return 0; }
+
+    spk::io::DecodedRaw raw;
+    std::string error;
+    spk::io::RawDecodeThreadScope scope;
+    bool ok;
+    {
+        spk::io::CaptureSharpenParams cs{};
+        spk::io::DenoiseParams dn{};
+        decode_pre_params(&cs, &dn);
+        std::lock_guard<std::mutex> lock(g_raw_cache_mutex);
+        ok = g_raw_cache.decode(path, nullptr, raw, error,
+                                size_t(maxPixels > 0 ? maxPixels : 0),
+                                cs.strength > 0.0 ? &cs : nullptr,
+                                dn.strength > 0.0 ? &dn : nullptr);
+    }
+    env->ReleaseStringUTFChars(filePath, path);
+    if (!ok) {
+        std::string msg = "RAW decode failed: " + error;
+        throw_runtime(env, msg.c_str());
+        return 0;
+    }
+    LOGI("RAW row export: %ux%u, %zu floats", raw.width, raw.height, raw.rgb.size());
+
+    RawSessionInfo info;
+    info.source_width = raw.width;
+    info.source_height = raw.height;
+    info.raw_flip = raw.metadata.raw_flip;
+    info.exif.make = raw.metadata.make;
+    info.exif.model = raw.metadata.model;
+    info.exif.datetime = raw.metadata.capture_datetime;
+    info.exif.shutter = raw.metadata.shutter;
+    info.exif.aperture = raw.metadata.aperture;
+    info.exif.iso = raw.metadata.iso;
+    info.exif.focal_mm = raw.metadata.focal_mm;
+    info.exif.present = true;
+    info.width = raw.width;
+    info.height = raw.height;
+    info.has_matrix = true;
+    std::copy(raw.metadata.camera_from_xyz.begin(), raw.metadata.camera_from_xyz.end(),
+              info.camera_from_xyz);
+
+    RawRgbRows rows{raw.rgb.data(), raw.width};
+    spk_session* session = nullptr;
+    try {
+        session = spk_open_export_rgb_rows(engine, raw.width, raw.height,
+                                           RawRgbRows::pull, &rows);
+    } SPK_GUARD(env, "spk_open_export_rgb_rows")
+
+    if (!session) {
+        char msg[512];
+        std::snprintf(msg, sizeof msg,
+                      "spk_open_export_rgb_rows failed after RAW decode: %s",
+                      spk_last_error(engine));
+        throw_runtime(env, msg);
+        return 0;
+    }
+    const jlong handle = reinterpret_cast<jlong>(session);
+    {
+        std::lock_guard<std::mutex> lock(g_raw_info_mutex);
+        g_raw_info[handle] = info;
+    }
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        const jint dims[2] = {jint(raw.width), jint(raw.height)};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    return handle;
 }
 
 // **A blackbody at `kelvin`, expressed as channel gains for this sensor.**
