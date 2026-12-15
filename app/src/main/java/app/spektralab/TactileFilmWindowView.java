@@ -234,13 +234,24 @@ public class TactileFilmWindowView extends View {
         final String name = info == null ? "Portra 400" : info.name;
         textPaint.setTypeface(AppFonts.forStyle(getContext(),
                 android.graphics.Typeface.BOLD));
-        textPaint.setTextSize(sp(10f));
         textPaint.setLetterSpacing(0.04f);
         textPaint.setColor(0xFFFFF6E0);
         textPaint.setShadowLayer(dp(3f), 0f, dp(1f), 0xCC000000);
-        final float nameW = textPaint.measureText(name);
+        // Shrink (then ellipsize) long names to fit inside the
+        // window instead of truncating both ends (LomoChrome Purple).
+        float nameSize = 10f;
+        textPaint.setTextSize(sp(nameSize));
+        while (nameSize > 7f
+                && textPaint.measureText(name) > w - dp(12f)) {
+            nameSize -= 0.5f;
+            textPaint.setTextSize(sp(nameSize));
+        }
+        final String shown = android.text.TextUtils.ellipsize(name,
+                new android.text.TextPaint(textPaint), w - dp(12f),
+                android.text.TextUtils.TruncateAt.END).toString();
+        final float nameW = textPaint.measureText(shown);
         final Paint.FontMetrics fm = textPaint.getFontMetrics();
-        canvas.drawText(name, (w - nameW) / 2f,
+        canvas.drawText(shown, (w - nameW) / 2f,
                 h / 2f - (fm.ascent + fm.descent) / 2f, textPaint);
         textPaint.clearShadowLayer();
         textPaint.setLetterSpacing(0f);

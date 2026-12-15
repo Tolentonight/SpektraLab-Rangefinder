@@ -981,7 +981,7 @@ public class CameraActivity extends Activity {
         previewView = new AutoFitTextureView(this);
         previewView.setSurfaceTextureListener(textureListener);
         previewView.setAspectRatio(3, 4);
-        screen.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
+        screen.addView(previewView, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
         overlayView = new CameraOverlayView(this);
         overlayView.setTheme(theme);
@@ -1074,6 +1074,12 @@ public class CameraActivity extends Activity {
         screen.setOnTouchListener((v, e) -> onViewfinderTouch(e));
 
         finderHousing.post(() -> layoutHousing());
+        housingContainer.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    if (r - l != orr - ol || b - t != ob - ot) {
+                        layoutHousing();
+                    }
+                });
 
         // --- EV row: stylized EV badge + tick dial (prototype).
         // Retro presets: plate with -/+ step buttons, engraved
@@ -1485,24 +1491,33 @@ public class CameraActivity extends Activity {
      *  shot. The housing keeps the prototype's 22dp radius and 14dp
      *  side margins. */
     private void layoutHousing() {
-        if (finderHousing == null) return;
-        final int w = finderHousing.getWidth();
-        if (w <= 0) return;
+        if (finderHousing == null || housingContainer == null) return;
+        final int cw = housingContainer.getWidth();
+        final int ch = housingContainer.getHeight();
+        if (cw <= 0) return;
         final float pad = finderHousing.getPaddingLeft()
                 + finderHousing.getPaddingRight();
         final float aw = displayedPreviewWidth();
         final float ah = displayedPreviewHeight();
+        int w = cw;
         int h = (int) ((w - pad) * ah / aw + pad);
-        // Short screens: cap at the container so the housing never
-        // overlaps the plates below (the deck stays reachable).
-        if (housingContainer != null
-                && housingContainer.getHeight() > 0) {
-            h = Math.min(h, housingContainer.getHeight());
+        // Short screens (the retro plates eat vertical space): cap
+        // the height at the container AND narrow the housing to the
+        // same aspect, centred. Capping height alone left the screen
+        // wider than the 3:4 preview, which AutoFitTextureView then
+        // fit by height and left-aligned -- a pure-black strip down
+        // the right side with the overlay spanning full width.
+        if (ch > 0 && h > ch) {
+            h = ch;
+            w = (int) ((h - pad) * aw / ah + pad);
         }
         final FrameLayout.LayoutParams lp =
                 (FrameLayout.LayoutParams) finderHousing.getLayoutParams();
-        if (lp.height != h) {
+        if (lp.width != w || lp.height != h
+                || lp.gravity != Gravity.CENTER) {
+            lp.width = w;
             lp.height = h;
+            lp.gravity = Gravity.CENTER;
             finderHousing.setLayoutParams(lp);
         }
     }
@@ -2683,7 +2698,8 @@ public class CameraActivity extends Activity {
         t.setTextSize(9);
         t.setTypeface(null, android.graphics.Typeface.BOLD);
         t.setGravity(Gravity.CENTER);
-        t.setLetterSpacing(0.2f);
+        t.setLetterSpacing(0.12f);
+        t.setPadding(0, 0, 0, dp(2));
         t.setSingleLine(true);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         engravedLabels.add(t);
@@ -2978,8 +2994,11 @@ public class CameraActivity extends Activity {
                 ? currentRoll.filmStock : selectedFilm;
         final FilmBoxArt.FilmInfo info = filmInfoFor(film);
         if (deckCountLabel != null) {
-            deckCountLabel.setText(info == null ? ""
-                    : info.name.toUpperCase(java.util.Locale.US));
+            final String label = info == null ? ""
+                    : info.name.toUpperCase(java.util.Locale.US);
+            deckCountLabel.setText(label);
+            deckCountLabel.setTextSize(label.length() > 13 ? 7f
+                    : label.length() > 10 ? 8f : 9f);
         }
         if (hudCount != null) {
             hudCount.setText(realisticMode && currentRoll != null
