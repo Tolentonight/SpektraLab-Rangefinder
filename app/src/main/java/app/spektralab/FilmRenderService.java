@@ -571,15 +571,18 @@ public final class FilmRenderService {
         final File out = new File(context.getCacheDir(),
                 "fotu-" + System.currentTimeMillis() + ".jpg");
         // Phase 4 (weather-develop): the temperature's contrast offset,
-        // kept tiny and on the editor's own at-rest-zero adjustments
+        // kept tiny and on the editor's own at-rest adjustments
         // (gradeGain +c, gradeLift -c/2, highlights +c, shadows -c).
+        // Saturation is the exception to "zero at rest": it is a
+        // multiplier, so its neutral value is 1. Passing 0 here made
+        // every camera/develop Fotufilm frame monochrome.
         // Fotufilm has no grain parameter in process(), so the grain
         // factor is not applied here -- see DevelopTemp's note.
         final float contrast = profile.contrastOffset;
         final int rc = FotuFilm.process(root, prefix, source.getAbsolutePath(),
                 out.getAbsolutePath(), id, FotuFilm.mediumBin(medium), 0,
                 FotuFilm.SCREEN.equals(medium),
-                0f, contrast, -contrast, 0f, 0f, FOTU_JPEG_Q,
+                0f, contrast, -contrast, 1f, 0f, FOTU_JPEG_Q,
                 0f, 0f, 0f, -contrast / 2f, contrast,
                 0f, 0f, fotuTableCache(context), null, 0f, "");
         if (rc != 0) {
