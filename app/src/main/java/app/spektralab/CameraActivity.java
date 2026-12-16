@@ -194,6 +194,14 @@ public class CameraActivity extends Activity {
     private TactileFlashSliderView flashSlider;
     private TactileEngineSwitchView engineSwitch;
     private M3SegmentedView zoomSwitch;
+    /** Front/rear flip button at the zoom row's right end (same tonal
+     *  button as AF/MF). GONE until resolveZoomLenses finds a front
+     *  camera distinct from the rear main camera. */
+    private TextView flipButton;
+    /** Full-screen white fill-light overlay for front shots with the
+     *  flash on/auto and no front flash unit (see showScreenFill).
+     *  Alpha 0 except during the still's metering + capture. */
+    private View screenFillView;
     private TactileGearButton settingsButton;
     private CameraOverlayView overlayView;
     /** The viewfinder housing (tactile card, 22dp radius) -- a field,
@@ -412,6 +420,39 @@ public class CameraActivity extends Activity {
      *  single focal for the logical camera, which left build #37
      *  with a lone "1×". zoomFactor is the ratio actually applied. */
     private String mainId;
+    /** Front camera support: frontId is the lowest numeric
+     *  LENS_FACING_FRONT id (resolved in resolveZoomLenses, null when
+     *  the device has none). frontFacing is session-only state -- a
+     *  cold start always opens the rear camera, and nothing about the
+     *  facing is persisted. The rear zoom ratio, flash choice and
+     *  focus mode live in CameraSettings and are never overwritten by
+     *  the front camera, so flipping back restores them exactly. */
+    private String frontId;
+    private boolean frontFacing = false;
+    /** A facing flip is in flight (device closing/opening, session
+     *  configuring). Blocks a second flip until the new session
+     *  configures, fails, or the flip timeout clears it -- rapid
+     *  flips must not stack two opens on one cameraDevice. */
+    private boolean flipInFlight = false;
+    private int flipGeneration = 0;
+    /** The front camera failed to open once this visit: the flip
+     *  button stays visible but dimmed and refuses, instead of
+     *  looping a broken front HAL. */
+    private boolean frontOpenFailed = false;
+    /** Front flash choice when the front camera has no flash unit:
+     *  the flash slider then drives the screen fill light. Session-
+     *  only and separate from the stored rear flash choice, so the
+     *  rear state is restored untouched on flip-back. A front camera
+     *  WITH a flash unit uses the stored choice like the rear. */
+    private int frontFlashMode = CameraSettings.FLASH_OFF;
+    /** True while the screen fill light is up for a still. The capped
+     *  auto exposure stands down while it is (see cappedAutoExposure)
+     *  so the HAL meters under the fill light. Volatile: set on the
+     *  UI thread, read when building requests on the camera thread. */
+    private volatile boolean screenFillActive = false;
+    /** Window brightness before the fill light raised it, restored
+     *  when the fill goes down. */
+    private float savedScreenBrightness = -1f;
     private float[] zoomRatios = {1f};
     private String[] zoomLabels = {"1×"};
     private float zoomFactor = 1f;
@@ -817,6 +858,17 @@ public class CameraActivity extends Activity {
         mainCol.setPadding(dp(14), 0, dp(14), dp(18));
         root.addView(mainCol, new FrameLayout.LayoutParams(-1, -1));
 
+        // Screen fill light (front flash without a flash unit): a
+        // full-screen white sheet above the page, alpha 0 until a
+        // front still raises it. Not clickable, so touches still
+        // reach the page (the capture guards refuse them anyway).
+        screenFillView = new View(this);
+        screenFillView.setBackgroundColor(0xFFFFFFFF);
+        screenFillView.setAlpha(0f);
+        screenFillView.setClickable(false);
+        screenFillView.setFocusable(false);
+        root.addView(screenFillView, new FrameLayout.LayoutParams(-1, -1));
+
         // Edge-to-edge (targetSdk 36): the window draws behind the
         // status/navigation bars, so the column pads itself by the
         // system-bar insets. This is the build #36 fix, kept: without
@@ -1221,6 +1273,32 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(-2, dp(30));
         focusLp.leftMargin = dp(8);
         zoomRow.addView(focusButton, focusLp);
+        // Front/rear flip: the same 30dp tonal button at the row's
+        // right end, after AF/MF -- the lens row is where a facing
+        // switch belongs. GONE until a front camera is resolved
+        // (syncAllControls shows it); the glyph is the two-arrow
+        // flip mark, the state (front active) reads from the fill.
+        flipButton = new TextView(this);
+        flipButton.setText("\u21c4");
+        flipButton.setTextSize(14);
+        flipButton.setTypeface(null, android.graphics.Typeface.BOLD);
+        flipButton.setGravity(Gravity.CENTER);
+        flipButton.setContentDescription("前置/后置切换");
+        flipButton.setTextColor(theme.onSurface);
+        final GradientDrawable flipBg = new GradientDrawable();
+        flipBg.setColor(theme.surfaceContainer);
+        flipBg.setCornerRadius(dp(10));
+        flipButton.setBackground(flipBg);
+        flipButton.setVisibility(View.GONE);
+        flipButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleFacing();
+        });
+        final LinearLayout.LayoutParams flipLp =
+                new LinearLayout.LayoutParams(dp(40), dp(30));
+        flipLp.leftMargin = dp(8);
+        zoomRow.addView(flipButton, flipLp);
         final LinearLayout.LayoutParams zoomRowLp =
                 new LinearLayout.LayoutParams(-1, dp(30));
         focalPlate.addView(zoomRow, zoomRowLp);
@@ -2225,9 +2303,11 @@ public class CameraActivity extends Activity {
         if (flashSlider == null || evDial == null) return;
         final boolean manual = CameraSettings.isManual(this);
         // Flash slider: state + enabled (manual exposure no longer
-        // disables it -- the still fires it as a torch).
-        flashSlider.setState(CameraSettings.getFlash(this));
-        flashSlider.setEnabled(hasFlash);
+        // disables it -- the still fires it as a torch). On the front
+        // camera without a flash unit the slider drives the screen
+        // fill light instead, with its own session-only state.
+        flashSlider.setState(effectiveFlashMode());
+        flashSlider.setEnabled(hasFlash || frontFacing);
         // Engine switch: hidden when the Fotufilm catalog is empty.
         final boolean hasFotu = fotuStocks != null && !fotuStocks.isEmpty();
         engineSwitch.setVisibility(hasFotu ? View.VISIBLE : View.GONE);
@@ -2244,27 +2324,28 @@ public class CameraActivity extends Activity {
             evReadout.setText(manual ? "手动" : formatEvValue(ev));
         }
         // Zoom segmented: labels from the resolved lenses, selection from
-        // the stored ratio.
+        // the stored ratio. Front camera: a single disabled segment
+        // (one lens, no focal stops) -- the rear table and the stored
+        // ratio are left alone and come back on flip-back.
         if (zoomSwitch != null) {
-            if (retroLayout) {
-                zoomSwitch.setFocalStyle(true, zoomLabels);
-                zoomSwitch.setLabels(zoomRatioLabels());
-            } else {
-                zoomSwitch.setLabels(zoomLabels);
-            }
+            syncZoomSwitchLabels();
             int at = -1;
             // Phase 6: search the clamped value, not the raw stored one.
             // A legacy stored ratio the table no longer has (clipped
             // away, or sub-1x with no range) can never be found, and the
             // switch used to fall back to segment 0 -- the wrong lens.
             // clampZoom snaps to the table, so this always finds.
-            final float stored = clampZoom(CameraSettings.getZoomRatio(this));
-            for (int i = 0; i < zoomRatios.length; i++) {
-                if (Math.abs(zoomRatios[i] - stored) < 0.05f) at = i;
+            if (!frontFacing) {
+                final float stored =
+                        clampZoom(CameraSettings.getZoomRatio(this));
+                for (int i = 0; i < zoomRatios.length; i++) {
+                    if (Math.abs(zoomRatios[i] - stored) < 0.05f) at = i;
+                }
+                zoomSwitch.setSelected(at < 0 ? 0 : at);
+                syncZoomDisabledSegments();
             }
-            zoomSwitch.setSelected(at < 0 ? 0 : at);
-            syncZoomDisabledSegments();
         }
+        syncFlipButton();
         // Shutter-speed button: label from the stored speed.
         if (shutterSpeedButton != null) {
             shutterSpeedButton.setText(shutterSpeedText());
@@ -2291,7 +2372,7 @@ public class CameraActivity extends Activity {
      *  Four-segment design: no segment routes, so reachability is
      *  purely the HAL range (see segmentReachable). */
     private void syncZoomDisabledSegments() {
-        if (zoomSwitch == null) return;
+        if (zoomSwitch == null || frontFacing) return;
         final boolean[] disabled = new boolean[zoomRatios.length];
         final int anchor = anchorSegmentIndex();
         for (int i = 0; i < zoomRatios.length; i++) {
@@ -2300,9 +2381,92 @@ public class CameraActivity extends Activity {
         zoomSwitch.setDisabledSegments(disabled);
     }
 
+    /** The zoom switch's labels for the current facing and skin.
+     *  Rear: the focal table (ratio labels + mm sub-labels on the
+     *  retro presets, mm labels otherwise). Front: one disabled
+     *  segment naming the single front lens, in the same style --
+     *  the row keeps its shape and the rear table is untouched.
+     *  Called from syncAllControls and applyRetroLayout, so a skin
+     *  toggle mid-front-session cannot resurrect the rear labels. */
+    private void syncZoomSwitchLabels() {
+        if (zoomSwitch == null) return;
+        if (frontFacing) {
+            if (retroLayout) {
+                zoomSwitch.setFocalStyle(true, new String[]{"前置"});
+                zoomSwitch.setLabels(new String[]{"1×"});
+            } else {
+                zoomSwitch.setFocalStyle(false, null);
+                zoomSwitch.setLabels(new String[]{"前置 1×"});
+            }
+            zoomSwitch.setSelected(0);
+            zoomSwitch.setDisabledSegments(new boolean[]{true});
+            return;
+        }
+        if (retroLayout) {
+            zoomSwitch.setFocalStyle(true, zoomLabels);
+            zoomSwitch.setLabels(zoomRatioLabels());
+        } else {
+            zoomSwitch.setFocalStyle(false, null);
+            zoomSwitch.setLabels(zoomLabels);
+        }
+    }
+
+    /** The flip button's visibility and state: shown only when a
+     *  front camera distinct from the rear main camera exists,
+     *  dimmed while a flip is in flight or after the front camera
+     *  failed to open this visit (the tap then explains instead of
+     *  stacking a second open). The fill marks the front camera as
+     *  active, like MF's selected state. */
+    private void syncFlipButton() {
+        if (flipButton == null) return;
+        final boolean hasFront = frontId != null
+                && !frontId.equals(mainId);
+        flipButton.setVisibility(hasFront ? View.VISIBLE : View.GONE);
+        if (!hasFront) return;
+        flipButton.setAlpha(flipInFlight || frontOpenFailed ? 0.38f : 1f);
+        retintFlipButton();
+    }
+
+    /** Flip button colours for the current skin and facing: metal /
+     *  tonal at rest (rear), selected fill while the front camera
+     *  is active. */
+    private void retintFlipButton() {
+        if (flipButton == null) return;
+        if (theme.console2001) {
+            flipButton.setBackground(retroDrawable(
+                    frontFacing ? Console2001Drawable.SELECTED
+                            : Console2001Drawable.METAL, 8f));
+            flipButton.setTextColor(frontFacing
+                    ? theme.retroSelectedText() : theme.retroEngraved());
+            if (frontFacing) {
+                flipButton.setShadowLayer(dp(4f), 0f, 0f,
+                        theme.retroWayfinding());
+            } else {
+                flipButton.setShadowLayer(0f, 0f, 0f, 0);
+            }
+        } else {
+            final GradientDrawable bg = new GradientDrawable();
+            if (frontFacing) {
+                bg.setColor(theme.primaryContainer);
+                flipButton.setTextColor(theme.onPrimaryContainer);
+            } else {
+                bg.setColor(theme.surfaceContainer);
+                flipButton.setTextColor(theme.onSurface);
+            }
+            bg.setCornerRadius(dp(10));
+            flipButton.setBackground(bg);
+            flipButton.setShadowLayer(0f, 0f, 0f, 0);
+        }
+    }
+
     /** A tap on a greyed-out zoom segment: explain why this lens
      *  cannot be used here. */
     private void onDisabledZoomSegment(int i) {
+        if (frontFacing) {
+            Toast.makeText(getApplicationContext(),
+                    "前置镜头只有一个焦段", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String msg;
         if (zoomRatios != null && i >= 0 && i < zoomRatios.length
                 && zoomRatios[i] < 1f) {
@@ -2361,7 +2525,33 @@ public class CameraActivity extends Activity {
         refreshPreview();
     }
 
+    /** The flash choice the slider shows and the still obeys: the
+     *  stored rear choice, except on a front camera without a flash
+     *  unit, where the session-only screen-fill choice stands in --
+     *  so flipping back restores the rear flash state exactly. */
+    private int effectiveFlashMode() {
+        if (frontFacing && !hasFlash) return frontFlashMode;
+        return CameraSettings.getFlash(this);
+    }
+
     private void setFlash(int flash) {
+        if (flipInFlight) {
+            // Caps still describe the previous facing until the new
+            // camera opens; a flash tap now could write the rear
+            // stored choice from the front side (or vice versa).
+            Toast.makeText(getApplicationContext(),
+                    "相机正在切换，稍等一下", Toast.LENGTH_SHORT).show();
+            syncAllControls();
+            return;
+        }
+        if (frontFacing && !hasFlash) {
+            // No front flash unit: the slider drives the screen fill
+            // light. The stored rear choice is not touched.
+            frontFlashMode = flash;
+            invalidateMetering();
+            syncAllControls();
+            return;
+        }
         if (!hasFlash) {
             Toast.makeText(getApplicationContext(), "这台设备没有闪光灯。",
                     Toast.LENGTH_SHORT).show();
@@ -2496,6 +2686,13 @@ public class CameraActivity extends Activity {
      *  is refused: the shot in flight must keep the ratio it started
      *  with. */
     private void setZoomRatio(float ratio) {
+        if (frontFacing) {
+            // One front lens, no focal segments: the segment is
+            // disabled in the UI, and this guard keeps any other
+            // caller from writing the rear stored ratio from here.
+            syncAllControls();
+            return;
+        }
         if (rendering) {
             Toast.makeText(getApplicationContext(), "拍摄中，稍后再切镜头",
                     Toast.LENGTH_SHORT).show();
@@ -2600,6 +2797,10 @@ public class CameraActivity extends Activity {
      *  entry to an out-of-range ratio is the same as to its clamped
      *  value. */
     private float clampZoom(float ratio) {
+        // Front camera: a single lens at its native ratio. The rear
+        // table and HAL range must not snap the front shot (or the
+        // stored rear ratio) to a rear segment.
+        if (frontFacing) return 1f;
         float lo = 1f;
         float hi = maxZoom > 1f ? maxZoom : 1f;
         if (zoomRatioRange != null) {
@@ -2923,12 +3124,9 @@ public class CameraActivity extends Activity {
         if (zoomRowView != null) setLp(zoomRowView, -1, dp(retro ? 42 : 30));
         if (zoomSwitch != null) {
             setLp(zoomSwitch, 0, dp(retro ? 42 : 30));
-            zoomSwitch.setFocalStyle(retro, retro ? zoomLabels : null);
-            if (retro) {
-                zoomSwitch.setLabels(zoomRatioLabels());
-            } else {
-                zoomSwitch.setLabels(zoomLabels);
-            }
+            // Front-aware: a skin toggle on the front camera keeps
+            // the single front segment, never the rear table.
+            syncZoomSwitchLabels();
         }
         if (shutterSpeedButton != null) {
             setLp(shutterSpeedButton, retro ? dp(72) : -2,
@@ -2941,6 +3139,11 @@ public class CameraActivity extends Activity {
         }
         if (focusButton != null) {
             setLp(focusButton, retro ? dp(44) : -2, dp(retro ? 42 : 30));
+        }
+        if (flipButton != null) {
+            setLp(flipButton, dp(retro ? 44 : 40), dp(retro ? 42 : 30));
+            flipButton.setTextSize(retro ? 15 : 14);
+            retintFlipButton();
         }
         // Deck.
         if (deckView != null) setLp(deckView, -1, dp(retro ? 78 : 68));
@@ -2987,7 +3190,8 @@ public class CameraActivity extends Activity {
         if (!retroLayout) return;
         final int sel = zoomSwitch != null ? zoomSwitch.getSelected() : -1;
         if (hudMm != null) {
-            hudMm.setText(sel >= 0 && sel < zoomLabels.length
+            hudMm.setText(frontFacing ? "前置"
+                    : sel >= 0 && sel < zoomLabels.length
                     ? zoomLabels[sel] : "");
         }
         final String film = realisticMode && currentRoll != null
@@ -3105,6 +3309,7 @@ public class CameraActivity extends Activity {
             }
         }
         if (mfSlider != null) mfSlider.setTheme(theme);
+        retintFlipButton();
         if (mfDistanceLabel != null) retintLedReadout(mfDistanceLabel);
         if (overlayView != null) overlayView.setTheme(theme);
         if (previewWindow != null) previewWindow.setTheme(theme);
@@ -4735,19 +4940,40 @@ public class CameraActivity extends Activity {
             String firstId = null;
             String main = null;
             int mainNum = Integer.MAX_VALUE;
+            String front = null;
+            int frontNum = Integer.MAX_VALUE;
             for (String id : ids) {
                 if (firstId == null) firstId = id;
                 final CameraCharacteristics c = manager.getCameraCharacteristics(id);
                 final Integer facing = c.get(CameraCharacteristics.LENS_FACING);
-                if (facing == null
-                        || facing != CameraCharacteristics.LENS_FACING_BACK) continue;
+                if (facing == null) continue;
                 final int num = parseCameraId(id);
+                if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+                    // The front camera: lowest numeric front id, the
+                    // same CDD-primary rule the rear main camera
+                    // follows. No vendor ids, no physical routing.
+                    if (front == null || num < frontNum) {
+                        front = id;
+                        frontNum = num;
+                    }
+                    continue;
+                }
+                if (facing != CameraCharacteristics.LENS_FACING_BACK) continue;
                 if (main == null || num < mainNum) {
                     main = id;
                     mainNum = num;
                 }
             }
+            frontId = front;
             mainId = main != null ? main : firstId;
+            if (main == null && front != null && front.equals(mainId)) {
+                // No rear camera at all: the only camera is the front
+                // one, so the page opens on it (mirrored preview,
+                // front orientation) and the flip button stays hidden
+                // -- there is no rear to flip to. The cold-start
+                // rear default applies whenever a rear camera exists.
+                frontFacing = true;
+            }
             if (mainId != null) {
                 // Every rear physical lens contributes its 35 mm
                 // equivalent focal: the logical camera's own list first,
@@ -5147,6 +5373,7 @@ public class CameraActivity extends Activity {
             all.append(']');
             lensDiag(all.toString());
             lensDiag("mainId=" + mainId);
+            lensDiag("frontId=" + frontId);
             if (manager != null && ids != null) {
                 for (String id : ids) {
                     try {
@@ -5508,6 +5735,7 @@ public class CameraActivity extends Activity {
      *  null / false, and syncAllControls hides the control that
      *  needs it -- a phone that cannot do something never offers it. */
     private void readCaps(CameraManager manager, String cameraId) {
+        Integer capsFacing = null;
         evRange = null;
         evStep = null;
         hasFlash = false;
@@ -5524,6 +5752,7 @@ public class CameraActivity extends Activity {
         if (manager == null || cameraId == null) return;
         try {
             final CameraCharacteristics c = manager.getCameraCharacteristics(cameraId);
+            capsFacing = c.get(CameraCharacteristics.LENS_FACING);
             evRange = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
             evStep = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
             final Boolean flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
@@ -5577,11 +5806,14 @@ public class CameraActivity extends Activity {
                 zoomRatioRange = null;
             }
         }
-        if (!hasFlash) {
+        if (!hasFlash && capsFacing != null
+                && capsFacing == CameraCharacteristics.LENS_FACING_BACK) {
             // A logical multi-camera sometimes reports no flash while
             // one of its physical lenses has one; scan the rear
             // cameras before concluding there is no flash (build #36:
-            // the flash button silently did nothing).
+            // the flash button silently did nothing). Rear only: a
+            // front camera must not inherit the rear flash -- its
+            // flash choice drives the screen fill light instead.
             hasFlash = anyRearCameraHasFlash(manager);
         }
     }
@@ -5615,6 +5847,10 @@ public class CameraActivity extends Activity {
      *  manually. Prefers the per-ratio value; falls back to the
      *  logical camera's value when the ratio table is unavailable. */
     private float currentMinFocus() {
+        // Front camera: its own minimum focus distance from readCaps
+        // (<= 0 on the usual fixed-focus front lens, which disables
+        // MF gracefully). The rear per-ratio table does not apply.
+        if (frontFacing) return minFocusDistance;
         if (zoomMinFocus != null && zoomRatios != null) {
             // Phase 6: the clamped value (see syncAllControls) -- a
             // legacy stored ratio the table no longer has must still
@@ -5710,7 +5946,16 @@ public class CameraActivity extends Activity {
             b.set(CaptureRequest.CONTROL_AE_REGIONS, tapFocusRegions);
         } else {
             final int af = continuousPictureAfMode();
-            if (af >= 0) b.set(CaptureRequest.CONTROL_AF_MODE, af);
+            if (af >= 0) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, af);
+            } else {
+                // No continuous or auto AF on this lens (the usual
+                // fixed-focus front camera): say OFF explicitly
+                // instead of inheriting the template's AF mode,
+                // which this HAL may not offer at all.
+                b.set(CaptureRequest.CONTROL_AF_MODE,
+                        CameraMetadata.CONTROL_AF_MODE_OFF);
+            }
         }
         if (forStill && captureStillRaw) {
             // A DNG is a full-sensor frame: no zoom control at all. A
@@ -5722,6 +5967,10 @@ public class CameraActivity extends Activity {
             // Phase 6: the fallback still shoots at 1x with no zoom
             // control at all -- the HAL refused the full-size still,
             // and the size and the lens switch are both suspects.
+        } else if (frontFacing) {
+            // Front camera: a single lens at its native ratio -- no
+            // zoom control at all, so a front HAL whose zoom range
+            // starts above 1x cannot crop the selfie unasked.
         } else if (zoomRatioRange != null) {
             // API 30+: let the HAL do the zoom, including below 1x --
             // it switches to the ultra-wide physical lens itself. A crop
@@ -5760,10 +6009,22 @@ public class CameraActivity extends Activity {
             // preview. AUTO fires like ON here -- there is no metering
             // to decide with, and OFF still means off.
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
-            final long exposure = shutterNs != CameraSettings.SHUTTER_AUTO
+            // Clamp to THIS camera's ranges: a stored manual value
+            // the rear sensor accepts can sit outside the front
+            // sensor's range, and an out-of-range sensitivity or
+            // exposure time is a rejected request on some HALs.
+            long exposure = shutterNs != CameraSettings.SHUTTER_AUTO
                     ? shutterNs : CameraSettings.DEFAULT_MANUAL_EXPOSURE_NS;
-            final int sensitivity = iso != CameraSettings.ISO_AUTO
+            if (exposureRange != null) {
+                exposure = Math.max(exposureRange.getLower(),
+                        Math.min(exposureRange.getUpper(), exposure));
+            }
+            int sensitivity = iso != CameraSettings.ISO_AUTO
                     ? iso : CameraSettings.DEFAULT_MANUAL_ISO;
+            if (isoRange != null) {
+                sensitivity = Math.max(isoRange.getLower(),
+                        Math.min(isoRange.getUpper(), sensitivity));
+            }
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
             b.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity);
             b.set(CaptureRequest.SENSOR_FRAME_DURATION,
@@ -5879,6 +6140,11 @@ public class CameraActivity extends Activity {
      *  capped values honour them without re-applying them here.
      *  Returns null when the override would change nothing. */
     private long[] cappedAutoExposure() {
+        // Under the screen fill light the HAL must meter freely:
+        // capped values metered in the dark would blow out the lit
+        // front still. The preview re-issues AE-on when the fill
+        // rises (see takePicture), and the still inherits it.
+        if (screenFillActive) return null;
         if (lastMeteredIso <= DARK_ISO_TRIGGER || lastMeteredExposureNs <= 0) {
             return null;
         }
@@ -6058,7 +6324,12 @@ public class CameraActivity extends Activity {
         if (captureSession == null || cameraDevice == null
                 || previewSurface == null || activeArray == null
                 || previewSize == null || previewView == null) return;
-        if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL) {
+        if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL
+                && canManualFocus()) {
+            // MF is in effect on this lens: the tap returns to AF.
+            // On a fixed-focus front lens the stored MF is inert
+            // (see syncFocusControls) and must not be rewritten --
+            // flipping back to the rear restores it.
             setFocusMode(CameraSettings.FOCUS_AUTO);
             Toast.makeText(getApplicationContext(), "已切回自动对焦",
                     Toast.LENGTH_SHORT).show();
@@ -6089,10 +6360,15 @@ public class CameraActivity extends Activity {
     private MeteringRectangle[] focusRectForTap(float x, float y) {
         final Rect crop = currentCropRect();
         if (crop == null || crop.width() <= 0 || crop.height() <= 0) return null;
-        final float fx = Math.max(0f, Math.min(1f,
+        float fx = Math.max(0f, Math.min(1f,
                 x / Math.max(1, previewView.getWidth())));
         final float fy = Math.max(0f, Math.min(1f,
                 y / Math.max(1, previewView.getHeight())));
+        // The front preview is mirrored (see
+        // configurePreviewTransform): what the user taps on the
+        // left of the glass is on the sensor's right, so the tap
+        // fraction inverts before the rotation mapping.
+        if (frontFacing) fx = 1f - fx;
         final int rot = previewRotationDeg();
         final float sfx;
         final float sfy;
@@ -6343,8 +6619,12 @@ public class CameraActivity extends Activity {
         // A lens change can strand MF on a fixed-focus lens: fall back
         // to AF (with a toast) instead of offering a dead slider. The
         // pref is written directly, not through setFocusMode, so this
-        // does not recurse into syncAllControls.
-        if (mf && !mfSupported) {
+        // does not recurse into syncAllControls. Front camera
+        // exception: the stored MF belongs to the rear lens and is
+        // restored on flip-back, so here it is only inert -- the
+        // button and slider hide, the pref is not rewritten, and no
+        // toast nags on every flip.
+        if (mf && !mfSupported && !frontFacing) {
             CameraSettings.setFocusMode(this, CameraSettings.FOCUS_AUTO);
             tapFocusRegions = null;
             Toast.makeText(getApplicationContext(),
@@ -6352,7 +6632,8 @@ public class CameraActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
             refreshPreview();
         }
-        final boolean isMf = CameraSettings.getFocusMode(this)
+        final boolean isMf = mfSupported
+                && CameraSettings.getFocusMode(this)
                 == CameraSettings.FOCUS_MANUAL;
         focusButton.setVisibility(mfSupported ? View.VISIBLE : View.GONE);
         focusButton.setText(isMf ? "MF" : "AF");
@@ -7006,6 +7287,162 @@ public class CameraActivity extends Activity {
             };
     }
 
+    /** Flip between the rear main camera and the front camera.
+     *  Session-only: nothing is persisted, a cold start opens the
+     *  rear, and the rear zoom ratio / flash choice / focus mode in
+     *  CameraSettings are never written from the front side, so
+     *  flipping back restores them exactly. The device closes and
+     *  reopens cleanly through the same closeCamera/startCamera
+     *  path onPause/onResume use (generations retire every stale
+     *  callback); the same CAMERA permission covers both facings.
+     *  Guards: no front camera, a shot in flight (capture or the
+     *  non-realistic render -- developing a roll happens on the
+     *  darkroom page, never under this button), a flip or open
+     *  already in flight, and a front camera that already failed
+     *  this visit all refuse with a toast instead of stacking
+     *  opens. Runs on the UI thread. */
+    private void toggleFacing() {
+        if (frontId == null || frontId.equals(mainId)) {
+            Toast.makeText(getApplicationContext(),
+                    "这台设备没有前置摄像头。", Toast.LENGTH_SHORT).show();
+            syncAllControls();
+            return;
+        }
+        if (rendering) {
+            Toast.makeText(getApplicationContext(),
+                    "拍摄中，稍后再切换前后置", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (flipInFlight || cameraOpening) {
+            Toast.makeText(getApplicationContext(),
+                    "相机正在切换，稍等一下", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!frontFacing && frontOpenFailed) {
+            Toast.makeText(getApplicationContext(),
+                    "前置摄像头这次打不开，先用后置吧。",
+                    Toast.LENGTH_SHORT).show();
+            syncAllControls();
+            return;
+        }
+        buzz(15);
+        frontFacing = !frontFacing;
+        // Front shoots at its native ratio; the rear ratio comes
+        // back from the stored value (clampZoom is rear-aware again
+        // once frontFacing is false). The stored ratio itself is
+        // only ever written on the rear side.
+        zoomFactor = frontFacing ? 1f
+                : clampZoom(CameraSettings.getZoomRatio(this));
+        pendingZoomRatio = Float.NaN;
+        hideScreenFill();
+        if (!permissionGranted) {
+            // No camera to reopen yet: the facing is remembered for
+            // this session and the permission grant opens it.
+            syncAllControls();
+            return;
+        }
+        flipInFlight = true;
+        final int generation = ++flipGeneration;
+        closeCamera();
+        syncAllControls();
+        // Safety net: if neither onConfigured nor a failure ever
+        // lands (a HAL that swallows the open), the flip lock must
+        // not brick the button for the rest of the visit.
+        mainHandler.postDelayed(() -> {
+            if (flipGeneration == generation && flipInFlight) {
+                flipInFlight = false;
+                if (!isFinishing() && !isDestroyed()) {
+                    syncAllControls();
+                }
+            }
+        }, 4000);
+        if (resumed) {
+            startCameraWhenReady();
+        } else {
+            flipInFlight = false;
+        }
+        syncAllControls();
+    }
+
+    /** The front camera could not open or configure: fall back to
+     *  the rear camera instead of finishing the page, and remember
+     *  the failure for this visit so the flip button refuses rather
+     *  than looping. UI thread only; a shot in flight keeps the old
+     *  behaviour (the caller checks rendering). */
+    private void fallbackToRear(String message) {
+        frontOpenFailed = true;
+        frontFacing = false;
+        zoomFactor = clampZoom(CameraSettings.getZoomRatio(this));
+        pendingZoomRatio = Float.NaN;
+        hideScreenFill();
+        Toast.makeText(getApplicationContext(), message,
+                Toast.LENGTH_LONG).show();
+        flipInFlight = true;
+        final int generation = ++flipGeneration;
+        closeCamera();
+        mainHandler.postDelayed(() -> {
+            if (flipGeneration == generation && flipInFlight) {
+                flipInFlight = false;
+                if (!isFinishing() && !isDestroyed()) {
+                    syncAllControls();
+                }
+            }
+        }, 4000);
+        if (resumed && permissionGranted && !isFinishing()
+                && !isDestroyed()) {
+            startCameraWhenReady();
+        } else {
+            flipInFlight = false;
+        }
+        syncAllControls();
+    }
+
+    /** True when this front still takes the screen fill light: no
+     *  front flash unit, and the front flash choice is ON, or AUTO
+     *  in a dark scene (the HAL last metered past the dark-ISO
+     *  trigger, or has not metered yet -- a first shot in the dark
+     *  gets the fill rather than a black frame). */
+    private boolean needsScreenFill() {
+        if (!frontFacing || hasFlash) return false;
+        if (frontFlashMode == CameraSettings.FLASH_ON) return true;
+        return frontFlashMode == CameraSettings.FLASH_AUTO
+                && (lastMeteredIso < 0
+                || lastMeteredIso > DARK_ISO_TRIGGER);
+    }
+
+    /** Raise the screen fill light: full-screen white at full window
+     *  brightness. UI thread only. */
+    private void showScreenFill() {
+        screenFillActive = true;
+        try {
+            final android.view.WindowManager.LayoutParams attrs =
+                    getWindow().getAttributes();
+            savedScreenBrightness = attrs.screenBrightness;
+            attrs.screenBrightness = 1f;
+            getWindow().setAttributes(attrs);
+        } catch (Throwable ignored) {
+        }
+        if (screenFillView != null) screenFillView.setAlpha(1f);
+    }
+
+    /** Drop the screen fill light and restore the window
+     *  brightness. Safe from any thread (posts to the UI thread)
+     *  and idempotent, so every capture exit can call it. */
+    private void hideScreenFill() {
+        if (!screenFillActive) return;
+        screenFillActive = false;
+        runOnUiThread(() -> {
+            if (screenFillView != null) screenFillView.setAlpha(0f);
+            try {
+                final android.view.WindowManager.LayoutParams attrs =
+                        getWindow().getAttributes();
+                attrs.screenBrightness = savedScreenBrightness;
+                getWindow().setAttributes(attrs);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     private void startCamera() {
         if (cameraDevice != null || cameraOpening || !permissionGranted) return;
         syncAllControls();
@@ -7013,10 +7450,19 @@ public class CameraActivity extends Activity {
         try {
             final CameraManager manager =
                     (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-            // Material You: one logical rear camera (the CDD primary,
-            // lowest numeric rear id, resolved in resolveZoomLenses).
-            // Zoom is a crop on this camera, never a camera switch.
-            final String cameraId = mainId;
+            // One logical rear camera (the CDD primary, lowest
+            // numeric rear id) or, after a flip, the front camera
+            // (lowest numeric front id) -- both resolved in
+            // resolveZoomLenses. Rear zoom is a HAL ratio on the
+            // logical camera, never a physical-lens switch; the
+            // front camera is a plain single lens.
+            if (frontFacing && frontId == null) {
+                // The front camera vanished from the enumeration
+                // (HAL crash recovery): open the rear instead of
+                // stranding the page on a facing with no camera.
+                frontFacing = false;
+            }
+            final String cameraId = frontFacing ? frontId : mainId;
             if (cameraId == null) {
                 // fix108: a delayed enumeration retry is still
                 // outstanding (the camera service may just be
@@ -7028,12 +7474,18 @@ public class CameraActivity extends Activity {
                 showErrorAndFinish("这台设备没有摄像头。");
                 return;
             }
-            zoomFactor = clampZoom(CameraSettings.getZoomRatio(this));
-            // Phase 6: write the clamped value back. The stored ratio
-            // used to keep a value the HAL never applied (a 5x the
-            // range clipped to 4x, a 0.6x with no range), so the next
-            // launch, the editor and the shot disagreed about the lens.
-            CameraSettings.setZoomRatio(this, zoomFactor);
+            if (frontFacing) {
+                // Native ratio only; the stored rear ratio is not
+                // read, clamped or written from the front side.
+                zoomFactor = 1f;
+            } else {
+                zoomFactor = clampZoom(CameraSettings.getZoomRatio(this));
+                // Phase 6: write the clamped value back. The stored ratio
+                // used to keep a value the HAL never applied (a 5x the
+                // range clipped to 4x, a 0.6x with no range), so the next
+                // launch, the editor and the shot disagreed about the lens.
+                CameraSettings.setZoomRatio(this, zoomFactor);
+            }
             // Four-segment design: the camera always opens as the
             // plain logical camera -- no physical routing, no direct
             // open. The focal segments are only zoom ratios; the HAL
@@ -7046,18 +7498,44 @@ public class CameraActivity extends Activity {
             sensorOrientation = sensor == null ? 0 : sensor;
             applyLensCaps(characteristics);
             if (!buildStillReaders(characteristics)) {
-                showErrorAndFinish("这台设备没有可用的相机输出。");
+                if (frontFacing) {
+                    // No usable front output (no stream map / still
+                    // size): back to the rear camera, not off the
+                    // page. captureRaw follows buildStillReaders, so
+                    // a front camera without RAW simply built a JPEG
+                    // reader above -- the latent is JPEG and the
+                    // render path is unchanged.
+                    fallbackToRear("前置摄像头没有可用的输出，已切回后置。");
+                } else {
+                    flipInFlight = false;
+                    showErrorAndFinish("这台设备没有可用的相机输出。");
+                }
                 return;
             }
+            // Caps now describe the camera being opened: re-sync so
+            // flash/MF/EV/segment state is right before the first
+            // preview frame, not only after onConfigured.
+            syncAllControls();
             cameraOpening = true;
-            manager.openCamera(cameraId, newDeviceCallback(++deviceGeneration),
+            manager.openCamera(cameraId,
+                    newDeviceCallback(++deviceGeneration, frontFacing),
                     cameraHandler);
         } catch (CameraAccessException e) {
             cameraOpening = false;
-            showErrorAndFinish("相机打不开：" + e.getMessage());
+            if (frontFacing && !rendering) {
+                fallbackToRear("前置摄像头打不开，已切回后置。");
+            } else {
+                flipInFlight = false;
+                showErrorAndFinish("相机打不开：" + e.getMessage());
+            }
         } catch (Throwable t) {
             cameraOpening = false;
-            showErrorAndFinish("相机出错：" + t.getMessage());
+            if (frontFacing && !rendering) {
+                fallbackToRear("前置摄像头出错，已切回后置。");
+            } else {
+                flipInFlight = false;
+                showErrorAndFinish("相机出错：" + t.getMessage());
+            }
         }
     }
 
@@ -7188,6 +7666,17 @@ public class CameraActivity extends Activity {
         } else if (rotation == Surface.ROTATION_180) {
             matrix.postRotate(180, cx, cy);
         }
+        if (frontFacing) {
+            // Selfie preview mirrors like a mirror (the captured
+            // still is NOT mirrored -- JPEG_ORIENTATION only rotates,
+            // see jpegOrientation). postScale applies in view space,
+            // after the display-rotation correction above, so the
+            // displayed picture flips horizontally at any rotation.
+            // Rebuilt on every createSession, so a flip re-mirrors
+            // or un-mirrors with the new session; a skin toggle does
+            // not touch the transform and cannot lose it.
+            matrix.postScale(-1f, 1f, cx, cy);
+        }
         previewView.setTransform(matrix);
     }
 
@@ -7209,7 +7698,7 @@ public class CameraActivity extends Activity {
      *  device this page never owned (or no longer owns) is dropped
      *  even if the generation somehow matches. */
     private CameraDevice.StateCallback newDeviceCallback(
-            final int generation) {
+            final int generation, final boolean facingFront) {
         return new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
@@ -7250,6 +7739,16 @@ public class CameraActivity extends Activity {
                     if (generation != deviceGeneration
                             || camera != cameraDevice) return;
                     cameraOpening = false;
+                    if (facingFront && frontFacing && !rendering) {
+                        // Front device died outside a shot: fall back
+                        // to the rear camera instead of leaving the
+                        // page. (Mid-shot keeps the old finish: the
+                        // still in flight owns the session.)
+                        runOnUiThread(() -> fallbackToRear(
+                                "前置摄像头已断开，已切回后置。"));
+                        return;
+                    }
+                    flipInFlight = false;
                     closeCamera();
                     showErrorAndFinish("相机已断开。");
                 }
@@ -7262,6 +7761,13 @@ public class CameraActivity extends Activity {
                     if (generation != deviceGeneration
                             || camera != cameraDevice) return;
                     cameraOpening = false;
+                    if (facingFront && frontFacing && !rendering) {
+                        runOnUiThread(() -> fallbackToRear(
+                                "前置摄像头出错（" + error
+                                        + "），已切回后置。"));
+                        return;
+                    }
+                    flipInFlight = false;
                     closeCamera();
                     showErrorAndFinish("相机出错（" + error + "）。");
                 }
@@ -7333,7 +7839,13 @@ public class CameraActivity extends Activity {
             // configuring lock -- otherwise a later segment tap would
             // queue forever against a session that never settles.
             sessionConfiguring = false;
-            showErrorAndFinish("相机打不开：" + e.getMessage());
+            if (frontFacing && !rendering) {
+                runOnUiThread(() -> fallbackToRear(
+                        "前置摄像头打不开，已切回后置。"));
+            } else {
+                flipInFlight = false;
+                showErrorAndFinish("相机打不开：" + e.getMessage());
+            }
         } catch (RuntimeException e) {
             // Phase 6 (v1 audit S-12): createCaptureSession can also
             // throw unchecked -- an IllegalArgumentException for a
@@ -7349,7 +7861,13 @@ public class CameraActivity extends Activity {
             // catch here would invite exactly that mistake in a
             // later edit.
             sessionConfiguring = false;
-            showErrorAndFinish("相机打不开：" + e.getMessage());
+            if (frontFacing && !rendering) {
+                runOnUiThread(() -> fallbackToRear(
+                        "前置摄像头打不开，已切回后置。"));
+            } else {
+                flipInFlight = false;
+                showErrorAndFinish("相机打不开：" + e.getMessage());
+            }
         }
     }
 
@@ -7401,6 +7919,9 @@ public class CameraActivity extends Activity {
                 // re-register the level sensor on a dead page.
                 mainHandler.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
+                    // The flip (if any) has landed: the new facing's
+                    // preview is running, so the next flip may go.
+                    flipInFlight = false;
                     // fix108: a segment tap queued while this session
                     // was configuring -- apply the latest target
                     // BEFORE syncing the controls, so the segment UI
@@ -7433,7 +7954,13 @@ public class CameraActivity extends Activity {
                     return;
                 }
                 sessionConfiguring = false;
-                showErrorAndFinish("相机预览配置失败。");
+                if (frontFacing && !rendering) {
+                    runOnUiThread(() -> fallbackToRear(
+                            "前置摄像头预览配置失败，已切回后置。"));
+                } else {
+                    flipInFlight = false;
+                    showErrorAndFinish("相机预览配置失败。");
+                }
             }
         };
     }
@@ -7536,6 +8063,9 @@ public class CameraActivity extends Activity {
 
     private void closeCamera() {
         cameraOpening = false;
+        // The fill light belongs to the open camera's still; never
+        // leave the window at full brightness behind a closed one.
+        hideScreenFill();
         // fix108: retire every in-flight session build -- a
         // configure callback landing after this close is stale and
         // must not touch captureSession or start a preview.
@@ -7672,12 +8202,36 @@ public class CameraActivity extends Activity {
                         "phase1-capture-" + System.currentTimeMillis()
                         + (captureStillRaw ? ".dng" : ".jpg"));
             }
-            // Material You: flash needs an AE precapture metering pass
-            // before the still, or the flash never fires (build #36 bug:
-            // the AE mode was set on the request, but no precapture ever
-            // ran, so the HAL never metered for flash). Manual exposure
-            // has no AE and no flash by design.
-            if (needsFlashPrecapture()) {
+            if (needsScreenFill()) {
+                // Front flash without a flash unit: raise the screen
+                // fill light, re-issue the preview AE-on under it
+                // (the capped exposure stands down while the fill is
+                // up), give the HAL ~400 ms to meter the lit scene,
+                // then take the still on the same session. The fill
+                // drops in onCaptured / reportCaptureFailure, and a
+                // fallback-still rebuild keeps it up for the retry.
+                // A flip cannot intervene: rendering blocks it.
+                showScreenFill();
+                refreshPreview();
+                mainHandler.postDelayed(() -> {
+                    if (!rendering || isFinishing() || isDestroyed()) {
+                        hideScreenFill();
+                        return;
+                    }
+                    if (cameraDevice == null
+                            || captureSession != session) {
+                        hideScreenFill();
+                        reportCaptureFailure("拍摄失败：相机已关闭。");
+                        return;
+                    }
+                    doStillCapture(session);
+                }, 400);
+            } else if (needsFlashPrecapture()) {
+                // Material You: flash needs an AE precapture metering pass
+                // before the still, or the flash never fires (build #36 bug:
+                // the AE mode was set on the request, but no precapture ever
+                // ran, so the HAL never metered for flash). Manual exposure
+                // has no AE and no flash by design.
                 runFlashPrecapture(session);
             } else {
                 doStillCapture(session);
@@ -7967,6 +8521,22 @@ public class CameraActivity extends Activity {
      *  (360 - bucket) mapping is backwards -- flip it. */
     private int jpegOrientation() {
         final int displayDeg = (360 - deviceOrientationBucket) % 360;
+        if (frontFacing) {
+            // Front camera: the rotation sense flips with the
+            // mirror, so the angles add instead of subtract --
+            // (sensorOrientation + deviceRotation) % 360, where
+            // deviceRotation is the display rotation above. Hand-
+            // checked with a typical front sensorOrientation of
+            // 270: portrait (display 0) -> 270; landscape top-to-
+            // right (bucket 270, display 90) -> 0; upside-down
+            // (display 180) -> 90; landscape top-to-left (bucket
+            // 90, display 270) -> 180. Rotation only, never a
+            // mirror: the captured still is not mirrored, unlike
+            // the preview. The DNG tag derives from this same
+            // value (dngOrientationFor), so a front RAW still --
+            // on the rare front camera that offers one -- agrees.
+            return (sensorOrientation + displayDeg) % 360;
+        }
         final int rotation;
         switch (displayDeg) {
             case 90: rotation = Surface.ROTATION_90; break;
@@ -8112,7 +8682,9 @@ public class CameraActivity extends Activity {
                     // silently staying on the main lens because the
                     // telephoto cannot take that size.
                     final ImageReader sr = stillReader();
-                    lensDiag("still zoom=" + lensDiagZoomLabel(zoomFactor)
+                    lensDiag("still facing="
+                            + (frontFacing ? "FRONT" : "BACK")
+                            + " zoom=" + lensDiagZoomLabel(zoomFactor)
                             + " ratio=" + zoomFactor
                             + " target=" + lensDiagTargetId(zoomFactor)
                             + " active=" + lensDiagActiveId(result)
@@ -8223,6 +8795,11 @@ public class CameraActivity extends Activity {
     }
 
     private void onCaptured(final File capture) {
+        // The still has landed: drop the screen fill light (a no-op
+        // on the rear camera) and re-issue the preview so the capped
+        // exposure can re-engage in the dark. Realistic rolls shoot
+        // front exactly like rear -- the frame records the same way.
+        hideScreenFill();
         if (realisticMode) {
             // Blind shooting: record the frame, buzz + click, and stop.
             // No render, no album, no preview popup -- the original stays
@@ -8233,6 +8810,7 @@ public class CameraActivity extends Activity {
                 runOnUiThread(() -> {
                     rendering = false;
                     shutterView.setEnabled(true);
+                    refreshPreview();
                     refreshRollUi();
                 });
             } catch (Throwable t) {
@@ -8292,6 +8870,7 @@ public class CameraActivity extends Activity {
     }
 
     private void reportCaptureFailure(final String message) {
+        hideScreenFill();
         runOnUiThread(() -> {
             // Phase 6: a failed shot on the fallback session must not
             // leave the preview-size session in place for the next
