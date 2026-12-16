@@ -194,9 +194,9 @@ public class CameraActivity extends Activity {
     private TactileFlashSliderView flashSlider;
     private TactileEngineSwitchView engineSwitch;
     private M3SegmentedView zoomSwitch;
-    /** Front/rear flip button: circular overlay at the viewfinder
-     *  top-right (below the retro count HUD), out of the focal row so
-     *  segment buttons keep their full width. GONE until
+    /** Front/rear flip button: sits in the focal row beside the
+     *  shutter-speed rectangle, whose width is squeezed to make
+     *  room so the segment buttons keep their width. GONE until
      *  resolveZoomLenses finds a front camera distinct from rear. */
     private TextView flipButton;
     /** Full-screen white fill-light overlay for front shots with the
@@ -1235,7 +1235,8 @@ public class CameraActivity extends Activity {
         shutterSpeedButton.setTextSize(11);
         shutterSpeedButton.setTypeface(null, android.graphics.Typeface.BOLD);
         shutterSpeedButton.setGravity(Gravity.CENTER);
-        shutterSpeedButton.setPadding(dp(11), 0, dp(11), 0);
+        shutterSpeedButton.setPadding(dp(2), 0, dp(2), 0);
+        shutterSpeedButton.setSingleLine(true);
         shutterSpeedButton.setFontFeatureSettings("tnum");
         shutterSpeedButton.setTextColor(theme.onSurface);
         final GradientDrawable speedBg = new GradientDrawable();
@@ -1247,10 +1248,39 @@ public class CameraActivity extends Activity {
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
             cycleShutterSpeed();
         });
+        // Squeezed from wrap-content (~64dp) to 50dp: the freed
+        // width is the flip button's slot beside it, so the focal
+        // segments are not the ones paying for it.
         final LinearLayout.LayoutParams speedLp =
-                new LinearLayout.LayoutParams(-2, dp(30));
-        speedLp.leftMargin = dp(8);
+                new LinearLayout.LayoutParams(dp(50), dp(30));
+        speedLp.leftMargin = dp(6);
         zoomRow.addView(shutterSpeedButton, speedLp);
+        // Front/rear flip: beside the shutter-speed rectangle in
+        // the focal row. GONE until a front camera is resolved
+        // (syncAllControls shows it and squeezes the speed button;
+        // with no front camera the speed button takes its full
+        // width back).
+        flipButton = new TextView(this);
+        flipButton.setText("\u21c4");
+        flipButton.setTextSize(14);
+        flipButton.setTypeface(null, android.graphics.Typeface.BOLD);
+        flipButton.setGravity(Gravity.CENTER);
+        flipButton.setContentDescription("前置/后置切换");
+        flipButton.setTextColor(theme.onSurface);
+        final GradientDrawable flipBg = new GradientDrawable();
+        flipBg.setColor(theme.surfaceContainer);
+        flipBg.setCornerRadius(dp(10));
+        flipButton.setBackground(flipBg);
+        flipButton.setVisibility(View.GONE);
+        flipButton.setOnClickListener(v -> {
+            v.performHapticFeedback(
+                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleFacing();
+        });
+        final LinearLayout.LayoutParams flipLp =
+                new LinearLayout.LayoutParams(dp(32), dp(30));
+        flipLp.leftMargin = dp(6);
+        zoomRow.addView(flipButton, flipLp);
         // AF/MF toggle: the same 30dp tonal button as the shutter-speed
         // button, at the row's right end. Hidden when the current lens
         // cannot focus manually (see syncFocusControls).
@@ -1259,7 +1289,7 @@ public class CameraActivity extends Activity {
         focusButton.setTextSize(11);
         focusButton.setTypeface(null, android.graphics.Typeface.BOLD);
         focusButton.setGravity(Gravity.CENTER);
-        focusButton.setPadding(dp(11), 0, dp(11), 0);
+        focusButton.setPadding(dp(8), 0, dp(8), 0);
         focusButton.setTextColor(theme.onSurface);
         final GradientDrawable focusBg = new GradientDrawable();
         focusBg.setColor(theme.surfaceContainer);
@@ -1272,38 +1302,8 @@ public class CameraActivity extends Activity {
         });
         final LinearLayout.LayoutParams focusLp =
                 new LinearLayout.LayoutParams(-2, dp(30));
-        focusLp.leftMargin = dp(8);
+        focusLp.leftMargin = dp(6);
         zoomRow.addView(focusButton, focusLp);
-        // Front/rear flip: circular overlay on the viewfinder's
-        // top-right, NOT in the focal row (it squeezed the segment
-        // buttons until their labels overflowed). Retro count HUD
-        // sits top-right too, so applyRetroLayout drops the button
-        // below it there; tilt badge is bottom-right, direction
-        // indicator top-centre -- no overlap either skin. GONE until
-        // a front camera is resolved (syncAllControls shows it).
-        flipButton = new TextView(this);
-        flipButton.setText("\u21c4");
-        flipButton.setTextSize(14);
-        flipButton.setTypeface(null, android.graphics.Typeface.BOLD);
-        flipButton.setGravity(Gravity.CENTER);
-        flipButton.setContentDescription("前置/后置切换");
-        flipButton.setTextColor(theme.onSurface);
-        final GradientDrawable flipBg = new GradientDrawable();
-        flipBg.setColor(theme.surfaceContainer);
-        flipBg.setCornerRadius(dp(22));
-        flipButton.setBackground(flipBg);
-        flipButton.setVisibility(View.GONE);
-        flipButton.setOnClickListener(v -> {
-            v.performHapticFeedback(
-                    android.view.HapticFeedbackConstants.VIRTUAL_KEY);
-            toggleFacing();
-        });
-        final FrameLayout.LayoutParams flipLp =
-                new FrameLayout.LayoutParams(dp(44), dp(44),
-                        Gravity.TOP | Gravity.RIGHT);
-        flipLp.rightMargin = dp(10);
-        flipLp.topMargin = dp(10);
-        screen.addView(flipButton, flipLp);
         final LinearLayout.LayoutParams zoomRowLp =
                 new LinearLayout.LayoutParams(-1, dp(30));
         focalPlate.addView(zoomRow, zoomRowLp);
@@ -2427,6 +2427,19 @@ public class CameraActivity extends Activity {
         final boolean hasFront = frontId != null
                 && !frontId.equals(mainId);
         flipButton.setVisibility(hasFront ? View.VISIBLE : View.GONE);
+        // The flip slot is paid for by the shutter-speed rectangle
+        // (and, retro, a slightly narrower AF/MF key): squeezed
+        // while the flip button shows, full width back when the
+        // device has no front camera. Focal segments untouched.
+        if (shutterSpeedButton != null) {
+            setLp(shutterSpeedButton,
+                    hasFront ? dp(retroLayout ? 56 : 50)
+                            : (retroLayout ? dp(72) : -2),
+                    dp(retroLayout ? 42 : 30));
+        }
+        if (focusButton != null && retroLayout) {
+            setLp(focusButton, dp(hasFront ? 38 : 44), dp(42));
+        }
         if (!hasFront) return;
         flipButton.setAlpha(flipInFlight || frontOpenFailed ? 0.38f : 1f);
         retintFlipButton();
@@ -2458,7 +2471,7 @@ public class CameraActivity extends Activity {
                 bg.setColor(theme.surfaceContainer);
                 flipButton.setTextColor(theme.onSurface);
             }
-            bg.setCornerRadius(dp(22));
+            bg.setCornerRadius(dp(10));
             flipButton.setBackground(bg);
             flipButton.setShadowLayer(0f, 0f, 0f, 0);
         }
@@ -3133,29 +3146,35 @@ public class CameraActivity extends Activity {
             // the single front segment, never the rear table.
             syncZoomSwitchLabels();
         }
+        // Flip button beside the shutter-speed rectangle: the
+        // rectangle (retro 72dp, standard wrap ~64dp) is squeezed
+        // to pay for the flip slot; focal segments keep their
+        // width. No front camera: full width back (syncFlipButton
+        // applies the same rule when front availability resolves).
+        final boolean flipShown = flipButton != null
+                && flipButton.getVisibility() == View.VISIBLE;
         if (shutterSpeedButton != null) {
-            setLp(shutterSpeedButton, retro ? dp(72) : -2,
+            setLp(shutterSpeedButton,
+                    flipShown ? dp(retro ? 56 : 50)
+                            : (retro ? dp(72) : -2),
                     dp(retro ? 42 : 30));
-            shutterSpeedButton.setTextSize(retro ? 14 : 11);
+            // 12sp retro so the longest label (1/2000s, mono)
+            // still fits the squeezed 56dp rectangle.
+            shutterSpeedButton.setTextSize(retro ? 12 : 11);
             shutterSpeedButton.setTypeface(retro
                     ? android.graphics.Typeface.MONOSPACE
                     : null, android.graphics.Typeface.BOLD);
             if (!retro) AppFonts.applyTo(shutterSpeedButton);
         }
         if (focusButton != null) {
-            setLp(focusButton, retro ? dp(44) : -2, dp(retro ? 42 : 30));
+            setLp(focusButton,
+                    retro ? dp(flipShown ? 38 : 44) : -2,
+                    dp(retro ? 42 : 30));
         }
         if (flipButton != null) {
-            // Overlay: fixed 44dp circle both skins; retro drops it
-            // below the top-right count HUD.
-            final FrameLayout.LayoutParams flp =
-                    (FrameLayout.LayoutParams) flipButton.getLayoutParams();
-            flp.width = dp(44);
-            flp.height = dp(44);
-            flp.topMargin = dp(retro ? 34 : 10);
-            flp.rightMargin = dp(10);
-            flipButton.setLayoutParams(flp);
-            flipButton.setTextSize(16);
+            setLp(flipButton, dp(retro ? 34 : 32),
+                    dp(retro ? 42 : 30));
+            flipButton.setTextSize(retro ? 16 : 14);
             retintFlipButton();
         }
         // Deck.
