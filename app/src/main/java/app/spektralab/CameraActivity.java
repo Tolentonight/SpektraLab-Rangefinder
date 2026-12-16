@@ -194,9 +194,10 @@ public class CameraActivity extends Activity {
     private TactileFlashSliderView flashSlider;
     private TactileEngineSwitchView engineSwitch;
     private M3SegmentedView zoomSwitch;
-    /** Front/rear flip button at the zoom row's right end (same tonal
-     *  button as AF/MF). GONE until resolveZoomLenses finds a front
-     *  camera distinct from the rear main camera. */
+    /** Front/rear flip button: circular overlay at the viewfinder
+     *  top-right (below the retro count HUD), out of the focal row so
+     *  segment buttons keep their full width. GONE until
+     *  resolveZoomLenses finds a front camera distinct from rear. */
     private TextView flipButton;
     /** Full-screen white fill-light overlay for front shots with the
      *  flash on/auto and no front flash unit (see showScreenFill).
@@ -1273,11 +1274,13 @@ public class CameraActivity extends Activity {
                 new LinearLayout.LayoutParams(-2, dp(30));
         focusLp.leftMargin = dp(8);
         zoomRow.addView(focusButton, focusLp);
-        // Front/rear flip: the same 30dp tonal button at the row's
-        // right end, after AF/MF -- the lens row is where a facing
-        // switch belongs. GONE until a front camera is resolved
-        // (syncAllControls shows it); the glyph is the two-arrow
-        // flip mark, the state (front active) reads from the fill.
+        // Front/rear flip: circular overlay on the viewfinder's
+        // top-right, NOT in the focal row (it squeezed the segment
+        // buttons until their labels overflowed). Retro count HUD
+        // sits top-right too, so applyRetroLayout drops the button
+        // below it there; tilt badge is bottom-right, direction
+        // indicator top-centre -- no overlap either skin. GONE until
+        // a front camera is resolved (syncAllControls shows it).
         flipButton = new TextView(this);
         flipButton.setText("\u21c4");
         flipButton.setTextSize(14);
@@ -1287,7 +1290,7 @@ public class CameraActivity extends Activity {
         flipButton.setTextColor(theme.onSurface);
         final GradientDrawable flipBg = new GradientDrawable();
         flipBg.setColor(theme.surfaceContainer);
-        flipBg.setCornerRadius(dp(10));
+        flipBg.setCornerRadius(dp(22));
         flipButton.setBackground(flipBg);
         flipButton.setVisibility(View.GONE);
         flipButton.setOnClickListener(v -> {
@@ -1295,10 +1298,12 @@ public class CameraActivity extends Activity {
                     android.view.HapticFeedbackConstants.VIRTUAL_KEY);
             toggleFacing();
         });
-        final LinearLayout.LayoutParams flipLp =
-                new LinearLayout.LayoutParams(dp(40), dp(30));
-        flipLp.leftMargin = dp(8);
-        zoomRow.addView(flipButton, flipLp);
+        final FrameLayout.LayoutParams flipLp =
+                new FrameLayout.LayoutParams(dp(44), dp(44),
+                        Gravity.TOP | Gravity.RIGHT);
+        flipLp.rightMargin = dp(10);
+        flipLp.topMargin = dp(10);
+        screen.addView(flipButton, flipLp);
         final LinearLayout.LayoutParams zoomRowLp =
                 new LinearLayout.LayoutParams(-1, dp(30));
         focalPlate.addView(zoomRow, zoomRowLp);
@@ -2453,7 +2458,7 @@ public class CameraActivity extends Activity {
                 bg.setColor(theme.surfaceContainer);
                 flipButton.setTextColor(theme.onSurface);
             }
-            bg.setCornerRadius(dp(10));
+            bg.setCornerRadius(dp(22));
             flipButton.setBackground(bg);
             flipButton.setShadowLayer(0f, 0f, 0f, 0);
         }
@@ -3141,8 +3146,16 @@ public class CameraActivity extends Activity {
             setLp(focusButton, retro ? dp(44) : -2, dp(retro ? 42 : 30));
         }
         if (flipButton != null) {
-            setLp(flipButton, dp(retro ? 44 : 40), dp(retro ? 42 : 30));
-            flipButton.setTextSize(retro ? 15 : 14);
+            // Overlay: fixed 44dp circle both skins; retro drops it
+            // below the top-right count HUD.
+            final FrameLayout.LayoutParams flp =
+                    (FrameLayout.LayoutParams) flipButton.getLayoutParams();
+            flp.width = dp(44);
+            flp.height = dp(44);
+            flp.topMargin = dp(retro ? 34 : 10);
+            flp.rightMargin = dp(10);
+            flipButton.setLayoutParams(flp);
+            flipButton.setTextSize(16);
             retintFlipButton();
         }
         // Deck.
