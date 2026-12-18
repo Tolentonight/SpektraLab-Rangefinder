@@ -34,6 +34,9 @@ import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
+import android.hardware.camera2.MultiResolutionImageReader;
+import android.hardware.camera2.params.MultiResolutionStreamConfigurationMap;
+import android.hardware.camera2.params.MultiResolutionStreamInfo;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -655,6 +658,37 @@ public class CameraActivity extends Activity {
      *  (see doStillCapture) -- a second refusal is reported, never
      *  retried again. Reset per shot in takePicture. */
     private boolean stillRetried = false;
+    /** Multi-resolution RAW reader (API 31+): on a logical
+     *  multi-camera a plain RAW stream pins the HAL to the default
+     *  physical lens, so zoomed RAW either fails or never switches
+     *  lenses. The multi-resolution reader is the platform route
+     *  for RAW from whichever physical lens is active. Null when
+     *  the device does not advertise it -- captureReader then
+     *  carries RAW the legacy way and a zoomed RAW still is
+     *  attempted anyway (identical-sensor logical cameras may
+     *  switch), with a same-session JPEG fallback. */
+    private MultiResolutionImageReader multiRawReader;
+    /** The multi-resolution session failed to configure once this
+     *  visit: rebuild legacy readers instead of looping. */
+    private boolean multiRawDisabled = false;
+    /** Zoom ratios whose RAW still failed this visit (HAL refusal
+     *  or watchdog timeout): those segments shoot JPEG directly
+     *  instead of paying a failed RAW attempt every frame. Keyed
+     *  by rounded ratio; cleared when the camera closes. */
+    private final java.util.HashSet<String> rawFailedRatios =
+            new java.util.HashSet<>();
+    /** This shot already fell back from RAW to JPEG once. */
+    private boolean rawFellBack = false;
+    /** Shot generation for the RAW watchdog; bumped per shot. */
+    private volatile int shotGeneration = 0;
+    /** The still image has landed (onCaptured ran): the RAW
+     *  watchdog must not fire into the render that follows. */
+    private volatile boolean stillLanded = false;
+    /** Zoom ratio snapshotted for this shot (DNG crop framing). */
+    private float stillZoomRatio = 1f;
+    /** Physical lens id the RAW image came from, when the
+     *  multi-resolution reader can name it. */
+    private volatile String stillRawPhysicalId = null;
     /** Phase 6: the preview-size JPEG reader of a fallback session
      *  (see rebuildSessionForFallbackStill). Null on the normal
      *  session; stillReader() returns this while it is set. */
@@ -6164,13 +6198,14 @@ public class CameraActivity extends Activity {
                         CameraMetadata.CONTROL_AF_MODE_OFF);
             }
         }
-        if (forStill && captureStillRaw) {
-            // A DNG is a full-sensor frame: no zoom control at all. A
-            // zoomed RAW still is rejected by the HAL (build #51:
-            // "拍摄失败 (0)"), and a crop would throw away the sensor
-            // data RAW exists to keep. Zoomed shots go out as JPEG
-            // (see stillReader), where the zoom below applies.
-        } else if (forStill && fallbackStillNoZoom) {
+        if (forStill && fallbackStillNoZoom) {
+            // (A RAW still carries the same zoom control as a JPEG
+            // one: the multi-resolution reader / identical-sensor
+            // HAL delivers the active lens's RAW, and a HAL that
+            // refuses zoomed RAW falls back to a zoomed JPEG on
+            // the same session -- see tryRawToJpegFallback. The
+            // DNG keeps the full sensor frame; the zoom framing
+            // is written as its default crop in writeDng.)
             // Phase 6: the fallback still shoots at 1x with no zoom
             // control at all -- the HAL refused the full-size still,
             // and the size and the lens switch are both suspects.
@@ -7282,6 +7317,13 @@ public class CameraActivity extends Activity {
      *  the caller reports it. The old readers are closed first (a
      *  reader's size is fixed at creation). */
     private boolean buildStillReaders(CameraCharacteristics lensChars) {
+        if (multiRawReader != null) {
+            try {
+                multiRawReader.close();
+            } catch (Throwable ignored) {
+            }
+            multiRawReader = null;
+        }
         if (captureReader != null) {
             try {
                 captureReader.close();
@@ -7320,9 +7362,59 @@ public class CameraActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
-        captureReader = ImageReader.newInstance(
-                captureSize.getWidth(), captureSize.getHeight(), format, 2);
-        captureReader.setOnImageAvailableListener(readerListener, cameraHandler);
+        // Multi-resolution RAW (API 31+, rear logical multi-camera
+        // only): the capability-gated route to RAW at every focal
+        // segment. The map must advertise RAW sizes per physical
+        // lens; anything missing or throwing keeps the legacy
+        // single-size RAW reader below. No model checks anywhere:
+        // a device that exposes it gets it, one that does not
+        // keeps today's behaviour plus the zoomed-RAW attempt.
+        multiRawReader = null;
+        if (captureRaw && !frontFacing && !multiRawDisabled
+                && android.os.Build.VERSION.SDK_INT
+                >= android.os.Build.VERSION_CODES.S) {
+            try {
+                final MultiResolutionStreamConfigurationMap multiMap =
+                        lensChars.get(CameraCharacteristics
+                                .SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP);
+                final java.util.Collection<MultiResolutionStreamInfo> infos =
+                        multiMap != null
+                                ? multiMap.getOutputInfo(ImageFormat.RAW_SENSOR)
+                                : null;
+                if (infos != null && !infos.isEmpty()) {
+                    multiRawReader = new MultiResolutionImageReader(
+                            infos, ImageFormat.RAW_SENSOR, 2);
+                    multiRawReader.setOnImageAvailableListener(
+                            readerListener,
+                            r -> {
+                                final Handler h = cameraHandler;
+                                if (h != null) h.post(r); else r.run();
+                            });
+                    final StringBuilder diag =
+                            new StringBuilder("multiRaw infos=[");
+                    for (MultiResolutionStreamInfo info : infos) {
+                        diag.append(info.getPhysicalCameraId())
+                                .append(':').append(info.getWidth())
+                                .append('x').append(info.getHeight())
+                                .append(' ');
+                    }
+                    lensDiag(diag.append(']').toString());
+                }
+            } catch (Throwable t) {
+                if (multiRawReader != null) {
+                    try { multiRawReader.close(); } catch (Throwable ignored) { }
+                    multiRawReader = null;
+                }
+                lensDiag("multiRaw unavailable: " + t.getMessage());
+            }
+        }
+        captureReader = null;
+        if (multiRawReader == null) {
+            captureReader = ImageReader.newInstance(
+                    captureSize.getWidth(), captureSize.getHeight(), format, 2);
+            captureReader.setOnImageAvailableListener(
+                    readerListener, cameraHandler);
+        }
         // A second still reader (JPEG) for shots that are JPEG on a
         // RAW-capable lens: a zoomed RAW still is rejected by the HAL
         // (build #51), and only a JPEG still can switch lenses for the
@@ -8066,6 +8158,7 @@ public class CameraActivity extends Activity {
             // Phase 6: closeCamera (onPause, or a disconnect) nulls the
             // readers; a session built from a null reader's surface used
             // to throw here instead of degrading to preview-only.
+            if (multiRawReader != null) targets.add(multiRawReader.getSurface());
             if (captureReader != null) targets.add(captureReader.getSurface());
             if (jpegReader != null) targets.add(jpegReader.getSurface());
             cameraDevice.createCaptureSession(targets,
@@ -8191,7 +8284,25 @@ public class CameraActivity extends Activity {
                     return;
                 }
                 sessionConfiguring = false;
-                if (frontFacing && !rendering) {
+                if (multiRawReader != null && !multiRawDisabled
+                        && !rendering) {
+                    // The multi-resolution RAW stream broke session
+                    // configuration on this HAL: rebuild with the
+                    // legacy readers once and carry on -- preview
+                    // and JPEG/1x RAW must not regress for a
+                    // capability the device only half-advertised.
+                    multiRawDisabled = true;
+                    lensDiag("multiRaw session configure failed, "
+                            + "falling back to legacy readers");
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (buildStillReaders(characteristics)) {
+                            createSession();
+                        } else {
+                            showErrorAndFinish("相机预览配置失败。");
+                        }
+                    });
+                } else if (frontFacing && !rendering) {
                     runOnUiThread(() -> fallbackToRear(
                             "前置摄像头预览配置失败，已切回后置。"));
                 } else {
@@ -8358,6 +8469,13 @@ public class CameraActivity extends Activity {
             }
             cameraDevice = null;
         }
+        if (multiRawReader != null) {
+            try {
+                multiRawReader.close();
+            } catch (Throwable ignored) {
+            }
+            multiRawReader = null;
+        }
         if (captureReader != null) {
             try {
                 captureReader.close();
@@ -8372,6 +8490,7 @@ public class CameraActivity extends Activity {
             }
             jpegReader = null;
         }
+        rawFailedRatios.clear();
         if (pendingRawImage != null) {
             try {
                 pendingRawImage.close();
@@ -8391,7 +8510,8 @@ public class CameraActivity extends Activity {
         // is reported, a null dereference would not be.
         final CameraCaptureSession session = captureSession;
         if (rendering || cameraDevice == null
-                || session == null || captureReader == null) return;
+                || session == null
+                || (captureReader == null && multiRawReader == null)) return;
         rendering = true;
         if (shutterView != null) shutterView.setEnabled(false);
         setStatus("拍摄中…");
@@ -8406,10 +8526,18 @@ public class CameraActivity extends Activity {
         // the shot is on its native ratio (see effectiveZoomRatio).
         // Phase 6: a fallback session only carries a JPEG reader, so a
         // shot on it is JPEG whatever the zoom says.
+        // RAW at every segment the HAL can do it: the zoom ratio
+        // rides the RAW request like a JPEG one. A segment whose
+        // RAW already failed this visit shoots JPEG directly.
+        stillZoomRatio = effectiveZoomRatio();
         captureStillRaw = captureRaw
-                && Math.abs(effectiveZoomRatio() - 1f) < 0.01f
-                && fallbackStillReader == null;
+                && fallbackStillReader == null
+                && !rawFailedRatios.contains(ratioKey(stillZoomRatio));
         stillRetried = false;
+        rawFellBack = false;
+        stillLanded = false;
+        stillRawPhysicalId = null;
+        shotGeneration++;
         fallbackStillNoZoom = false;
         buzz(25);
         try {
@@ -8515,13 +8643,63 @@ public class CameraActivity extends Activity {
         }
     }
 
-    /** The still's ImageReader: the RAW reader at 1x (a DNG is a
-     *  full-sensor frame), the JPEG reader whenever zoomed. Phase 6: a
-     *  fallback session's preview-size JPEG reader while one is set. */
+    /** The still's ImageReader for size diagnosis; null in
+     *  multi-resolution RAW mode (the size follows the active
+     *  physical lens). Phase 6: a fallback session's preview-size
+     *  JPEG reader while one is set. */
     private ImageReader stillReader() {
         if (fallbackStillReader != null) return fallbackStillReader;
         if (captureStillRaw) return captureReader;
         return jpegReader != null ? jpegReader : captureReader;
+    }
+
+    /** The surface this still targets. */
+    private Surface stillSurface() {
+        if (fallbackStillReader != null) {
+            return fallbackStillReader.getSurface();
+        }
+        if (captureStillRaw) {
+            return multiRawReader != null
+                    ? multiRawReader.getSurface()
+                    : captureReader.getSurface();
+        }
+        return jpegReader != null ? jpegReader.getSurface()
+                : captureReader.getSurface();
+    }
+
+    private static String ratioKey(float ratio) {
+        return String.valueOf(Math.round(ratio * 20f));
+    }
+
+    /** RAW failed on this segment (HAL refusal, exception, or
+     *  watchdog): remember the ratio for this visit and re-shoot
+     *  as a zoomed JPEG on the SAME session -- no session rebuild,
+     *  framing and lens switching exactly like a JPEG shot.
+     *  Returns false when no JPEG reader exists or this shot
+     *  already fell back. */
+    private boolean tryRawToJpegFallback(
+            final CameraCaptureSession session) {
+        if (!captureStillRaw || rawFellBack || jpegReader == null
+                || session == null || stillLanded) return false;
+        rawFellBack = true;
+        rawFailedRatios.add(ratioKey(stillZoomRatio));
+        captureStillRaw = false;
+        if (pendingRawImage != null) {
+            try { pendingRawImage.close(); } catch (Throwable ignored) { }
+            pendingRawImage = null;
+        }
+        pendingResult = null;
+        if (captureTarget != null
+                && captureTarget.getName().toLowerCase(java.util.Locale.US)
+                        .endsWith(".dng")) {
+            final String name = captureTarget.getName();
+            captureTarget = new File(captureTarget.getParentFile(),
+                    name.substring(0, name.length() - 4) + ".jpg");
+        }
+        lensDiag("raw still failed at ratio=" + stillZoomRatio
+                + ", falling back to zoomed JPEG this visit");
+        doStillCapture(session);
+        return true;
     }
 
     /** The still capture itself (was the body of takePicture). */
@@ -8529,7 +8707,7 @@ public class CameraActivity extends Activity {
         try {
             final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);
-            builder.addTarget(stillReader().getSurface());
+            builder.addTarget(stillSurface());
             // Detail pass: the still uses the same settings as the preview
             // (exposure, flash, white balance, metering, manual, zoom), so
             // what the user sees is what the still gets. A DNG still gets
@@ -8542,6 +8720,25 @@ public class CameraActivity extends Activity {
             // from the same value, so the two formats agree.
             final int orientation = jpegOrientation();
             stillDngOrientation = dngOrientationFor(orientation);
+            if (captureStillRaw) {
+                // Photo-Pro-grade DNG metadata, generic: physical
+                // results (the active lens's exposure/focal/
+                // aperture) and the lens shading map, both of
+                // which DngCreator embeds when present.
+                try {
+                    final int[] shadingModes = lensCharacteristics().get(
+                            CameraCharacteristics
+                                    .STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES);
+                    if (shadingModes != null && containsInt(shadingModes,
+                            CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)) {
+                        builder.set(CaptureRequest
+                                        .STATISTICS_LENS_SHADING_MAP_MODE,
+                                CameraMetadata
+                                        .STATISTICS_LENS_SHADING_MAP_MODE_ON);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             if (!captureStillRaw) {
                 builder.set(CaptureRequest.JPEG_ORIENTATION, orientation);
                 // Low-light: a JPEG still gets the HAL's best denoise.
@@ -8555,12 +8752,30 @@ public class CameraActivity extends Activity {
                 }
             }
             session.capture(builder.build(), stillCallback, cameraHandler);
+            if (captureStillRaw) {
+                // RAW watchdog: a HAL that silently never delivers
+                // a zoomed RAW frame must not hang the shutter.
+                // 8 s is far past any capped/manual exposure here.
+                final int generation = shotGeneration;
+                mainHandler.postDelayed(() -> {
+                    if (generation == shotGeneration && rendering
+                            && captureStillRaw && !stillLanded
+                            && cameraDevice != null
+                            && !isFinishing() && !isDestroyed()) {
+                        if (!tryRawToJpegFallback(session)) {
+                            reportCaptureFailure("拍摄失败：RAW 没有返回。");
+                        }
+                    }
+                }, 8000);
+            }
         } catch (CameraAccessException e) {
-            if (!tryFallbackStillCapture()) {
+            if (!tryRawToJpegFallback(session)
+                    && !tryFallbackStillCapture()) {
                 reportCaptureFailure("拍摄失败：" + e.getMessage());
             }
         } catch (Throwable t) {
-            if (!tryFallbackStillCapture()) {
+            if (!tryRawToJpegFallback(session)
+                    && !tryFallbackStillCapture()) {
                 reportCaptureFailure("拍摄失败：" + t.getMessage());
             }
         }
@@ -8928,6 +9143,7 @@ public class CameraActivity extends Activity {
                             + " raw=" + captureStillRaw
                             + " size=" + (sr == null ? "?"
                             : sr.getWidth() + "x" + sr.getHeight()));
+                    if (!captureStillRaw) return;
                     pendingResult = result;
                     if (pendingRawImage != null) {
                         final Image image = pendingRawImage;
@@ -8940,7 +9156,10 @@ public class CameraActivity extends Activity {
                 public void onCaptureFailed(CameraCaptureSession session,
                                             CaptureRequest request,
                                             CaptureFailure failure) {
-                    reportCaptureFailure("拍摄失败（" + failure.getReason() + "）。");
+                    if (!tryRawToJpegFallback(session)) {
+                        reportCaptureFailure(
+                                "拍摄失败（" + failure.getReason() + "）。");
+                    }
                 }
             };
 
@@ -8953,7 +9172,28 @@ public class CameraActivity extends Activity {
                     // The DNG path belongs to the RAW reader only; the
                     // JPEG reader (zoomed shots, or a device without
                     // RAW) goes out as a JPEG.
-                    if (captureRaw && reader == captureReader) {
+                    final boolean rawReader = captureRaw
+                            && (reader == captureReader
+                            || (multiRawReader != null
+                            && multiRawReader
+                                    .getStreamInfoForImageReader(reader)
+                                    != null));
+                    if (rawReader && !captureStillRaw) {
+                        // Late RAW frame after the JPEG fallback:
+                        // the shot is already a JPEG; drop it.
+                        image.close();
+                        return;
+                    }
+                    if (rawReader) {
+                        if (multiRawReader != null) {
+                            final MultiResolutionStreamInfo info =
+                                    multiRawReader
+                                            .getStreamInfoForImageReader(reader);
+                            if (info != null) {
+                                stillRawPhysicalId =
+                                        info.getPhysicalCameraId();
+                            }
+                        }
                         if (pendingResult != null) {
                             final TotalCaptureResult result = pendingResult;
                             pendingResult = null;
@@ -8997,18 +9237,238 @@ public class CameraActivity extends Activity {
             // orientation tag this file never had -- without it a
             // portrait DNG shows rotated -90° everywhere that displays
             // it as-is. The value was snapshotted in doStillCapture.
-            creator = new DngCreator(lensCharacteristics(), result);
+            // The DNG metadata must describe the physical lens
+            // that captured the pixels (colour matrices, CFA,
+            // black/white level, noise profile, focal, aperture),
+            // not the logical camera: at a zoomed segment those
+            // differ. Active id from the result, else the
+            // multi-resolution reader's own naming. The physical
+            // result is preferred when it carries exposure data.
+            String activeId = stillRawPhysicalId;
+            if (android.os.Build.VERSION.SDK_INT
+                    >= android.os.Build.VERSION_CODES.P) {
+                try {
+                    final String id = result.get(CaptureResult
+                            .LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+                    if (id != null) activeId = id;
+                } catch (Throwable ignored) {
+                }
+            }
+            CameraCharacteristics dngChars =
+                    lensCharacteristicsFor(activeId);
+            if (!pixelArrayMatches(dngChars, image)
+                    && pixelArrayMatches(characteristics, image)) {
+                dngChars = characteristics;
+            }
+            CaptureResult dngResult = result;
+            if (activeId != null && android.os.Build.VERSION.SDK_INT
+                    >= android.os.Build.VERSION_CODES.P) {
+                try {
+                    final java.util.Map<String, CaptureResult> physical =
+                            result.getPhysicalCameraResults();
+                    final CaptureResult pr = physical != null
+                            ? physical.get(activeId) : null;
+                    if (pr != null
+                            && pr.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                    != null
+                            && pr.get(CaptureResult.SENSOR_SENSITIVITY)
+                                    != null) {
+                        dngResult = pr;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            creator = new DngCreator(dngChars, dngResult);
             creator.setOrientation(stillDngOrientation);
             try (OutputStream os = new FileOutputStream(out)) {
                 creator.writeImage(os, image);
             }
+            patchDngDefaultCrop(out, activeId, image.getWidth(), dngChars);
             onCaptured(out);
         } catch (Throwable t) {
             out.delete();
-            reportCaptureFailure("DNG 保存失败：" + t.getMessage());
+            // Metadata/pixel mismatch on this lens: re-shoot as a
+            // zoomed JPEG rather than losing the frame, and this
+            // segment stops attempting RAW this visit.
+            if (!tryRawToJpegFallback(captureSession)) {
+                reportCaptureFailure("DNG 保存失败：" + t.getMessage());
+            }
         } finally {
             image.close();
             if (creator != null) creator.close();
+        }
+    }
+
+    /** True when the characteristics' pixel array is exactly the
+     *  image's size -- the DNG header and the pixels agree. */
+    private static boolean pixelArrayMatches(
+            CameraCharacteristics c, Image image) {
+        if (c == null || image == null) return false;
+        try {
+            final Size pixel = c.get(CameraCharacteristics
+                    .SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            return pixel != null
+                    && pixel.getWidth() == image.getWidth()
+                    && pixel.getHeight() == image.getHeight();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Framing fidelity for a digitally cropped segment (2x on
+     *  the main lens, a tele segment the HAL serves by cropping):
+     *  the DNG keeps the full sensor frame -- that is the RAW
+     *  ceiling -- and the preview's framing is written as the
+     *  DNG default crop, in place, by patching the two tags
+     *  DngCreator already wrote (50719/50720, LONG or SHORT x2).
+     *  Segments on a lens's native field (ultra-wide, main, a
+     *  real tele) need no patch: full frame IS the framing.
+     *  Best-effort: any parse surprise leaves the file untouched. */
+    private void patchDngDefaultCrop(File out, String activeId,
+                                     int imageWidth,
+                                     CameraCharacteristics dngChars) {
+        try {
+            // A HAL that already delivered a cropped RAW frame
+            // (image narrower than the sensor) has the framing in
+            // the pixels; patching would crop twice.
+            if (dngChars != null) {
+                final Size pixel = dngChars.get(CameraCharacteristics
+                        .SENSOR_INFO_PIXEL_ARRAY_SIZE);
+                if (pixel != null
+                        && imageWidth < pixel.getWidth() * 0.9f) return;
+            }
+            final Float equiv = activeId != null
+                    ? lensDiagEquivById.get(activeId) : null;
+            if (equiv == null || lensDiagRefFocal <= 0f) return;
+            final float nativeRatio = equiv / lensDiagRefFocal;
+            if (nativeRatio <= 0f) return;
+            final float digitalCrop = stillZoomRatio / nativeRatio;
+            if (digitalCrop <= 1.02f) return;
+            try (java.io.RandomAccessFile raf =
+                         new java.io.RandomAccessFile(out, "rw")) {
+                final byte[] header = new byte[8];
+                raf.readFully(header);
+                final boolean little = header[0] == 'I' && header[1] == 'I';
+                if (!little && !(header[0] == 'M' && header[1] == 'M')) return;
+                if (readShort(header, 2, little) != 42) return;
+                final long ifd0 = readInt(header, 4, little);
+                raf.seek(ifd0);
+                final byte[] countBytes = new byte[2];
+                raf.readFully(countBytes);
+                final int count = readShort(countBytes, 0, little);
+                long originPos = -1;
+                long sizePos = -1;
+                int originType = 0;
+                int sizeType = 0;
+                final byte[] entry = new byte[12];
+                for (int i = 0; i < count; i++) {
+                    raf.seek(ifd0 + 2 + (long) i * 12);
+                    raf.readFully(entry);
+                    final int tag = readShort(entry, 0, little);
+                    if (tag != 50719 && tag != 50720) continue;
+                    final int type = readShort(entry, 2, little);
+                    final long n = readInt(entry, 4, little);
+                    if (n != 2 || (type != 3 && type != 4)) continue;
+                    // 2 LONGs live at the offset; 2 SHORTs inline.
+                    final long valuePos = type == 4
+                            ? readInt(entry, 8, little)
+                            : ifd0 + 2 + (long) i * 12 + 8;
+                    if (tag == 50719) {
+                        originPos = valuePos;
+                        originType = type;
+                    } else {
+                        sizePos = valuePos;
+                        sizeType = type;
+                    }
+                }
+                if (originPos < 0 || sizePos < 0) return;
+                final long[] origin = readPair(raf, originPos, originType, little);
+                final long[] size = readPair(raf, sizePos, sizeType, little);
+                if (origin == null || size == null
+                        || size[0] <= 0 || size[1] <= 0) return;
+                long w = Math.round(size[0] / digitalCrop) & ~1L;
+                long h = Math.round(size[1] / digitalCrop) & ~1L;
+                if (w < 16 || h < 16) return;
+                final long x = (origin[0]
+                        + (size[0] - w) / 2) & ~1L;
+                final long y = (origin[1]
+                        + (size[1] - h) / 2) & ~1L;
+                writePair(raf, originPos, originType, little, x, y);
+                writePair(raf, sizePos, sizeType, little, w, h);
+                lensDiag("dng default crop patched digitalCrop="
+                        + digitalCrop + " crop=" + x + "," + y
+                        + " " + w + "x" + h);
+            }
+        } catch (Throwable t) {
+            lensDiag("dng crop patch skipped: " + t.getMessage());
+        }
+    }
+
+    private static int readShort(byte[] b, int off, boolean little) {
+        return little
+                ? (b[off] & 0xff) | ((b[off + 1] & 0xff) << 8)
+                : ((b[off] & 0xff) << 8) | (b[off + 1] & 0xff);
+    }
+
+    private static long readInt(byte[] b, int off, boolean little) {
+        long v = 0;
+        if (little) {
+            for (int i = 3; i >= 0; i--) v = (v << 8) | (b[off + i] & 0xff);
+        } else {
+            for (int i = 0; i < 4; i++) v = (v << 8) | (b[off + i] & 0xff);
+        }
+        return v;
+    }
+
+    private static long[] readPair(java.io.RandomAccessFile raf,
+                                   long pos, int type, boolean little)
+            throws java.io.IOException {
+        final byte[] buf = new byte[type == 4 ? 8 : 4];
+        raf.seek(pos);
+        raf.readFully(buf);
+        if (type == 4) {
+            return new long[]{readInt(buf, 0, little),
+                    readInt(buf, 4, little)};
+        }
+        return new long[]{readShort(buf, 0, little),
+                readShort(buf, 2, little)};
+    }
+
+    private static void writePair(java.io.RandomAccessFile raf,
+                                  long pos, int type, boolean little,
+                                  long a, long b)
+            throws java.io.IOException {
+        final byte[] buf = new byte[type == 4 ? 8 : 4];
+        if (type == 4) {
+            putInt(buf, 0, a, little);
+            putInt(buf, 4, b, little);
+        } else {
+            putShort(buf, 0, (int) a, little);
+            putShort(buf, 2, (int) b, little);
+        }
+        raf.seek(pos);
+        raf.write(buf);
+    }
+
+    private static void putShort(byte[] buf, int off, int v,
+                                 boolean little) {
+        if (little) {
+            buf[off] = (byte) v;
+            buf[off + 1] = (byte) (v >> 8);
+        } else {
+            buf[off] = (byte) (v >> 8);
+            buf[off + 1] = (byte) v;
+        }
+    }
+
+    private static void putInt(byte[] buf, int off, long v,
+                               boolean little) {
+        if (little) {
+            for (int i = 0; i < 4; i++) buf[off + i] = (byte) (v >> (8 * i));
+        } else {
+            for (int i = 0; i < 4; i++) {
+                buf[off + i] = (byte) (v >> (8 * (3 - i)));
+            }
         }
     }
 
@@ -9032,6 +9492,7 @@ public class CameraActivity extends Activity {
     }
 
     private void onCaptured(final File capture) {
+        stillLanded = true;
         // The still has landed: drop the screen fill light (a no-op
         // on the rear camera) and re-issue the preview so the capped
         // exposure can re-engage in the dark. Realistic rolls shoot
