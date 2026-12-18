@@ -99,6 +99,10 @@ public class M3SegmentedView extends View {
     /** Copy the labels, rebuild the segments, keep the selection clamped. */
     public void setLabels(String[] labels) {
         if (labels == null) labels = new String[0];
+        // Sync paths re-set the same labels on every control change
+        // (every focal-segment tap included); requestLayout there
+        // relayouts the whole camera page mid lens-switch.
+        if (java.util.Arrays.equals(this.labels, labels)) return;
         this.labels = new String[labels.length];
         System.arraycopy(labels, 0, this.labels, 0, labels.length);
         if (this.labels.length == 0) {
@@ -177,8 +181,11 @@ public class M3SegmentedView extends View {
     }
 
     public void setFocalStyle(boolean focal, String[] subs) {
+        final String[] next = subs == null ? new String[0] : subs.clone();
+        if (focalStyle == focal
+                && java.util.Arrays.equals(subLabels, next)) return;
         focalStyle = focal;
-        subLabels = subs == null ? new String[0] : subs.clone();
+        subLabels = next;
         invalidate();
     }
 

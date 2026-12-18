@@ -586,6 +586,19 @@ public class CameraActivity extends Activity {
             new android.os.Handler(android.os.Looper.getMainLooper());
     /** Phase 6: a zoom refresh is already queued (see setZoomRatio). */
     private boolean zoomRefreshPending = false;
+    /** When the last zoom preview refresh was issued (main thread);
+     *  scheduleZoomRefresh is leading-edge, so a lone tap refreshes
+     *  at once and only a burst of taps coalesces. */
+    private long lastZoomRefreshAtMs = 0L;
+    /** When the last segment switch happened; the capped preview's
+     *  re-meter burst waits until the lens transition settles
+     *  instead of flashing AE-on frames mid-switch. Volatile: read
+     *  on the camera thread. */
+    private volatile long lastZoomSwitchAtMs = 0L;
+    /** Engine the cached filmInfos list was built for (-1 = none);
+     *  syncAllControls runs on every segment tap and must not
+     *  rebuild the film catalog each time. */
+    private int filmInfosEngine = -1;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     /** fix108: session generation. createSession is asynchronous --
@@ -2363,9 +2376,21 @@ public class CameraActivity extends Activity {
         // Overlay: grid + level.
         overlayView.setGridMode(CameraSettings.getGrid(this));
         overlayView.setLevelEnabled(CameraSettings.getLevel(this));
-        filmInfos = filmInfosForEngine();
+        // syncAllControls runs on every segment tap: rebuilding the
+        // film catalog (57 stocks) and the whole settings sheet
+        // (skin/slot/pattern rows) each time was main-thread jank
+        // exactly when the preview was switching lenses. The catalog
+        // only changes with the engine; the sheet is rebuilt fresh
+        // on open, so it only needs syncing while it is showing.
+        final int engine = FilmRollStore.getEngine(this);
+        if (filmInfos == null || filmInfosEngine != engine) {
+            filmInfos = filmInfosForEngine();
+            filmInfosEngine = engine;
+        }
         updateLevelSensor();
-        syncSettingsSheet();
+        if (settingsSheet != null && settingsSheet.isShowing()) {
+            syncSettingsSheet();
+        }
     }
 
     /** Phase 6: grey out the segments the device cannot use. A
@@ -2727,6 +2752,15 @@ public class CameraActivity extends Activity {
             return;
         }
         final float clamped = clampZoom(ratio);
+        // Tapping the segment already in use changes nothing: no
+        // request re-issue, no metering disturbance, no buzz. (Only
+        // once a session exists -- before that the stored ratio may
+        // not have reached the HAL yet.)
+        if (captureSession != null && !sessionConfiguring
+                && Math.abs(clamped - zoomFactor) < 0.01f) {
+            syncAllControls();
+            return;
+        }
         // fix108: a direct tap supersedes any queued target.
         pendingZoomRatio = Float.NaN;
         if (sessionConfiguring) {
@@ -2742,7 +2776,17 @@ public class CameraActivity extends Activity {
         }
         CameraSettings.setZoomRatio(this, clamped);
         zoomFactor = clamped;
-        invalidateMetering();
+        lastZoomSwitchAtMs = System.currentTimeMillis();
+        // Deliberately no invalidateMetering() here. It used to force
+        // the capped (dark-scene) preview to re-meter on the very
+        // next frame: an AE-on burst fired mid lens-switch, whose
+        // first frames blow out while the HAL's AE restarts from the
+        // manual capped values -- the white flash on every segment
+        // tap indoors. The metered exposure value barely changes
+        // across segments (same scene; 1x<->2x is the same lens),
+        // so the capped values stay valid and the regular re-meter
+        // interval refreshes them once the switch has settled. In
+        // AE-on preview the HAL meters continuously anyway.
         // Phase 6 lens diagnosis: the next preview result logs which
         // physical lens the HAL actually switched to for this segment.
         lensDiagPendingZoom = true;
@@ -2777,17 +2821,27 @@ public class CameraActivity extends Activity {
         // preview refresh applies it.
     }
 
-    /** Phase 6: zoom throttle. A fast swipe across the segments fires
-     *  setZoomRatio once per segment, and each one used to re-issue
-     *  the preview request -- the HAL queued them and the viewfinder
-     *  lagged a segment behind the finger. Coalesce to the last one
-     *  inside 80 ms: the scheduled refresh reads the current settings
-     *  when it runs, so it is always the latest ratio. */
+    /** Phase 6: zoom throttle, leading-edge. A fast swipe across the
+     *  segments fires setZoomRatio once per segment, and re-issuing
+     *  the preview request for each one made the HAL queue them and
+     *  the viewfinder lag a segment behind the finger. But delaying
+     *  every lone tap by the full window also read as lag, so: a tap
+     *  at least 80 ms after the last refresh refreshes immediately,
+     *  and only taps inside that window coalesce into one trailing
+     *  refresh, which reads the current settings when it runs and
+     *  so always lands on the latest ratio. */
     private void scheduleZoomRefresh() {
+        final long now = System.currentTimeMillis();
+        if (!zoomRefreshPending && now - lastZoomRefreshAtMs >= 80L) {
+            lastZoomRefreshAtMs = now;
+            refreshPreview();
+            return;
+        }
         if (zoomRefreshPending) return;
         zoomRefreshPending = true;
         mainHandler.postDelayed(() -> {
             zoomRefreshPending = false;
+            lastZoomRefreshAtMs = System.currentTimeMillis();
             refreshPreview();
         }, 80);
     }
@@ -3007,6 +3061,9 @@ public class CameraActivity extends Activity {
         final LinearLayout.LayoutParams lp =
                 (LinearLayout.LayoutParams) v.getLayoutParams();
         if (lp == null) return;
+        // setLayoutParams requestLayouts the whole page; sync paths
+        // call this with the same size on every segment tap.
+        if (lp.width == w && lp.height == h) return;
         lp.width = w;
         lp.height = h;
         v.setLayoutParams(lp);
@@ -5344,9 +5401,25 @@ public class CameraActivity extends Activity {
      * cost a shot. Lines carry their own timestamp, so they still
      * read in order when the file was capped and restarted.
      */
+    /** Serial background writer for lensDiag: the switch line is
+     *  logged from the camera callback thread, and the file append
+     *  plus full copy to shared storage used to block that thread
+     *  on every segment tap. */
+    private static final java.util.concurrent.ExecutorService
+            LENS_DIAG_WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                final Thread t = new Thread(r, "lens-diag");
+                t.setDaemon(true);
+                return t;
+            });
+
     private void lensDiag(String line) {
         final String stamped = System.currentTimeMillis() + " " + line;
         android.util.Log.d("LensDiag", stamped);
+        LENS_DIAG_WRITER.execute(() -> lensDiagWrite(stamped));
+    }
+
+    private void lensDiagWrite(String stamped) {
         synchronized (LENS_DIAG_LOCK) {
             try {
                 final java.io.File f =
@@ -6026,13 +6099,15 @@ public class CameraActivity extends Activity {
                 && (shutterNs != CameraSettings.SHUTTER_AUTO
                 || iso != CameraSettings.ISO_AUTO);
         // Capped auto exposure (see cappedAutoExposure): in the dark
-        // the preview and the still both take it, so the viewfinder
-        // shows the exposure the still will get -- same ISO, same
-        // shutter -- instead of the HAL's high-ISO preview next to a
-        // low-ISO still. A metering burst (forMetering) never takes
-        // it: the HAL has to meter freely there.
+        // the preview and the still both take it at the same
+        // exposure value, so the viewfinder brightness matches the
+        // still -- the still with the low ISO and long shutter, the
+        // preview at 1/30 s with the ISO raised to match, because a
+        // 1/4 s preview is a slideshow. A metering burst
+        // (forMetering) never takes it: the HAL has to meter freely
+        // there.
         final long[] capped = !manual && !forMetering
-                ? cappedAutoExposure() : null;
+                ? cappedAutoExposure(forStill) : null;
         if (manual) {
             // Manual exposure: AE off, both halves sent explicitly. The
             // flash used to be an AE feature and stayed off here; now a
@@ -6124,6 +6199,15 @@ public class CameraActivity extends Activity {
     /** Handheld ceiling for the capped exposure: longer than this, shake
      *  costs more than the noise it saves. */
     private static final long DARK_MAX_SHUTTER_NS = 250_000_000L;
+    /** Preview ceiling for the capped exposure: the still may run
+     *  1/4 s, but a preview frame that long is a 4 fps slideshow --
+     *  and it engages indoors, not just in the dark, whenever the
+     *  HAL meters past ISO 800 (e.g. ISO 859 at 1/50 s capped to
+     *  ~ISO 70 at 1/4 s). The preview instead holds the same
+     *  exposure value at 1/30 s with the ISO raised to match:
+     *  identical brightness, noisier than the still will be, but
+     *  the viewfinder stays fluid. The still keeps the full cap. */
+    private static final long DARK_PREVIEW_MAX_SHUTTER_NS = 33_333_333L;
     /** Re-meter interval while the preview runs the capped exposure:
      *  the HAL only meters while AE is on, so a short AE-on burst is
      *  issued every few seconds to refresh the metered values (see
@@ -6162,16 +6246,17 @@ public class CameraActivity extends Activity {
      *        dark frame" decision: never raise the ISO past the cap,
      *        never slow the shutter past the 1/4 s handheld floor.</li>
      *  </ul>
-     *  The same values drive the preview and the still (see
-     *  applyCaptureSettings), so the viewfinder shows the exposure
-     *  the still will get. The metered ISO and exposure time come
+     *  The same exposure value drives the preview and the still
+     *  (see applyCaptureSettings); only the ISO/shutter split
+     *  differs (preview shutter capped at 1/30 s). The metered ISO
+     *  and exposure time come
      *  from the last AE-on preview frame (see previewCaptureCallback);
      *  before the first frame there is nothing to cap from. The
      *  metered exposure already carries the user's EV compensation
      *  and metering regions (the HAL metered with them set), so the
      *  capped values honour them without re-applying them here.
      *  Returns null when the override would change nothing. */
-    private long[] cappedAutoExposure() {
+    private long[] cappedAutoExposure(boolean forStill) {
         // Under the screen fill light the HAL must meter freely:
         // capped values metered in the dark would blow out the lit
         // front still. The preview re-issues AE-on when the fill
@@ -6184,14 +6269,24 @@ public class CameraActivity extends Activity {
         if (flash != CameraSettings.FLASH_OFF) return null;
         final long minIso = isoRange != null
                 ? Math.max(1, isoRange.getLower()) : 50;
-        final int maxIso = effectiveMaxIso();
+        // The user's max ISO is a still-quality choice; the preview
+        // may exceed it (up to the sensor's own ceiling) to hold
+        // 1/30 s at the same brightness instead of going dark.
+        final int maxIso = forStill ? effectiveMaxIso()
+                : (isoRange != null ? isoRange.getUpper()
+                        : effectiveMaxIso());
+        final long shutterLimit = forStill ? DARK_MAX_SHUTTER_NS
+                : DARK_PREVIEW_MAX_SHUTTER_NS;
         final double needed = (double) lastMeteredIso * lastMeteredExposureNs
-                / DARK_MAX_SHUTTER_NS;
+                / shutterLimit;
         long iso = (long) Math.ceil(needed);
         iso = Math.max(minIso, Math.min(iso, maxIso));
+        // Nothing to gain: the HAL's own choice is already at or
+        // under the cap. Returning null keeps AE on, so the HAL
+        // meters continuously and no re-meter burst is needed.
         if (iso >= lastMeteredIso) return null;
         long shutter = (long) (lastMeteredIso * (double) lastMeteredExposureNs / iso);
-        long shutterCap = DARK_MAX_SHUTTER_NS;
+        long shutterCap = shutterLimit;
         if (exposureRange != null) {
             shutterCap = Math.min(shutterCap, exposureRange.getUpper());
             shutter = Math.max(exposureRange.getLower(), shutter);
@@ -6204,7 +6299,7 @@ public class CameraActivity extends Activity {
     /** Force the next preview frame to re-meter, instead of waiting
      *  out the re-meter interval (see remeterExposure). Called when a
      *  setting that changes the metered exposure changes -- EV, flash,
-     *  metering mode, max ISO, zoom -- and when tap-focus starts, so
+     *  metering mode, max ISO -- and when tap-focus starts, so
      *  the capped preview re-exposes within one frame of the change
      *  rather than up to 4 s later. Safe from any thread (volatile
      *  write; the preview callback reads it on the camera thread). */
@@ -6528,7 +6623,15 @@ public class CameraActivity extends Activity {
                     // meanwhile, so this never stacks on them.
                     if (cappedPreviewActive && !remeterInFlight && !focusTapInFlight
                             && System.currentTimeMillis() - lastRemeterAtMs
-                                    >= REMETER_INTERVAL_MS) {
+                                    >= REMETER_INTERVAL_MS
+                            // Never burst mid lens-switch: the AE-on
+                            // frames would land while the HAL is
+                            // still swapping physical lenses, which
+                            // is exactly when they blow out and the
+                            // preview stutters. The capped values
+                            // hold for the extra fraction of a second.
+                            && System.currentTimeMillis()
+                                    - lastZoomSwitchAtMs >= 700L) {
                         remeterExposure();
                     }
                     // Phase 6 lens diagnosis: one line per zoom change
