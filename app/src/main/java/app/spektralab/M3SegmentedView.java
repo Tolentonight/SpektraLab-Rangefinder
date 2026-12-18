@@ -378,12 +378,29 @@ public class M3SegmentedView extends View {
             }
             AppFonts.applyToPaint(getContext(), textPaint,
                     android.graphics.Typeface.BOLD);
-            textPaint.setTextSize(sp(14.5f));
+            // Narrow windows: shrink the label to its segment
+            // instead of letting it spill over the button edge.
+            final String lab = labels[i] == null ? "" : labels[i];
+            float labSize = sp(14.5f);
+            textPaint.setTextSize(labSize);
+            final float labW = textPaint.measureText(lab);
+            final float labMax = Math.max(1f, segW - dp(8f));
+            if (labW > labMax) {
+                labSize *= labMax / labW;
+                textPaint.setTextSize(labSize);
+            }
             final float cx = left + segW / 2f;
-            canvas.drawText(labels[i] == null ? "" : labels[i], cx,
+            canvas.drawText(lab, cx,
                     sink + h / 2f - dp(1f), textPaint);
             if (i < subLabels.length && subLabels[i] != null) {
-                textPaint.setTextSize(sp(8.5f));
+                float subSize = sp(8.5f);
+                textPaint.setTextSize(subSize);
+                final float subW =
+                        textPaint.measureText(subLabels[i]);
+                if (subW > labMax) {
+                    subSize *= labMax / subW;
+                    textPaint.setTextSize(subSize);
+                }
                 textPaint.setAlpha(isSegmentDisabled(i)
                         ? DISABLED_ALPHA : 191);
                 canvas.drawText(subLabels[i], cx,

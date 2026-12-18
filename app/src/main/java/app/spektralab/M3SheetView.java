@@ -203,6 +203,18 @@ public class M3SheetView extends FrameLayout {
      *  its natural (wrap) height. */
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        // Wide windows (foldable/tablet): cap the sheet at 560dp
+        // centred instead of stretching edge to edge. Direct field
+        // writes, like the height cap below, so no requestLayout
+        // loop starts inside measure.
+        final int availW = MeasureSpec.getSize(widthMeasureSpec);
+        final int wantW = availW > dp(600)
+                ? (int) dp(560) : ViewGroup.LayoutParams.MATCH_PARENT;
+        final LayoutParams sheetLp = (LayoutParams) sheet.getLayoutParams();
+        if (sheetLp.width != wantW) {
+            sheetLp.width = wantW;
+            sheetLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
         final int maxSheetH = (int) (getMeasuredHeight() * 0.82f);
         if (maxSheetH > 0 && sheet.getMeasuredHeight() > maxSheetH) {
