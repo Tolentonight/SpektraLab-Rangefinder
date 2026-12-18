@@ -268,6 +268,17 @@ public class CameraActivity extends Activity {
     private final java.util.List<TextView> engravedLabels =
             new java.util.ArrayList<>();
     private boolean retroLayout;
+    // Adaptive layout tiers, by window size in dp (never by device
+    // model): WIDE caps the column width on foldables/tablets,
+    // TALL (21:9-class) distributes the extra height into spacing
+    // and taller deck/rows instead of one void around the housing,
+    // SHORT compresses rows/labels so the deck stays reachable,
+    // STANDARD is the original layout byte-for-byte (Xiaomi 15).
+    private static final int TIER_STANDARD = 0;
+    private static final int TIER_TALL = 1;
+    private static final int TIER_SHORT = 2;
+    private static final int TIER_WIDE = 3;
+    private int layoutTier = TIER_STANDARD;
     private int lastInsetTop;
     private int lastInsetBottom;
     /** Ratio of the main-lens segment (ratio labels are relative to
@@ -939,6 +950,15 @@ public class CameraActivity extends Activity {
             applyMainColPadding();
             return insets;
         });
+        // Adaptive tiers follow the actual window size, so rotation,
+        // split-screen and fold/unfold re-tier without recreation
+        // (configChanges already keeps the activity alive).
+        root.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, orr, ob) -> {
+                    if (r - l != orr - ol || b - t != ob - ot) {
+                        updateLayoutTier(r - l, b - t);
+                    }
+                });
 
         // --- retro wordmark bar (Console 2001 / Cream Console only;
         // GONE on every other skin, so their layout is untouched) ---
@@ -2504,10 +2524,11 @@ public class CameraActivity extends Activity {
             setLp(shutterSpeedButton,
                     hasFront ? dp(retroLayout ? 56 : 50)
                             : (retroLayout ? dp(72) : -2),
-                    dp(retroLayout ? 42 : 30));
+                    dp(zoomRowHeightDp()));
         }
         if (focusButton != null && retroLayout) {
-            setLp(focusButton, dp(hasFront ? 38 : 44), dp(42));
+            setLp(focusButton, dp(hasFront ? 38 : 44),
+                    dp(zoomRowHeightDp()));
         }
         if (!hasFront) return;
         flipButton.setAlpha(flipInFlight || frontOpenFailed ? 0.38f : 1f);
@@ -3075,12 +3096,214 @@ public class CameraActivity extends Activity {
 
     private void applyMainColPadding() {
         if (mainColView == null) return;
+        // TALL trims side padding so the housing (width-limited at
+        // 21:9) grows a little; SHORT trims bottom padding so the
+        // deck keeps its reach. STANDARD keeps the original values.
+        final int side = retroLayout
+                ? (layoutTier == TIER_TALL || layoutTier == TIER_SHORT
+                        ? 16 : 20)
+                : (layoutTier == TIER_TALL || layoutTier == TIER_SHORT
+                        ? 12 : 14);
+        final int bottom = layoutTier == TIER_SHORT ? 10
+                : layoutTier == TIER_TALL ? (retroLayout ? 20 : 22)
+                : (retroLayout ? 16 : 18);
         if (retroLayout) {
-            mainColView.setPadding(dp(20), lastInsetTop + dp(8), dp(20),
-                    dp(16) + lastInsetBottom);
+            mainColView.setPadding(dp(side), lastInsetTop + dp(8),
+                    dp(side), dp(bottom) + lastInsetBottom);
         } else {
-            mainColView.setPadding(dp(14), lastInsetTop, dp(14),
-                    dp(18) + lastInsetBottom);
+            mainColView.setPadding(dp(side), lastInsetTop, dp(side),
+                    dp(bottom) + lastInsetBottom);
+        }
+    }
+
+    /** Focal-row height for the current skin + tier. Shared by
+     *  applyRetroLayout, applyAdaptiveLayout and syncFlipButton so
+     *  no path resurrects the standard height on a tall/short
+     *  window. */
+    private int zoomRowHeightDp() {
+        if (retroLayout) {
+            return layoutTier == TIER_TALL ? 46
+                    : layoutTier == TIER_SHORT ? 36 : 42;
+        }
+        return layoutTier == TIER_TALL ? 34
+                : layoutTier == TIER_SHORT ? 28 : 30;
+    }
+
+    /** Re-tier from the window size in dp. Thresholds: WIDE at
+     *  600dp width (Material compact/medium boundary); SHORT under
+     *  640dp height or flatter than 1.9 (landscape, split-screen);
+     *  TALL at 2.28+ height/width (21:9 = 2.33; 20:9 = 2.22 stays
+     *  STANDARD, so the Xiaomi 15 look is untouched). */
+    private void updateLayoutTier(int wPx, int hPx) {
+        if (wPx <= 0 || hPx <= 0) return;
+        final float density =
+                getResources().getDisplayMetrics().density;
+        final float w = wPx / density;
+        final float h = hPx / density;
+        final int tier = w >= 600f ? TIER_WIDE
+                : (h < 640f || h / w < 1.9f) ? TIER_SHORT
+                : h / w >= 2.28f ? TIER_TALL
+                : TIER_STANDARD;
+        if (tier == layoutTier) return;
+        layoutTier = tier;
+        applyMainColPadding();
+        applyAdaptiveLayout();
+        layoutHousing();
+    }
+
+    private static void setTopMargin(View v, int marginPx) {
+        if (v == null) return;
+        final LinearLayout.LayoutParams lp =
+                (LinearLayout.LayoutParams) v.getLayoutParams();
+        if (lp == null || lp.topMargin == marginPx) return;
+        lp.topMargin = marginPx;
+        v.setLayoutParams(lp);
+    }
+
+    private static void setBottomMargin(View v, int marginPx) {
+        if (v == null) return;
+        final LinearLayout.LayoutParams lp =
+                (LinearLayout.LayoutParams) v.getLayoutParams();
+        if (lp == null || lp.bottomMargin == marginPx) return;
+        lp.bottomMargin = marginPx;
+        v.setLayoutParams(lp);
+    }
+
+    /** Apply the current tier's size/spacing overrides on top of
+     *  the skin layout. Called at the end of applyRetroLayout (skin
+     *  toggle keeps the tier) and on every tier change. STANDARD
+     *  writes back exactly the original sizes, so returning from
+     *  another tier restores the baseline layout. The housing
+     *  itself needs no tier logic: layoutHousing already fits it
+     *  to the preview aspect inside whatever container height the
+     *  tier leaves, bezel exact, no black bars. */
+    private void applyAdaptiveLayout() {
+        final boolean tall = layoutTier == TIER_TALL;
+        final boolean shrt = layoutTier == TIER_SHORT;
+        final boolean retro = retroLayout;
+        // WIDE: cap the column at 480dp centred; plates, housing
+        // and focal row stop stretching across a foldable/tablet.
+        if (mainColView != null) {
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)
+                    mainColView.getLayoutParams();
+            final int wantW = layoutTier == TIER_WIDE ? dp(480) : -1;
+            if (lp.width != wantW) {
+                lp.width = wantW;
+                lp.gravity = Gravity.CENTER_HORIZONTAL;
+                mainColView.setLayoutParams(lp);
+            }
+        }
+        if (wordmarkBar != null) {
+            setLp(wordmarkBar, -1, dp(tall ? 56 : shrt ? 36 : 48));
+        }
+        // Engraved labels are the first thing SHORT drops; the
+        // controls themselves keep full touch height where it
+        // matters (focal row, shutter).
+        final int labelVis = retro && !shrt
+                ? View.VISIBLE : View.GONE;
+        if (controlsLabels != null) {
+            controlsLabels.setVisibility(labelVis);
+        }
+        if (deckLabels != null) deckLabels.setVisibility(labelVis);
+        if (evScaleRow != null) evScaleRow.setVisibility(labelVis);
+        // Plate padding (retro only; standard skins stay bare).
+        for (LinearLayout plate : new LinearLayout[]{controlsPlate,
+                evPlate, focalPlate, deckPlate}) {
+            if (plate == null) continue;
+            if (retro) {
+                plate.setPadding(dp(shrt ? 8 : 10),
+                        dp(shrt ? 6 : tall ? 11 : 9),
+                        dp(shrt ? 8 : 10),
+                        dp(shrt ? 6 : tall ? 11 : 9));
+            } else {
+                plate.setPadding(0, 0, 0, 0);
+            }
+        }
+        // Vertical rhythm: TALL spreads its surplus across every
+        // gap instead of pooling it around the housing; SHORT
+        // tightens every gap.
+        setTopMargin(controlsPlate,
+                dp(retro ? (tall ? 14 : shrt ? 6 : 10) : 0));
+        setBottomMargin(controlsPlate,
+                dp(retro ? 0 : (tall ? 16 : shrt ? 6 : 10)));
+        setTopMargin(housingContainer,
+                dp(retro ? (tall ? 18 : shrt ? 6 : 10)
+                        : (tall ? 8 : 0)));
+        setTopMargin(evPlate, dp(tall ? 18 : shrt ? 6 : 10));
+        setTopMargin(focalPlate,
+                dp(retro ? (tall ? 16 : shrt ? 6 : 10)
+                        : (tall ? 14 : shrt ? 6 : 8)));
+        setTopMargin(mfRow, dp(tall ? 12 : shrt ? 6 : 8));
+        setTopMargin(deckPlate, dp(tall ? 18 : shrt ? 6 : 10));
+        // Top bar.
+        final int topH = retro ? (tall ? 38 : shrt ? 30 : 34)
+                : (tall ? 40 : shrt ? 30 : 36);
+        if (topBarView != null) setLp(topBarView, -1, dp(topH));
+        if (flashSlider != null) {
+            setLp(flashSlider, dp(retro ? 58 : 78), dp(topH));
+        }
+        if (engineSwitch != null) setLp(engineSwitch, 0, dp(topH));
+        if (settingsButton != null) {
+            setLp(settingsButton, dp(retro ? 44 : 36), dp(topH));
+        }
+        // EV row.
+        final int evH = retro ? (tall ? 46 : shrt ? 34 : 42)
+                : (tall ? 42 : shrt ? 32 : 38);
+        if (evRowView != null) setLp(evRowView, -1, dp(evH));
+        if (evDial != null) {
+            setLp(evDial, -1, dp(retro
+                    ? (tall ? 28 : shrt ? 20 : 24)
+                    : (tall ? 40 : shrt ? 30 : 36)));
+        }
+        final int stepH = tall ? 44 : shrt ? 32 : 40;
+        if (evMinusButton != null) {
+            setLp(evMinusButton, dp(38), dp(stepH));
+        }
+        if (evPlusButton != null) {
+            setLp(evPlusButton, dp(38), dp(stepH));
+        }
+        if (retro && evReadout != null
+                && evReadout.getParent() == evRowView) {
+            setLp(evReadout, dp(76), dp(stepH));
+        }
+        // Focal row: heights follow the tier; widths (segments,
+        // squeezed speed rectangle, flip slot, AF/MF) never change,
+        // so labels cannot overflow from a tier switch.
+        final int zoomH = zoomRowHeightDp();
+        if (zoomRowView != null) setLp(zoomRowView, -1, dp(zoomH));
+        if (zoomSwitch != null) setLp(zoomSwitch, 0, dp(zoomH));
+        final boolean flipShown = flipButton != null
+                && flipButton.getVisibility() == View.VISIBLE;
+        if (shutterSpeedButton != null) {
+            setLp(shutterSpeedButton,
+                    flipShown ? dp(retro ? 56 : 50)
+                            : (retro ? dp(72) : -2),
+                    dp(zoomH));
+        }
+        if (focusButton != null) {
+            setLp(focusButton,
+                    retro ? dp(flipShown ? 38 : 44) : -2, dp(zoomH));
+        }
+        if (flipButton != null) {
+            setLp(flipButton, dp(retro ? 34 : 32), dp(zoomH));
+        }
+        // Deck: TALL grows the shutter and windows, SHORT shrinks
+        // them but keeps the shutter the biggest target on screen.
+        if (deckView != null) {
+            setLp(deckView, -1, dp(retro
+                    ? (tall ? 88 : shrt ? 60 : 78)
+                    : (tall ? 76 : shrt ? 56 : 68)));
+        }
+        final int winH = retro ? (tall ? 50 : shrt ? 36 : 42)
+                : (tall ? 70 : shrt ? 50 : 62);
+        if (previewWindow != null) {
+            setLp(previewWindow, dp(retro ? 86 : 62), dp(winH));
+        }
+        if (filmWindow != null) setLp(filmWindow, dp(86), dp(winH));
+        if (shutterView != null) {
+            setLp(shutterView, 0, dp(retro
+                    ? (tall ? 88 : shrt ? 60 : 78)
+                    : (tall ? 72 : shrt ? 54 : 64)));
         }
     }
 
@@ -3240,9 +3463,11 @@ public class CameraActivity extends Activity {
             }
         }
         // Focal row.
-        if (zoomRowView != null) setLp(zoomRowView, -1, dp(retro ? 42 : 30));
+        if (zoomRowView != null) {
+            setLp(zoomRowView, -1, dp(zoomRowHeightDp()));
+        }
         if (zoomSwitch != null) {
-            setLp(zoomSwitch, 0, dp(retro ? 42 : 30));
+            setLp(zoomSwitch, 0, dp(zoomRowHeightDp()));
             // Front-aware: a skin toggle on the front camera keeps
             // the single front segment, never the rear table.
             syncZoomSwitchLabels();
@@ -3258,7 +3483,7 @@ public class CameraActivity extends Activity {
             setLp(shutterSpeedButton,
                     flipShown ? dp(retro ? 56 : 50)
                             : (retro ? dp(72) : -2),
-                    dp(retro ? 42 : 30));
+                    dp(zoomRowHeightDp()));
             // 12sp retro so the longest label (1/2000s, mono)
             // still fits the squeezed 56dp rectangle.
             shutterSpeedButton.setTextSize(retro ? 12 : 11);
@@ -3270,11 +3495,11 @@ public class CameraActivity extends Activity {
         if (focusButton != null) {
             setLp(focusButton,
                     retro ? dp(flipShown ? 38 : 44) : -2,
-                    dp(retro ? 42 : 30));
+                    dp(zoomRowHeightDp()));
         }
         if (flipButton != null) {
             setLp(flipButton, dp(retro ? 34 : 32),
-                    dp(retro ? 42 : 30));
+                    dp(zoomRowHeightDp()));
             flipButton.setTextSize(retro ? 16 : 14);
             retintFlipButton();
         }
@@ -3301,6 +3526,9 @@ public class CameraActivity extends Activity {
             label.setShadowLayer(1f, 0f, 1f, 0x8CFFFFFF);
         }
         refreshRetroHud();
+        // Tier overrides ride on top of the skin sizes, so a skin
+        // toggle on a tall/short/wide window keeps its tier.
+        applyAdaptiveLayout();
     }
 
     /** Ratio labels relative to the main lens ("0.6×", "1×", "2×",
