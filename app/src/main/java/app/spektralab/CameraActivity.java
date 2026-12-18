@@ -52,6 +52,7 @@ import android.util.Rational;
 import android.util.Size;
 import android.util.SparseIntArray;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
 import android.view.Surface;
@@ -684,6 +685,15 @@ public class CameraActivity extends Activity {
     private Image pendingRawImage;
 
     private volatile boolean rendering = false;
+
+    /** True while a hardware half-press (KEYCODE_FOCUS, e.g. the
+     *  Xperia shutter button's first stage) has engaged centre AF
+     *  and the button has not been released yet. Only a release
+     *  that matches an engaged half-press unlocks focus, so letting
+     *  go after a press that was ignored (sheet open, MF) never
+     *  clears a tap-focus lock the user set by touch. Main thread
+     *  only (key events). */
+    private boolean halfPressFocusActive = false;
 
     /** True while manager.openCamera has been called and its callback has
      *  not arrived yet. startCamera is reachable from four main-thread
@@ -5001,6 +5011,98 @@ public class CameraActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    // ------------------------------------------------------------------
+    // Hardware shutter button (Sony Xperia and friends): the two-stage
+    // physical button sends KEYCODE_FOCUS at half press and
+    // KEYCODE_CAMERA at full press. Everything else (volume, back)
+    // keeps its system behaviour.
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        final int code = event.getKeyCode();
+        if (code != KeyEvent.KEYCODE_CAMERA
+                && code != KeyEvent.KEYCODE_FOCUS) {
+            return super.dispatchKeyEvent(event);
+        }
+        // Always consume both keys, even when the press is ignored
+        // below: an unhandled KEYCODE_CAMERA can make the system
+        // launch the default camera app over this one. Key repeat
+        // (a held button) never re-fires: one press, one action.
+        if (event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getRepeatCount() == 0) {
+            if (code == KeyEvent.KEYCODE_CAMERA) {
+                onHardwareShutterPress();
+            } else {
+                onHardwareHalfPress();
+            }
+        } else if (event.getAction() == KeyEvent.ACTION_UP
+                && code == KeyEvent.KEYCODE_FOCUS) {
+            onHardwareHalfRelease();
+        }
+        return true;
+    }
+
+    /** True while any sheet (settings, film, paper, colour picker,
+     *  custom-slot editor) is up. The hardware button does not shoot
+     *  or focus behind a sheet -- the user is picking a film, not
+     *  framing -- and the press is swallowed, not queued. */
+    private boolean anySheetShowing() {
+        return (settingsSheet != null && settingsSheet.isShowing())
+                || (filmSheet != null && filmSheet.isShowing())
+                || (paperSheet != null && paperSheet.isShowing())
+                || (colorPickerSheet != null && colorPickerSheet.isShowing())
+                || (slotEditorSheet != null && slotEditorSheet.isShowing());
+    }
+
+    /** Full press: exactly the on-screen shutter's path -- same
+     *  rendering/roll guards, haptic, sound, screen fill and flash
+     *  precapture -- so a hardware shot is indistinguishable from a
+     *  tapped one in either skin, front or rear. Capture fires on
+     *  the press, not the release, like a real shutter. */
+    private void onHardwareShutterPress() {
+        if (anySheetShowing()) return;
+        takePicture();
+    }
+
+    /** Half press: focus + meter at the centre, through the same
+     *  path as a centre tap (focus box, AF trigger, AE regions,
+     *  re-meter). Manual focus is left alone: the user dialled it
+     *  in deliberately, and unlike a viewfinder tap a half-press
+     *  is not a request to abandon it. On a fixed-focus front lens
+     *  the stored MF is inert, so the half-press still focuses. */
+    private void onHardwareHalfPress() {
+        if (anySheetShowing() || rendering || previewView == null) return;
+        if (CameraSettings.getFocusMode(this) == CameraSettings.FOCUS_MANUAL
+                && canManualFocus()) return;
+        halfPressFocusActive = true;
+        onViewfinderTap(previewView.getWidth() / 2f,
+                previewView.getHeight() / 2f);
+    }
+
+    /** Half-press released: drop the centre lock and go back to
+     *  continuous AF, like letting go of a real shutter button.
+     *  Only an engaged half-press unlocks (see halfPressFocusActive).
+     *  A full press taken while half-held keeps the locked regions
+     *  for the still; the release afterwards just clears them. */
+    private void onHardwareHalfRelease() {
+        if (!halfPressFocusActive) return;
+        halfPressFocusActive = false;
+        tapFocusRegions = null;
+        focusTapRegions = null;
+        if (focusTapInFlight) {
+            // Invalidate the pending trigger's timeout/lock watch so
+            // a late AF result cannot re-lock after the release.
+            focusTapInFlight = false;
+            focusTapGeneration++;
+        }
+        if (overlayView != null) overlayView.hideFocusBox();
+        // While a still is in flight, do not queue a cancel frame +
+        // repeating-request re-issue into the capture session; the
+        // cleared regions take effect on the next preview refresh.
+        if (!rendering) cancelAfTrigger();
     }
 
     // ------------------------------------------------------------------
